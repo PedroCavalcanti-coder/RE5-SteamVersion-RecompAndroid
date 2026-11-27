@@ -932,6 +932,38 @@ static void po_hit(uintptr_t rip)
     uint32_t h = (uint32_t)(rip >> 4) % PROF_OTHER;
     for (uint32_t i = 0; i < 64; i++, h = (h + 1) % PROF_OTHER) {
         if (g_po_rip[h] == rip || !g_po_rip[h]) {
+/* RE5_PROFILE_HRIPS=<arquivo>: o mesmo para as amostras DENTRO de handlers do host (D3D9/vk2, kernel32...):
+ * o perfil só dizia em qual thunk a thread estava; aqui sai o endereço exato do host para o addr2line. */
+static uintptr_t g_hr_rip[PROF_RIPS];
+static uint32_t g_hr_hits[PROF_RIPS];
+
+static void hr_hit(uintptr_t rip)
+{
+    uint32_t h = (uint32_t)((rip * 0x9E3779B97F4A7C15ull) >> 46) % PROF_RIPS;
+    for (uint32_t i = 0; i < 256; i++, h = (h + 1) % PROF_RIPS) {
+        if (g_hr_rip[h] == rip || !g_hr_rip[h]) {
+            g_hr_rip[h] = rip;
+            g_hr_hits[h]++;
+            return;
+        }
+    }
+}
+
+static void hr_dump(void)
+{
+    const char *path = getenv("RE5_PROFILE_HRIPS");
+    if (!path || !*path) return;
+    FILE *f = fopen(path, "a");
+    if (!f) return;
+    uintptr_t mod = (uintptr_t)GetModuleHandleA(NULL);
+    for (uint32_t i = 0; i < PROF_RIPS; i++)
+        if (g_hr_hits[i] && g_hr_rip[i] >= mod && g_hr_rip[i] < mod + 0x10000000u)
+            fprintf(f, "0x%llx %u\n", (unsigned long long)(g_hr_rip[i] - mod + 0x140000000ull), g_hr_hits[i]);
+    fclose(f);
+    memset(g_hr_rip, 0, sizeof g_hr_rip);
+    memset(g_hr_hits, 0, sizeof g_hr_hits);
+}
+
             g_po_rip[h] = rip;
             g_po_hits[h]++;
             return;
@@ -1098,6 +1130,7 @@ static void prof_report(uint64_t total, uint64_t gen, uint64_t host, uint64_t ot
     memset(g_pt_hits, 0, sizeof g_pt_hits);
     memset((void *)g_pt_name, 0, sizeof g_pt_name);
 }
+    hr_dump();
 
 /* RE5_PROFILE_THREAD: amostra só as threads que casam. "main" = a principal do jogo (a que
  * segura o fps); um número hexadecimal = a função inicial da thread (o nome "gXXXXXXXX" que o
@@ -1177,6 +1210,7 @@ static void profile_main(void *arg)
                 pr_hit((uintptr_t)ctx.Rip);
             } else {
                 other++;
+                hr_hit((uintptr_t)ctx.Rip);
                 po_hit((uintptr_t)ctx.Rip);
             }
         }

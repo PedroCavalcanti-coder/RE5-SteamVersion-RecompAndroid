@@ -25,6 +25,23 @@ static uint32_t fnv(const void *p, size_t n, uint32_t h)
     return h;
 }
 
+/* Hash por palavras de 64 bits (chave do pipeline: ~300 bytes por draw que muda estado; o FNV byte a byte custava
+ * ~3% da CPU dos handlers no perfil). Só vale em memória (nada gravado em disco depende dele). */
+static uint64_t hash_words(const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (; n >= 8; n -= 8, b += 8) {
+        uint64_t w;
+        memcpy(&w, b, 8);
+        h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 32;
+    }
+    for (; n; n--, b++) h = (h ^ *b) * 0x100000001b3ull;
+    h ^= h >> 29;
+    return h;
+}
+
 static float f_of(DWORD v)
 {
     float f;
@@ -1652,7 +1669,9 @@ static void core_state(const vk_device *d, pipe_key *k)
 
 static uint64_t key_hash(const pipe_key *k)
 {
-    uint32_t h = fnv(k, sizeof *k, 2166136261u);
+    static int old = -1;   /* RE5VK2_FNV_HASH=1 volta ao hash byte a byte (A/B) */
+    if (old < 0) { const char *e = getenv("RE5VK2_FNV_HASH"); old = e && *e == '1'; }
+    uint64_t h = old ? fnv(k, sizeof *k, 2166136261u) : hash_words(k, sizeof *k);
     return h ? h : 1;
 }
 
@@ -2244,7 +2263,7 @@ static void prepare(vk_device *d, D3DPRIMITIVETYPE pt)
         k.ps_len = d->ps->ndw;
         k.vsv = vsv;
         k.psv = psv;
-        k.decl_hash = d->decl ? fnv(d->decl->el, d->decl->n * sizeof d->decl->el[0], 2166136261u) : 0;
+        k.decl_hash = d->decl ? (uint32_t)hash_words(d->decl->el, d->decl->n * sizeof d->decl->el[0]) : 0;
         core_state(d, &k);
         if (d->decl)
             for (uint32_t i = 0; i < d->decl->n; i++) {

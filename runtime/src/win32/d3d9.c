@@ -168,7 +168,36 @@ static uint32_t g_ok_va[D9_OK_CACHE];
 
 static uint32_t ok_slot(uint32_t va) { return (va >> 4) & (D9_OK_CACHE - 1u); }
 
+/* Cache por thread dos últimos objetos resolvidos (a thread de render chama o D3D9 ~1 milhão de vezes por segundo,
+ * quase sempre com o mesmo `this`, o device): pula a leitura da mágica e do handle e a consulta à tabela de
+ * handles. Vale enquanto g_retire_gen não mudar: o d9_retire o incrementa ANTES de liberar qualquer objeto, e a
+ * entrada guarda a geração lida ANTES da validação (uma liberação no meio a invalida). */
+#define D9_TL_CACHE 8u
+static uint32_t g_retire_gen;
+static __thread uint32_t t_tl_va[D9_TL_CACHE], t_tl_gen[D9_TL_CACHE];
+static __thread d9_obj *t_tl_o[D9_TL_CACHE];
+
+static d9_obj *obj_of_slow(uint32_t va);
+
 static d9_obj *obj_of(uint32_t va)
+{
+    if (!va) return NULL;
+    static int tl_on = -1;   /* RE5_D9_TLCACHE=0 desliga (A/B) */
+    if (tl_on < 0) { const char *e = getenv("RE5_D9_TLCACHE"); tl_on = !(e && *e == '0'); }
+    if (!tl_on) return obj_of_slow(va);
+    uint32_t t = (va >> 4) & (D9_TL_CACHE - 1u);
+    uint32_t gen = __atomic_load_n(&g_retire_gen, __ATOMIC_ACQUIRE);
+    if (t_tl_va[t] == va && t_tl_gen[t] == gen) return t_tl_o[t];
+    d9_obj *o = obj_of_slow(va);
+    if (o) {
+        t_tl_va[t] = va;
+        t_tl_gen[t] = gen;
+        t_tl_o[t] = o;
+    }
+    return o;
+}
+
+static d9_obj *obj_of_slow(uint32_t va)
 {
     if (!va) return NULL;
     uint32_t k = ok_slot(va);
@@ -250,6 +279,7 @@ static void d9_retire(d9_obj *o)
             break;
         }
     }
+    __atomic_fetch_add(&g_retire_gen, 1u, __ATOMIC_ACQ_REL);   /* invalida os caches por thread do obj_of */
     re5_handle_close(o->handle);
     wr32(o->guest + 12, 0);   /* um this velho passa a ser recusado por obj_of */
     uint32_t k = ok_slot(o->guest);   /* antes de a memória poder ser devolvida */

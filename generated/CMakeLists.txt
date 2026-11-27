@@ -12,7 +12,7 @@ if(EXISTS "${RE5_TABLE}")
     target_include_directories(re5_generated PRIVATE "${RE5_GENERATED_DIR}")
     # Milhões de linhas de C mecânico: avisos não ajudam. Nível de otimização em
     # RE5_GENERATED_OPT (medir com scripts/bench_re5.py antes de mudar o padrão).
-    set(RE5_GENERATED_OPT "-O1" CACHE STRING "Otimização do código gerado (GCC/Clang)")
+    set(RE5_GENERATED_OPT "-O2" CACHE STRING "Otimização do código gerado (GCC/Clang)")
     # Unidades quentes (config/hot_units.txt, do perfil em jogo) em -O2 com -DRE5_HOT_O2=ON; desligado: medido 28/10, sem ganho.
     option(RE5_HOT_O2 "Compila as unidades de config/hot_units.txt com -O2 (medido 28/10: sem ganho)" OFF)
     if(RE5_HOT_O2 AND NOT MSVC AND EXISTS "${CMAKE_SOURCE_DIR}/config/hot_units.txt")
