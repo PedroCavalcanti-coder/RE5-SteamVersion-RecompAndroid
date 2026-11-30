@@ -26,4 +26,18 @@ cmake --build build/host-rel-o2 -j8
 - **Builds que ficaram:** `build/host-rel-o2` (release) e `build/host-tests` (`Debug`, só para o `ctest`; não medir desempenho nele).
   Apagados: `build/host-rel` (`-O1`) e `build/windows-x64` (cache de outro usuário, não compilava aqui).
 - **Teste A/B:** `scripts/comparacao_rodada.ps1` (administrador, PresentMon) e `scripts/comparacao_analisa_*.py`; `docs/prompts/05_comparacao_original_vs_porte.md`.
-- **Android:** o clang do NDK r27 ainda usa `-O1` no release do aparelho (`docs/RELEASE_VK2.md` na branch `release/vk2-imediato-1`); o `-O2` no A54 está em teste.
+- **Android:** o clang do NDK r27 ainda usa `-O1` no release do aparelho (`docs/RELEASE_VK2.md` na branch `release/vk2-imediato-1`); o `-O2` no A54 foi testado e **descartado** (2026-11-27): média de 29 fps contra 35,6 do release vk2-1 (pico 59,3), mesmo ambiente (`RE5_LEAN=1`, `RE5_GFX=vk2`, caches vazios). APK: `work/release/vk2-o2-android/app-vk2-o2.apk` (só referência). Android fica em `-O1`.
+- **Próximo foco:** otimizar nosso código: uso de CPU (código gerado, handlers), comunicação D3D9→vk2 e o próprio vk2. Não mexer em flags do compilador no Android.
+
+## Experimento descartado: inlining entre arquivos (2026-11-30)
+
+`scripts/inline_generated.py` copia as funções pequenas chamadas de outros arquivos para dentro de cada arquivo como `static inline always_inline`
+(`generated/src_inl*`, sem tocar `generated/src`). 67% das chamadas diretas cruzam arquivos (o jogo faz 30 a 41 milhões de chamadas diretas/s,
+~130 mil por quadro, medido com `RE5_PROFILE`).
+- Medido pelo usuário, benchmark do jogo, 90 s, cada build 2 vezes, PC esfriando entre elas: **release (`-O2`, sem inlining) pico 324 / média 290**;
+  inlining até 40 linhas ~10 fps abaixo; inlining até 12 linhas ~10 fps abaixo do de 40. Um teste anterior, uma rodada só, tinha dado +3,7% para 12 linhas: era ruído.
+- Conclusão: inlar as chamadas pequenas **piora** (executável de 1,37 para 1,47/1,96 GB). O custo não está no `call` em si; mais código gerado pesa mais que o ganho.
+  Mesma direção do `-O2` no Android (A54: 29 contra 35,6 fps).
+- Pista para o próximo: depois de cada chamada o código gerado recarrega TODOS os registradores, os 8 XMM e os flags de `c->`
+  (e antes espalha tudo em `c->`), mesmo os que o chamado não mexe ou que nada lê depois. O alvo é o lifter (liveness e conjunto de registradores
+  que o chamado escreve), não o inlining.
