@@ -37,6 +37,8 @@ public class ArchiveExtractor {
         void onError(String error);
         /** Nova fase (título mostrado no launcher e no progresso). */
         default void onPhase(String title) {}
+        /** Bytes feitos de total (total <= 0: desconhecido) na fase atual; chamado umas 3x por segundo, de qualquer thread. */
+        default void onBytes(long done, long total) {}
     }
 
     private volatile boolean isCancelled = false;
@@ -195,7 +197,8 @@ public class ArchiveExtractor {
             }
             byte[] buf = new byte[BUFFER_SIZE];
             int r;
-            long copied = 0, lastReport = 0;
+            long copied = 0;
+            ExtractProgress.Throttle tick = new ExtractProgress.Throttle(300);
             while ((r = in.read(buf)) != -1) {
                 if (isCancelled) {
                     callback.onError(L.t("Cancelado."));
@@ -203,12 +206,13 @@ public class ArchiveExtractor {
                 }
                 out.write(buf, 0, r);
                 copied += r;
-                if (copied - lastReport >= (4 << 20)) {
-                    lastReport = copied;
+                if (tick.ready(System.nanoTime() / 1_000_000)) {
+                    callback.onBytes(copied, size);
                     callback.onProgress(need(copied) + (size > 0 ? L.t(" de ") + need(size) : ""), 0,
-                            size > 0 ? (int) Math.min(1000, copied * 1000 / size) : -1);
+                            ExtractProgress.permille(copied, size));
                 }
             }
+            callback.onBytes(copied, size);
         } catch (IOException e) {
             tempRar.delete();
             throw e;
@@ -250,35 +254,41 @@ public class ArchiveExtractor {
                 GameStorage.deleteTree(nested);
             }
         }
-        long total = 0, done = 0;
-        int skipped = 0;
-        java.util.Map<String, Long> sizes = new java.util.HashMap<>();
+        // Tamanhos esperados na ordem do arquivo (o unrar extrai nessa ordem). O progresso sai do que
+        // aparece em disco (ExtractProgress.Frontier), não do texto do unrar: ele escreve o nome, os
+        // percentuais (\b\b\b\bNN%) e o "OK" na MESMA linha, que só termina com o arquivo.
+        java.util.List<String> fileNames = new java.util.ArrayList<>();
+        java.util.List<Long> fileSizes = new java.util.ArrayList<>();
         for (RarEntry e : entries) {
             if (e.dir || e.size < 0) continue;
-            total += e.size;
-            sizes.put(e.name, e.size);
+            fileNames.add(e.name);
+            fileSizes.add(e.size);
             File f = new File(base, e.name);
-            if (f.isFile()) {
-                if (f.length() == e.size) {
-                    done += e.size;
-                    skipped++;
-                } else if (!f.delete()) {
-                    Log.w(TAG, "não apaguei o arquivo incompleto " + f);
-                }
+            if (f.isFile() && f.length() != e.size && !f.delete()) {   // pela metade: apaga e extrai de novo
+                Log.w(TAG, "não apaguei o arquivo incompleto " + f);
             }
         }
-        long remaining = total - done;
+        final File fbase = base;
+        String[] nameArr = fileNames.toArray(new String[0]);
+        long[] sizeArr = new long[nameArr.length];
+        for (int i = 0; i < sizeArr.length; i++) sizeArr[i] = fileSizes.get(i);
+        final ExtractProgress.Frontier frontier = new ExtractProgress.Frontier(nameArr, sizeArr, name -> {
+            File f = new File(fbase, name);
+            return f.isFile() ? f.length() : -1;
+        });
+        long total = frontier.total();
+        long remaining = total - frontier.done();
         base.mkdirs();
         if (base.getUsableSpace() < remaining + MARGIN) {
             callback.onError(L.t("Sem espaço para extrair: precisa de ") + need(remaining + MARGIN) + L.t(" livres e há ")
                     + need(base.getUsableSpace()) + L.t(". Libere espaço e tente de novo."));
             return;
         }
-        boolean resume = !sizes.isEmpty();
-        if (skipped > 0) Log.i(TAG, "retomando: " + skipped + " arquivos já completos");
+        boolean resume = nameArr.length > 0;
+        if (frontier.completedFiles() > 0) Log.i(TAG, "retomando: " + frontier.completedFiles() + " arquivos já completos");
 
         callback.onPhase(L.t("Extraindo arquivos do jogo…"));
-        callback.onProgress(L.t("Começando…"), skipped, total > 0 ? (int) Math.min(1000, done * 1000 / total) : -1);
+        reportFrontier(frontier, callback);
         ProcessBuilder pb = new ProcessBuilder(
                 unrarBin.getAbsolutePath(),
                 "x",
@@ -290,44 +300,64 @@ public class ArchiveExtractor {
         pb.redirectErrorStream(true);
         unrarProcess = pb.start();
 
-        int fileCount = 0;
-        ArrayDeque<String> tail = new ArrayDeque<>();   // últimas linhas que não são progresso: a causa de um erro
-
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(unrarProcess.getInputStream()))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                if (isCancelled) {
-                    unrarProcess.destroy();
-                    callback.onError(L.t("Extração cancelada pelo usuário."));
+        // Atualiza o progresso ~3x/s lendo o disco, enquanto a thread principal só escoa a saída do unrar.
+        final java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(true);
+        Thread ticker = new Thread(() -> {
+            while (running.get()) {
+                try {
+                    Thread.sleep(350);
+                } catch (InterruptedException e) {
                     return;
                 }
-                line = line.trim();
-                if (line.startsWith("Extracting ") || line.startsWith("Extraindo ")) {
-                    fileCount++;
-                    String display = line.replace("Extracting ", "").replace("Extraindo ", "").trim();
-                    // "nome   OK": o arquivo terminou
-                    String name = display.endsWith("OK") ? display.substring(0, display.length() - 2).trim() : display;
-                    Long sz = sizes.get(name.replace('\\', '/'));
-                    if (sz != null) done += sz;
-                    callback.onProgress(name, skipped + fileCount,
-                            total > 0 ? (int) Math.min(1000, done * 1000 / total) : -1);
-                } else if (!line.isEmpty() && !line.startsWith("UNRAR") && !line.startsWith("Copyright")
-                        && !line.startsWith("Extracting from") && !line.startsWith("Todos") && !line.equals("All OK")) {
-                    if (tail.size() >= 4) tail.removeFirst();
-                    tail.addLast(line.length() > 160 ? line.substring(0, 160) : line);
+                if (running.get()) reportFrontier(frontier, callback);
+            }
+        }, "re5-extract-progress");
+        ticker.setDaemon(true);
+        ticker.start();
+
+        ArrayDeque<String> tail = new ArrayDeque<>();   // últimas linhas que não são progresso: a causa de um erro
+        int exitCode;
+        try {
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(unrarProcess.getInputStream()))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (isCancelled) {
+                        unrarProcess.destroy();
+                        callback.onError(L.t("Extração cancelada pelo usuário."));
+                        return;
+                    }
+                    line = line.replace("\b", "").trim();
+                    if (!line.isEmpty() && !line.startsWith("Extracting ") && !line.startsWith("Extraindo ")
+                            && !line.startsWith("Creating ") && !line.startsWith("UNRAR") && !line.startsWith("Copyright")
+                            && !line.startsWith("Todos") && !line.equals("All OK")) {
+                        if (tail.size() >= 4) tail.removeFirst();
+                        tail.addLast(line.length() > 160 ? line.substring(0, 160) : line);
+                    }
                 }
             }
+            exitCode = unrarProcess.waitFor();
+        } finally {
+            running.set(false);
+            ticker.interrupt();
         }
 
-        int exitCode = unrarProcess.waitFor();
-
         if (exitCode == 0 || exitCode == 1) {
+            frontier.poll();
+            callback.onBytes(total, total);
             if (!wrapped) organizeExtractedFolder(targetDir);
-            callback.onSuccess(fileCount, archiveSize);
+            callback.onSuccess(frontier.completedFiles(), archiveSize);
         } else {
             callback.onError(L.t("UnRAR falhou com código de saída: ") + exitCode + unrarHint(exitCode)
                     + (tail.isEmpty() ? "" : "\n" + String.join("\n", tail)));
         }
+    }
+
+    private static void reportFrontier(ExtractProgress.Frontier frontier, Callback callback) {
+        frontier.poll();
+        long done = frontier.done(), total = frontier.total();
+        callback.onBytes(done, total);
+        callback.onProgress(ExtractProgress.shortName(frontier.currentName()), frontier.completedFiles(),
+                ExtractProgress.permille(done, total));
     }
 
     /** Significado dos códigos do unrar, em português. */
@@ -456,7 +486,8 @@ public class ArchiveExtractor {
                     zis.closeEntry();
                     continue;
                 }
-                int permille = archiveSize > 0 ? (int) Math.min(1000, counter.count * 1000 / archiveSize) : -1;
+                int permille = ExtractProgress.permille(counter.count, archiveSize);
+                callback.onBytes(counter.count, archiveSize);
 
                 if (entry.isDirectory()) {
                     if (!targetFile.exists()) targetFile.mkdirs();
@@ -470,7 +501,7 @@ public class ArchiveExtractor {
                         continue;
                     }
 
-                    long lastReport = 0;
+                    ExtractProgress.Throttle tick = new ExtractProgress.Throttle(300);
                     try (BufferedOutputStream bos = new BufferedOutputStream(new FileOutputStream(targetFile), BUFFER_SIZE)) {
                         int len;
                         while ((len = zis.read(buffer)) > 0) {
@@ -480,9 +511,9 @@ public class ArchiveExtractor {
                             }
                             bos.write(buffer, 0, len);
                             totalBytesExtracted += len;
-                            if (totalBytesExtracted - lastReport >= (8 << 20) && archiveSize > 0) {   // arquivos grandes não ficam parados em 0%
-                                lastReport = totalBytesExtracted;
-                                callback.onProgress(entryName, fileCount, (int) Math.min(1000, counter.count * 1000 / archiveSize));
+                            if (tick.ready(System.nanoTime() / 1_000_000)) {   // arquivos grandes não ficam parados
+                                callback.onBytes(counter.count, archiveSize);
+                                callback.onProgress(entryName, fileCount, ExtractProgress.permille(counter.count, archiveSize));
                             }
                         }
                     }
@@ -494,6 +525,7 @@ public class ArchiveExtractor {
             }
         }
 
+        callback.onBytes(archiveSize, archiveSize);
         organizeExtractedFolder(targetDir);
         callback.onSuccess(fileCount, totalBytesExtracted);
     }

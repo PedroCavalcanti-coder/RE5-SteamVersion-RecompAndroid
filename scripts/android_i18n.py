@@ -817,6 +817,9 @@ T = {
 "Sem Wi-Fi nem internet. Pareie os aparelhos antes, nas configurações do Android. ": ("No Wi-Fi or internet needed. Pair the devices first, in Android settings. ", "Sin Wi-Fi ni internet. Empareja los dispositivos antes, en los ajustes de Android. ", "无需 Wi-Fi 或互联网。请先在 Android 设置中配对设备。", "Без Wi-Fi и интернета. Сначала сопрягите устройства в настройках Android. ", "Wi-Fi もインターネットも不要です。先に Android の設定で端末をペアリングしてください。"),
 "No que cria a sessão escreva host; no outro, o nome do aparelho pareado.": ("On the device that creates the session write host; on the other, the paired device's name.", "En el que crea la sesión escribe host; en el otro, el nombre del dispositivo emparejado.", "在创建会话的设备上填 host；在另一台上填已配对设备的名称。", "На устройстве, создающем сессию, введите host; на другом — имя сопряжённого устройства.", "セッションを作る端末には host、もう一方にはペアリング済み端末の名前を入力します。"),
 "Formato: IP ou nome, com porta opcional (192.168.0.10:27040)": ("Format: IP or name, with optional port (192.168.0.10:27040)", "Formato: IP o nombre, con puerto opcional (192.168.0.10:27040)", "格式：IP 或名称，端口可选（192.168.0.10:27040）", "Формат: IP или имя, порт необязателен (192.168.0.10:27040)", "形式：IP または名前、ポートは任意（192.168.0.10:27040）"),
+"restantes": ("left", "restantes", "剩余", "осталось", "残り"),
+"arquivos": ("files", "archivos", "个文件", "файлов", "ファイル"),
+"calculando velocidade…": ("calculating speed…", "calculando velocidad…", "正在计算速度…", "считаем скорость…", "速度を計算中…"),
 " e ": (" and ", " y ", "、", " и ", "、"),
 }
 
