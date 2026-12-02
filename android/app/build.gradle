@@ -37,4 +37,9 @@ dependencies {
     implementation 'com.google.android.material:material:1.12.0'
     implementation 'androidx.documentfile:documentfile:1.0.1'
     implementation 'com.github.junrar:junrar:7.5.5'
+
+    // Testes de JVM (gradlew testDebugUnitTest): validação do pacote de driver de GPU. O org.json do android.jar é só
+    // um esqueleto, então a implementação real vem como dependência de teste.
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
 }
