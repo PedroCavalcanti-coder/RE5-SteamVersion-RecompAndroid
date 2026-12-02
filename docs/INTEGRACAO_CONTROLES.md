@@ -148,7 +148,7 @@ Host (Windows, gcc/ninja do WinLibs, `RE5_GENERATED_DIR=generated/stub`, build D
 
 * `ctest -R touch_ui`: passa (testes novos: opacidade 1–100%, painel, analógico fixo/flutuante, zona morta/curva/tamanho, VIRAR,
   botão escondido, robustez de dedos, `apply_file`, custo/cache).
-* `ctest` completo: 41 de 46 passam, 3 pulados (`wmvcore`, `difftest_cpu`, `difftest_override`, sem dados do jogo). Falham 5, **todos
+* `ctest` completo: 38 de 46 passam, 3 pulados (`wmvcore`, `difftest_cpu`, `difftest_override`, sem dados do jogo). Falham 5, **todos
   também no commit anterior** (`37337f06`, build limpo numa árvore separada): `user32`, `d3d9`, `d3d9_query_lag`, `d3d9_host`,
   `dinput8` (SEGFAULT do host; `user32`, `d3d9` e `dinput8` conferidos no baseline, os outros dois não foram reexecutados lá).
   Não têm relação com o toque; não investiguei a causa.
