@@ -232,7 +232,34 @@ static int g_auto_accept;
 #define P2P_ERROR_TIMEOUT 4u   /* k_EP2PSessionErrorTimeout */
 
 static re5_mutex g_mu;
+static volatile int g_mu_state;   /* 0 = sem mutex, 1 = alguem o inicializando, 2 = pronto */
 static int       g_initialized;
+
+/* O mutex nasce na primeira chamada, não só em steam_lan_init: o menu LAN, o HUD e o limitador de quadros chamam
+ * steam_lan_get_pending/coop_active/get_status... antes do jogo inicializar a Steam, e um CRITICAL_SECTION zerado
+ * (Windows) derruba o processo no EnterCriticalSection (no POSIX o mutex zerado por acaso serve). */
+static void lan_mu_ready(void)
+{
+    if (__atomic_load_n(&g_mu_state, __ATOMIC_ACQUIRE) == 2) return;
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&g_mu_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        re5_mutex_init(&g_mu);
+        __atomic_store_n(&g_mu_state, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&g_mu_state, __ATOMIC_ACQUIRE) != 2) re5_host_yield();
+    }
+}
+
+static inline void lan_lock(void)
+{
+    lan_mu_ready();
+    re5_mutex_lock(&g_mu);
+}
+
+static inline void lan_unlock(void)
+{
+    re5_mutex_unlock(&g_mu);
+}
 static volatile int g_running;
 
 static uint64_t g_local_steam_id;
@@ -397,7 +424,7 @@ static void notice_push(int kind, const char *fmt, ...)
 int steam_lan_get_notice(char *out, size_t cap, int *kind)
 {
     int found = 0;
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     uint32_t now = get_ticks_ms();
     for (int i = g_notice_n - 1; i >= 0; i--) {
         if (now - g_notices[i].at < NOTICE_LIFE_MS) {
@@ -407,7 +434,7 @@ int steam_lan_get_notice(char *out, size_t cap, int *kind)
             break;
         }
     }
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
     return found;
 }
 
@@ -421,15 +448,15 @@ static void push_event(re5_lan_event_type type, uint64_t call_id, uint64_t lobby
 
 int steam_lan_pop_event(re5_lan_event *evt)
 {
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     if (g_evt_count == 0) {
-        re5_mutex_unlock(&g_mu);
+        lan_unlock();
         return 0;
     }
     *evt = g_events[g_evt_head];
     g_evt_head = (g_evt_head + 1) % MAX_EVENTS;
     g_evt_count--;
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
     return 1;
 }
 
@@ -1146,33 +1173,33 @@ static void stats_tick(uint32_t now)
 /* Pedido de entrada esperando o host: 1 e preenche o nome. */
 int steam_lan_get_pending(char *name, size_t cap, uint64_t *id)
 {
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     int r = g_pend.active && g_pend.decision == 0;
     if (r) {
         if (name && cap) snprintf(name, cap, "%s #%u", g_pend.name, (uint32_t)g_pend.id);
         if (id) *id = g_pend.id;
     }
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
     return r;
 }
 
 void steam_lan_answer_pending(int accept)
 {
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     if (g_pend.active && g_pend.decision == 0) {
         g_pend.decision = accept ? 1 : -1;
         g_pend.last_req = get_ticks_ms();   /* da tempo ao proximo reenvio do cliente */
         RE5_INFO("steam_lan", "Host %s o pedido de '%s #%u'", accept ? "aceitou" : "recusou", g_pend.name,
                  (uint32_t)g_pend.id);
     }
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
 }
 
 int steam_lan_coop_active(void)
 {
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     int r = g_has_active_lobby && g_active_lobby.member_count >= 2 && !g_join.active;
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
     return r;
 }
 
@@ -1500,9 +1527,9 @@ static void poll_sockets_once(void)
         int n = recvfrom(g_disc_sock, (char *)buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen);
         if (n <= 0) break;
 #endif
-        re5_mutex_lock(&g_mu);
+        lan_lock();
         parse_packet(buf, (size_t)n, &from);
-        re5_mutex_unlock(&g_mu);
+        lan_unlock();
     }
 
     /* Drena P2P socket */
@@ -1520,9 +1547,9 @@ static void poll_sockets_once(void)
         int n = recvfrom(g_p2p_sock, (char *)buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen);
         if (n <= 0) break;
 #endif
-        re5_mutex_lock(&g_mu);
+        lan_lock();
         parse_packet(buf, (size_t)n, &from);
-        re5_mutex_unlock(&g_mu);
+        lan_unlock();
     }
 
     /* Quadros do enlace Bluetooth: tratados como pacotes do par (endereco-marcador + ID no sin_zero). */
@@ -1534,9 +1561,9 @@ static void poll_sockets_once(void)
             if (ih->magic != RE5_LAN_MAGIC || ih->type == PKT_RELAY) continue;
             struct sockaddr_in via = g_link;
             relay_id_set(&via, ih->sender_steam_id);
-            re5_mutex_lock(&g_mu);
+            lan_lock();
             parse_packet(fb, bn, &via);
-            re5_mutex_unlock(&g_mu);
+            lan_unlock();
         }
     }
 }
@@ -1549,7 +1576,7 @@ static void lan_worker(void *arg)
     while (g_running) {
         poll_sockets_once();
 
-        re5_mutex_lock(&g_mu);
+        lan_lock();
         check_pending_search();
 
         uint32_t now = get_ticks_ms();
@@ -1589,7 +1616,7 @@ static void lan_worker(void *arg)
             RE5_INFO("steam_lan", "Pedido de '%s #%u' expirou sem resposta", g_pend.name, (uint32_t)g_pend.id);
             g_pend.active = 0;
         }
-        re5_mutex_unlock(&g_mu);
+        lan_unlock();
 
         re5_host_sleep_ms(5);
     }
@@ -1914,7 +1941,7 @@ static void load_identity(uint16_t base_p2p)
 int steam_lan_init(void)
 {
     if (g_initialized) return 0;
-    re5_mutex_init(&g_mu);
+    lan_mu_ready();
 
 #if defined(_WIN32)
     WSADATA wd;
@@ -2015,7 +2042,7 @@ void steam_lan_shutdown(void)
     g_running = 0;
     re5_host_sleep_ms(20);
 
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     if (g_has_active_lobby) {
         steam_lan_leave_lobby(g_active_lobby.lobby_id);
     }
@@ -2038,16 +2065,16 @@ void steam_lan_shutdown(void)
     g_p2p_queue = NULL;
 
     g_initialized = 0;
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
 }
 
 void steam_lan_poll(void)
 {
     poll_sockets_once();
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     check_pending_search();
     join_tick(get_ticks_ms());
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
 }
 
 uint64_t steam_lan_get_local_steam_id(void)
@@ -2063,7 +2090,7 @@ const char *steam_lan_get_local_name(void)
 void steam_lan_get_display_name(uint64_t steam_id, char *out, size_t cap)
 {
     if (!out || !cap) return;
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     const char *name = NULL;
     if (steam_id == g_local_steam_id) {
         name = g_local_name;
@@ -2072,7 +2099,7 @@ void steam_lan_get_display_name(uint64_t steam_id, char *out, size_t cap)
         if (p && p->name[0]) name = p->name;
     }
     snprintf(out, cap, "%s #%u", name ? name : "Jogador", (uint32_t)steam_id);
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
 }
 
 uint16_t steam_lan_get_p2p_port(void)
@@ -2085,7 +2112,7 @@ uint16_t steam_lan_get_p2p_port(void)
 uint64_t steam_lan_create_lobby(uint32_t lobby_type, int max_members, uint64_t call_id)
 {
     (void)lobby_type;
-    re5_mutex_lock(&g_mu);
+    lan_lock();
 
     uint64_t lobby_id = ((uint64_t)RE5_LAN_STEAMID_LOBBY_HI << 32) | (uint32_t)g_local_steam_id;
     memset(&g_active_lobby, 0, sizeof g_active_lobby);
@@ -2110,7 +2137,7 @@ uint64_t steam_lan_create_lobby(uint32_t lobby_type, int max_members, uint64_t c
     push_event(RE5_LAN_EVT_LOBBY_DATA_UPDATE, 0, lobby_id, lobby_id, 1, 0);
 
     broadcast_beacon();
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
 
     RE5_INFO("steam_lan", "Lobby %llu criado pelo host '%s #%u' (max %u membros)", (unsigned long long)lobby_id, g_local_name,
              (uint32_t)g_local_steam_id, g_active_lobby.max_members);
@@ -2119,7 +2146,7 @@ uint64_t steam_lan_create_lobby(uint32_t lobby_type, int max_members, uint64_t c
 
 uint64_t steam_lan_request_lobby_list(uint64_t call_id)
 {
-    re5_mutex_lock(&g_mu);
+    lan_lock();
 
     /* Envia PING broadcast para que hosts respondam imediatamente */
     lan_hdr ping;
@@ -2133,29 +2160,29 @@ uint64_t steam_lan_request_lobby_list(uint64_t call_id)
     g_search_next_ping = g_search_start + 300u;
     g_pending_search_expire = g_search_start + SEARCH_WINDOW_MS;
 
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
     return 1;
 }
 
 int steam_lan_get_lobby_count(void)
 {
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     int n = g_num_lobbies;
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
     return n;
 }
 
 uint64_t steam_lan_get_lobby_by_index(int idx)
 {
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     uint64_t id = (idx >= 0 && idx < g_num_lobbies) ? g_lobbies[idx].lobby_id : 0;
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
     return id;
 }
 
 int steam_lan_get_num_lobby_members(uint64_t lobby_id)
 {
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     int n = 0;
     if (g_has_active_lobby && g_active_lobby.lobby_id == lobby_id) {
         n = g_active_lobby.member_count;
@@ -2167,13 +2194,13 @@ int steam_lan_get_num_lobby_members(uint64_t lobby_id)
             }
         }
     }
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
     return n;
 }
 
 int steam_lan_get_lobby_member_limit(uint64_t lobby_id)
 {
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     int max = RE5_LAN_MAX_LOBBY_MEMBERS;
     if (g_has_active_lobby && g_active_lobby.lobby_id == lobby_id) {
         max = g_active_lobby.max_members ? g_active_lobby.max_members : RE5_LAN_MAX_LOBBY_MEMBERS;
@@ -2185,13 +2212,13 @@ int steam_lan_get_lobby_member_limit(uint64_t lobby_id)
             }
         }
     }
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
     return max;
 }
 
 uint64_t steam_lan_get_lobby_member_by_index(uint64_t lobby_id, int idx)
 {
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     uint64_t id = 0;
     if (g_has_active_lobby && g_active_lobby.lobby_id == lobby_id) {
         if (idx >= 0 && idx < g_active_lobby.member_count) id = g_active_lobby.members[idx];
@@ -2203,13 +2230,13 @@ uint64_t steam_lan_get_lobby_member_by_index(uint64_t lobby_id, int idx)
             }
         }
     }
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
     return id;
 }
 
 uint64_t steam_lan_get_lobby_owner(uint64_t lobby_id)
 {
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     uint64_t id = 0;
     if (g_has_active_lobby && g_active_lobby.lobby_id == lobby_id) {
         id = g_active_lobby.owner_id;
@@ -2221,14 +2248,14 @@ uint64_t steam_lan_get_lobby_owner(uint64_t lobby_id)
             }
         }
     }
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
     return id;
 }
 
 const char *steam_lan_get_lobby_data(uint64_t lobby_id, const char *key)
 {
     if (!key || !*key) return "";
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     const char *val = "";
     lan_lobby *lb = (g_has_active_lobby && g_active_lobby.lobby_id == lobby_id) ? &g_active_lobby : NULL;
     if (!lb) {
@@ -2244,16 +2271,16 @@ const char *steam_lan_get_lobby_data(uint64_t lobby_id, const char *key)
             }
         }
     }
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
     return val;
 }
 
 int steam_lan_set_lobby_data(uint64_t lobby_id, const char *key, const char *val)
 {
     if (!key || !*key) return 0;
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     if (!g_has_active_lobby || g_active_lobby.lobby_id != lobby_id || g_active_lobby.owner_id != g_local_steam_id) {
-        re5_mutex_unlock(&g_mu);
+        lan_unlock();
         return 0;
     }
 
@@ -2288,14 +2315,14 @@ int steam_lan_set_lobby_data(uint64_t lobby_id, const char *key, const char *val
     }
 
     push_event(RE5_LAN_EVT_LOBBY_DATA_UPDATE, 0, lobby_id, lobby_id, 1, 0);
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
     return 1;
 }
 
 const char *steam_lan_get_lobby_member_data(uint64_t lobby_id, uint64_t member_id, const char *key)
 {
     if (!key || !*key) return "";
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     const char *val = "";
     if (g_has_active_lobby && g_active_lobby.lobby_id == lobby_id) {
         for (int i = 0; i < g_active_lobby.member_count; i++) {
@@ -2310,16 +2337,16 @@ const char *steam_lan_get_lobby_member_data(uint64_t lobby_id, uint64_t member_i
             }
         }
     }
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
     return val;
 }
 
 void steam_lan_set_lobby_member_data(uint64_t lobby_id, const char *key, const char *val)
 {
     if (!key || !*key) return;
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     if (!g_has_active_lobby || g_active_lobby.lobby_id != lobby_id) {
-        re5_mutex_unlock(&g_mu);
+        lan_unlock();
         return;
     }
 
@@ -2360,12 +2387,12 @@ void steam_lan_set_lobby_member_data(uint64_t lobby_id, const char *key, const c
         }
         push_event(RE5_LAN_EVT_LOBBY_DATA_UPDATE, 0, lobby_id, g_local_steam_id, 1, 0);
     }
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
 }
 
 int steam_lan_join_lobby(uint64_t lobby_id, uint64_t call_id)
 {
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     lan_lobby *lb = NULL;
     for (int i = 0; i < g_num_lobbies; i++) {
         if (g_lobbies[i].lobby_id == lobby_id) {
@@ -2375,7 +2402,7 @@ int steam_lan_join_lobby(uint64_t lobby_id, uint64_t call_id)
     }
     if (!lb) {
         push_event(RE5_LAN_EVT_LOBBY_ENTERED, call_id, lobby_id, g_local_steam_id, ENTER_DOESNT_EXIST, 0);
-        re5_mutex_unlock(&g_mu);
+        lan_unlock();
         return 0;
     }
 
@@ -2407,15 +2434,15 @@ int steam_lan_join_lobby(uint64_t lobby_id, uint64_t call_id)
 
     RE5_INFO("steam_lan", "Pedindo para entrar no lobby de '%s #%u' (%s:%u)", lb->owner_name, (uint32_t)lb->owner_id,
              inet_ntoa(lb->host_ip), lb->host_port);
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
     return 1;
 }
 
 void steam_lan_leave_lobby(uint64_t lobby_id)
 {
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     if (!g_has_active_lobby || g_active_lobby.lobby_id != lobby_id) {
-        re5_mutex_unlock(&g_mu);
+        lan_unlock();
         return;
     }
     g_join.active = 0;
@@ -2433,16 +2460,16 @@ void steam_lan_leave_lobby(uint64_t lobby_id)
     }
 
     g_has_active_lobby = 0;
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
 }
 
 void steam_lan_set_lobby_joinable(uint64_t lobby_id, int joinable)
 {
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     if (g_has_active_lobby && g_active_lobby.lobby_id == lobby_id) {
         g_active_lobby.joinable = joinable;
     }
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
 }
 
 /* Networking P2P */
@@ -2451,16 +2478,16 @@ int steam_lan_send_p2p(uint64_t remote_id, const void *data, uint32_t len, int s
 {
     if (!data || len > (RE5_LAN_MAX_PACKET_SIZE - sizeof(lan_hdr) - sizeof(lan_p2p_hdr))) return 0;
 
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     lan_peer *p = peer_find(remote_id);
     lan_rel *r = p ? rel_of(p) : NULL;
     if (!p || !r) {
-        re5_mutex_unlock(&g_mu);
+        lan_unlock();
         return 0;
     }
     int reliable = send_type >= 2;   /* k_EP2PSendReliable, k_EP2PSendReliableWithBuffering */
     if (reliable && r->n_out >= REL_WIN) {
-        re5_mutex_unlock(&g_mu);
+        lan_unlock();
         return 0;
     }
 
@@ -2493,24 +2520,24 @@ int steam_lan_send_p2p(uint64_t remote_id, const void *data, uint32_t len, int s
     g_st_tx++;
     g_st_txb += (uint32_t)total_len;
     send_raw_udp(g_p2p_sock, &p->addr, buf, total_len);
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
     return 1;
 }
 
 int steam_lan_is_p2p_available(uint32_t *msg_size, int channel)
 {
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     lan_p2p_msg *msg = g_p2p_queue;
     while (msg) {
         if (msg->channel == (uint16_t)channel) {
             if (msg_size) *msg_size = msg->len;
-            re5_mutex_unlock(&g_mu);
+            lan_unlock();
             return 1;
         }
         msg = msg->next;
     }
     if (msg_size) *msg_size = 0;
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
     return 0;
 }
 
@@ -2518,7 +2545,7 @@ int steam_lan_read_p2p(void *dest, uint32_t dest_len, uint32_t *msg_size, uint64
 {
     if (!dest || dest_len == 0) return 0;
 
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     lan_p2p_msg **prev = &g_p2p_queue;
     lan_p2p_msg *msg = g_p2p_queue;
     while (msg) {
@@ -2530,13 +2557,13 @@ int steam_lan_read_p2p(void *dest, uint32_t dest_len, uint32_t *msg_size, uint64
 
             *prev = msg->next;
             free(msg);
-            re5_mutex_unlock(&g_mu);
+            lan_unlock();
             return 1;
         }
         prev = &msg->next;
         msg = msg->next;
     }
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
     return 0;
 }
 
@@ -2555,9 +2582,9 @@ int steam_lan_close_p2p(uint64_t remote_id)
 int steam_lan_get_p2p_state(uint64_t remote_id, void *out_state)
 {
     if (!out_state) return 0;
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     lan_peer *p = peer_find(remote_id);
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
 
     uint8_t *st = (uint8_t *)out_state;
     memset(st, 0, 20);
@@ -2572,9 +2599,9 @@ int steam_lan_get_p2p_state(uint64_t remote_id, void *out_state)
 
 void steam_lan_get_local_country(char out[4])
 {
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     memcpy(out, g_local_country, 4);
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
 }
 
 int steam_lan_set_profile(const char *name, const char *country)
@@ -2583,7 +2610,7 @@ int steam_lan_set_profile(const char *name, const char *country)
     sanitize_name(name ? name : "", n, sizeof n);
     if (!n[0] || !sanitize_country(country, cc)) return 0;
 
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     snprintf(g_local_name, sizeof g_local_name, "%s", n);
     memcpy(g_local_country, cc, sizeof cc);
     if (g_identity_path[0]) write_identity(g_identity_path);
@@ -2608,32 +2635,32 @@ int steam_lan_set_profile(const char *name, const char *country)
         broadcast_beacon();   /* quem está procurando salas já vê o nome novo */
     }
     push_event(RE5_LAN_EVT_PERSONA_CHANGE, 0, 0, g_local_steam_id, 0x0001 /* k_EPersonaChangeName */, 0);
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
     RE5_INFO("steam_lan", "Perfil LAN: '%s #%u', pais %s", n, (uint32_t)g_local_steam_id, cc);
     return 1;
 }
 
 int steam_lan_set_manual_hosts(const char *list)
 {
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     parse_manual_hosts(list);
     int n = g_n_manual;
     if (g_identity_path[0]) write_identity(g_identity_path);
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
     return n;
 }
 
 void steam_lan_get_manual_hosts(char *out, size_t cap)
 {
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     manual_hosts_text(out, cap);
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
 }
 
 void steam_lan_get_status(re5_lan_status *st)
 {
     memset(st, 0, sizeof *st);
-    re5_mutex_lock(&g_mu);
+    lan_lock();
     st->local_id = g_local_steam_id;
     snprintf(st->local_ip, sizeof st->local_ip, "%s", g_local_ip);
     st->p2p_port = g_p2p_port;
@@ -2665,5 +2692,5 @@ void steam_lan_get_status(re5_lan_status *st)
             }
         }
     }
-    re5_mutex_unlock(&g_mu);
+    lan_unlock();
 }

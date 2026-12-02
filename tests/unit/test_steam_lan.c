@@ -551,6 +551,19 @@ int main(int argc, char **argv)
     T = re5_thread_attach(1u << 20);
     g_scratch = re5_mem_alloc(0x20000u, RE5_PAGE_READWRITE, "teste_lan");
 
+    /* Antes do SteamAPI_Init: o menu LAN (evento de tecla), o HUD e o limitador de quadros já consultam a LAN.
+     * O mutex tem que nascer na primeira chamada: no Windows um CRITICAL_SECTION zerado derrubava o processo
+     * (user32, d3d9 e dinput8 morriam no primeiro evento de janela). */
+    {
+        re5_lan_status st0;
+        char cc0[4];
+        CHECK(steam_lan_get_pending(NULL, 0, NULL) == 0);
+        CHECK(steam_lan_coop_active() == 0);
+        steam_lan_get_status(&st0);
+        steam_lan_get_local_country(cc0);
+        steam_lan_answer_pending(1);
+    }
+
     if (argc > 1 && strcmp(argv[1], "--host") == 0) return run_host_mode();
     if (argc > 1 && strcmp(argv[1], "--client") == 0) return run_client_mode();
     if (argc > 2 && strcmp(argv[1], "--identity") == 0) return run_identity_mode(argv[2]);
