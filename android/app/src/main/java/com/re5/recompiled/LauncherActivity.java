@@ -95,6 +95,12 @@ public final class LauncherActivity extends Activity {
     }
 
     @Override
+    protected void onPause() {
+        main.removeCallbacks(extractPoll);   // tela fora de vista: sem timer; o serviço segue e o onResume religa
+        super.onPause();
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         refresh();
@@ -291,16 +297,48 @@ public final class LauncherActivity extends Activity {
         }, "re5-move").start();
     }
 
-    private static String percentText(int permille) {
-        return String.format(Locale.US, "%d%%", Math.max(0, Math.min(1000, permille)) / 10);
-    }
-
     private void showProgress(String file, long done, long total) {
+        int pm = total > 0 ? (int) Math.min(1000, done * 1000 / total) : 0;
         progressBar.setIndeterminate(false);
         progressBar.setMax(1000);
-        progressBar.setProgress(total > 0 ? (int) (done * 1000 / total) : 0);
-        progressPercent.setText(total > 0 ? percentText((int) (done * 1000 / total)) : "");
-        progressDetail.setText(GameStorage.formatSize(done) + L.t(" de ") + GameStorage.formatSize(total) + "\n" + file);
+        progressBar.setProgress(pm, true);
+        setIfChanged(progressPercent, total > 0 ? ExtractProgress.percent(pm, Locale.getDefault()) : "");
+        setIfChanged(progressDetail, GameStorage.formatSize(done) + L.t(" de ") + GameStorage.formatSize(total) + "\n" + file);
+    }
+
+    private static void setIfChanged(TextView v, CharSequence t) {
+        if (!t.toString().contentEquals(v.getText())) v.setText(t);   // evita relayout à toa a cada tique
+    }
+
+    /** Mostra o retrato do serviço: barra, %, "1,2 / 14,5 GB", velocidade, tempo restante e arquivo atual. */
+    private void showExtraction(ExtractService.State st) {
+        ExtractProgress.Snap sn = st.snap;
+        Locale loc = Locale.getDefault();
+        if (sn.determinate()) {
+            if (progressBar.isIndeterminate()) progressBar.setIndeterminate(false);
+            progressBar.setMax(1000);
+            progressBar.setProgress(sn.permille, true);
+        } else if (!progressBar.isIndeterminate()) {
+            progressBar.setIndeterminate(true);
+        }
+        setIfChanged(progressPercent, ExtractProgress.percent(sn.permille, loc));
+        if (st.title != null && !st.title.isEmpty()) setIfChanged(progressTitle, st.title);
+
+        StringBuilder d = new StringBuilder();
+        if (sn.done >= 0) d.append(ExtractProgress.sizes(sn.done, sn.total, loc));
+        if (sn.total > 0) {
+            String sp = ExtractProgress.speed(sn.bytesPerSec, loc), eta = ExtractProgress.eta(sn.etaSec);
+            d.append('\n');
+            if (sp.isEmpty() || eta.isEmpty()) d.append(L.t("calculando velocidade…"));
+            else d.append(sp).append(" · ").append(eta).append(' ').append(L.t("restantes"));
+        }
+        String file = st.detail == null ? "" : st.detail;
+        if (st.files > 0 || !file.isEmpty()) {
+            d.append('\n');
+            if (st.files > 0) d.append(st.files).append(' ').append(L.t("arquivos")).append(file.isEmpty() ? "" : " · ");
+            d.append(file);
+        }
+        setIfChanged(progressDetail, d);
     }
 
     private void openArchivePicker() {
@@ -347,18 +385,8 @@ public final class LauncherActivity extends Activity {
             ExtractService.State st = ExtractService.state;
             if (st.running) {
                 if (!busy) setBusy(true, L.t("Extraindo arquivos do jogo…"));
-                if (st.permille >= 0) {
-                    progressBar.setIndeterminate(false);
-                    progressBar.setMax(1000);
-                    progressBar.setProgress(st.permille);
-                    progressPercent.setText(percentText(st.permille));
-                } else {
-                    progressBar.setIndeterminate(true);
-                    progressPercent.setText("…");
-                }
-                if (st.title != null && !st.title.isEmpty()) progressTitle.setText(st.title);
-                progressDetail.setText((st.files > 0 ? st.files + L.t(" arquivos") + "\n" : "") + st.detail);
-                main.postDelayed(this, 500);
+                showExtraction(st);
+                main.postDelayed(this, 400);
                 return;
             }
             if (st.finished && !st.reported) {
@@ -587,12 +615,15 @@ public final class LauncherActivity extends Activity {
         progressPercent.setPadding(0, dp(6), 0, 0);
         prog.addView(progressPercent);
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(1000);
         progressBar.setProgressTintList(android.content.res.ColorStateList.valueOf(RED));
+        progressBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(0xFF3A3E46));   // trilho: antes cinza do tema, igual a "parada"
+        progressBar.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(RED));
         LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8));
         pbLp.setMargins(0, dp(10), 0, dp(8));
         prog.addView(progressBar, pbLp);
         progressDetail = text("", 12, TEXT_DIM, false);
-        progressDetail.setMaxLines(3);
+        progressDetail.setMaxLines(4);
         prog.addView(progressDetail);
         prog.setVisibility(View.GONE);
 

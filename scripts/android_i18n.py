@@ -805,6 +805,9 @@ T = {
 "Testes no jogo": ("In-game testing", "Pruebas en el juego", "游戏内测试", "Тестирование в игре", "ゲーム内テスト"),
 "Ferramentas": ("Tools", "Herramientas", "工具", "Инструменты", "ツール"),
 "Instalador": ("Installer", "Instalador", "安装程序", "Установщик", "インストーラー"),
+"restantes": ("left", "restantes", "剩余", "осталось", "残り"),
+"arquivos": ("files", "archivos", "个文件", "файлов", "ファイル"),
+"calculando velocidade…": ("calculating speed…", "calculando velocidad…", "正在计算速度…", "считаем скорость…", "速度を計算中…"),
 " e ": (" and ", " y ", "、", " и ", "、"),
 }
 
