@@ -130,8 +130,9 @@ DXVK como o resto do quadro); o editor de layout é o mesmo overlay em modo edi�
 - **Launcher**: grade de atalhos e `SettingsActivity` com abas (Gráficos, Controles, HUD,
   Desempenho, Rede, Avançado). Gráficos grava o `config.ini` do jogo (`GameConfigIni`: resolução,
   sombras, texturas, efeitos, iluminação, desfoque, `JobThread`) e variáveis do runtime
-  (`RE5_GFX`, `RE5_FPS_CAP`, `RE5VK_PRESENT`, `RE5VK_LATENCY`). FSR 1.0 e Turnip aparecem
-  desativados com o motivo (FSR: próxima versão, no re5vk; Turnip: só Adreno).
+  (`RE5_GFX`, `RE5_FPS_CAP`, `RE5VK_PRESENT`, `RE5VK_LATENCY`). O FSR 1.0 (seção própria em Gráficos: liga, escala,
+  nitidez, esticar; só no vk2) está descrito em `docs/INTEGRACAO_FSR.md`. O Turnip aparece desativado com o
+  motivo (só Adreno).
 - **HUD**: CPU do processo por `/proc/self/stat` (o `/proc/stat` é bloqueado desde o Android 8:
   era o 0%), GPU por `/sys/kernel/gpu/gpu_busy` e `gpu_clock` (Exynos/Mali; Adreno por kgsl),
   ms por quadro; itens e canto escolhidos no launcher.
