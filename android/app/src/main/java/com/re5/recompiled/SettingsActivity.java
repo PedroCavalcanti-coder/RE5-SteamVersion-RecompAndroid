@@ -157,16 +157,7 @@ public final class SettingsActivity extends Activity {
                 this::confirmClearCaches);
         disabledRow(L.t("OpenGL ES 3.x (RE5_GFX=gl)"),
                 L.t("Sem tradutor Direct3D 9 para GLES integrado. Para testar, informe RE5_D3D9_LIB em Avançado → re5_env.txt."));
-        if (isAdreno()) {
-            buildVulkanDriverRow();
-            switchPref(L.t("Modo Turbo GPU (Adreno)"),
-                    L.t("Mantém clocks altos da GPU Adreno (pode aumentar aquecimento)."),
-                    "gfx_adreno_turbo", false);
-        } else {
-            disabledRow(L.t("Driver Vulkan customizado"),
-                    L.t("Drivers AdrenoTools (Turnip) só funcionam em GPU Adreno (Snapdragon). Este aparelho usa ")
-                            + gpuFamily() + L.t(": fica o driver do sistema."));
-        }
+        buildDriverSection();
 
         section(L.t("Qualidade do jogo (config.ini)"));
         if (!ini.exists()) note(L.t("O config.ini aparece depois que o jogo abrir uma vez; até lá vale o padrão do jogo."));
@@ -434,9 +425,23 @@ public final class SettingsActivity extends Activity {
 
     // ------------------------------------------------------------------ utilidades
 
+    /** Driver Vulkan customizado e Modo Turbo: só em GPU Adreno; nas outras, a linha fica desligada e diz por quê. */
+    private void buildDriverSection() {
+        if (GpuDriverManager.supportedOnThisDevice()) {
+            buildVulkanDriverRow();
+            switchPref(L.t("Modo Turbo GPU (Adreno)"),
+                    L.t("Mantém clocks altos da GPU Adreno (pode aumentar aquecimento)."),
+                    "gfx_adreno_turbo", false);
+        } else {
+            disabledRow(L.t("Driver Vulkan customizado"),
+                    L.t("Só funciona em GPU Adreno (Snapdragon). Em GPU Mali (Exynos, Tensor, MediaTek) o Android não deixa um app trocar o driver sem root: fica o driver do sistema. Este aparelho: ")
+                            + GpuInfo.describe() + ".");
+        }
+    }
+
     private void buildVulkanDriverRow() {
         List<GpuDriverManager.DriverInfo> installed = GpuDriverManager.list(this);
-        String curId = prefs.getString("gfx_driver_id", "");
+        String curId = prefs.getString(GpuDriverManager.PREF_ID, "");
         String curLabel = L.t("Sistema (padrão)");
 
         String[] names = new String[installed.size() + 1];
@@ -453,9 +458,11 @@ public final class SettingsActivity extends Activity {
                 curLabel = d.displayLabel();
             }
         }
+        boolean blocked = sel > 0 && GpuDriverManager.isBlocked(this, curId);
+        if (blocked) curLabel = curLabel + L.t(" (desativado)");
 
         LinearLayout c = card(L.t("Driver Vulkan customizado"),
-                L.t("Turnip/Adreno (.zip) via AdrenoTools. Vale no DXVK e no Vulkan próprio."));
+                L.t("Turnip ou Qualcomm, num .zip do AdrenoTools que você escolhe. Vale no DXVK e no Vulkan 1.1 nativo; a troca vale na próxima vez que abrir o jogo."));
         TextView v = text(curLabel + "  ›", 13, TEXT_DIM, false);
         v.setMaxWidth(dp(150));
         v.setGravity(Gravity.END);
@@ -465,16 +472,40 @@ public final class SettingsActivity extends Activity {
             AlertDialog.Builder b = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                     .setTitle(L.t("Driver Vulkan customizado"))
                     .setSingleChoiceItems(names, selected, (d, w) -> {
-                        prefs.edit().putString("gfx_driver_id", ids[w]).apply();
+                        prefs.edit().putString(GpuDriverManager.PREF_ID, ids[w]).apply();
+                        if (!ids[w].isEmpty()) GpuDriverManager.unblock(this, ids[w]);   // escolher de novo = tentar de novo
                         d.dismiss();
                         showTab(tab);
                     })
+                    .setPositiveButton(L.t("Ajuda"), (d, w) -> showDriverHelp())
                     .setNeutralButton(L.t("Importar .zip…"), (d, w) -> launchDriverPicker());
             if (!installed.isEmpty()) {
                 b.setNegativeButton(L.t("Remover…"), (d, w) -> showRemoveDriverDialog(installed));
             }
             b.show();
         });
+
+        if (blocked) {
+            note(L.t("Desativado: o jogo fechou nos primeiros segundos com este driver. Toque na linha e escolha-o de novo para tentar outra vez."));
+        } else if (sel > 0) {
+            GpuDriverManager.DriverInfo d = installed.get(sel - 1);
+            if (!d.description.isEmpty()) note(d.description);
+        }
+        String last = GpuDriverManager.describeStatus(GpuDriverManager.readStatus(this));
+        if (last != null) note(last);
+    }
+
+    private void showDriverHelp() {
+        String msg = L.t("1. Pegue um driver para Adreno no formato AdrenoTools: um .zip com meta.json e um .so (Turnip/Mesa ou Qualcomm). O app não baixa nada sozinho.\n\n")
+                + L.t("2. Toque em Importar .zip: o app confere o pacote (ARM64, módulo HAL do Vulkan, versão do Android) e o copia para a pasta privada dele.\n\n")
+                + L.t("3. Escolha o driver na lista. Vale na próxima vez que abrir o jogo.\n\n")
+                + L.t("Se o driver não carregar, o jogo usa o do sistema e avisa o motivo. Se o jogo fechar nos primeiros segundos com ele, o driver é desativado sozinho.\n\n")
+                + L.t("GPU detectada: ") + GpuInfo.describe();
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(L.t("Driver Vulkan customizado"))
+                .setMessage(msg)
+                .setPositiveButton("OK", null)
+                .show();
     }
 
     private void launchDriverPicker() {
@@ -555,16 +586,6 @@ public final class SettingsActivity extends Activity {
                 });
             }
         }, "re5-driver-import").start();
-    }
-
-    private boolean isAdreno() {
-        return GpuInfo.isAdreno();
-    }
-
-    private String gpuFamily() {
-        String hw = (Build.HARDWARE + " " + (Build.VERSION.SDK_INT >= 31 ? Build.SOC_MODEL : "")).toLowerCase(Locale.ROOT);
-        if (GpuInfo.isMali()) return "GPU Mali";
-        return L.t("outra GPU");
     }
 
     private static String[] trAll(String[] a) {

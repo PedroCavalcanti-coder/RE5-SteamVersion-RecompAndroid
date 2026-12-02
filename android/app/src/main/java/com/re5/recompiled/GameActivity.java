@@ -335,24 +335,82 @@ public class GameActivity extends SDLActivity {
         } catch (Throwable ignored) {}
     }
 
+    // Driver Vulkan customizado (só Adreno). O carregamento é nativo (vk_loader.c); aqui ficam a decisão, a proteção
+    // contra driver que derruba o jogo e o aviso quando ele não foi usado. docs/INTEGRACAO_DRIVERS_GPU.md.
+    private int driverStatusPolls;
+    private final Runnable driverStableRunnable = () -> GpuDriverManager.endLaunch(GameActivity.this);
+    private final Runnable driverStatusRunnable = new Runnable() {
+        @Override public void run() {
+            GpuDriverManager.LoadStatus st = GpuDriverManager.readStatus(GameActivity.this);
+            if (st != null && st.state.equals("fallback")) {
+                Log.w(TAG, "driver Vulkan customizado não usado: " + st.reason);
+                toastLong(L.t("O driver de GPU customizado não foi usado: ") + GpuDriverManager.describeReason(st.reason)
+                        + L.t(". O jogo está com o driver do sistema."));
+                return;
+            }
+            if (st != null && st.state.equals("custom")) {
+                Log.i(TAG, "driver Vulkan customizado em uso: " + st.device + " Vulkan " + st.api);
+                return;
+            }
+            if (++driverStatusPolls < 75) hudHandler.postDelayed(this, 2000);
+        }
+    };
+
+    private void toastLong(String msg) {
+        try {
+            android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_LONG).show();
+        } catch (Throwable ignored) {}
+    }
+
     private void applyVulkanDriverEnv(SharedPreferences prefs) {
         try {
+            boolean adreno = GpuInfo.isAdreno();
             String nativeLibDir = getApplicationInfo().nativeLibraryDir;
             if (nativeLibDir != null && !nativeLibDir.isEmpty()) {
                 nativeSetenv("RE5VK_HOOK_DIR", nativeLibDir);
             }
-            GpuDriverManager.DriverInfo drv = GpuDriverManager.getSelected(this, prefs.getString("gfx_driver_id", ""));
-            if (drv != null) {
-                File tmpDir = new File(getCacheDir(), "adrenotools_tmp");
-                //noinspection ResultOfMethodCallIgnored
-                tmpDir.mkdirs();
-                nativeSetenv("RE5VK_DRIVER_PATH", drv.driverPathWithSlash());
-                nativeSetenv("RE5VK_DRIVER_LIB", drv.libraryName);
-                nativeSetenv("RE5VK_DRIVER_TMP", tmpDir.getAbsolutePath());
-            }
-            if (prefs.getBoolean("gfx_adreno_turbo", false)) {
+            if (adreno && prefs.getBoolean("gfx_adreno_turbo", false)) {
                 nativeSetenv("RE5VK_ADRENO_TURBO", "1");
             }
+
+            GpuDriverManager.clearStatus(this);
+            String crashed = GpuDriverManager.blockIfPreviousCrashed(this);
+            if (crashed != null) {
+                GpuDriverManager.DriverInfo c = GpuDriverManager.getSelected(this, crashed);
+                toastLong(L.t("O jogo fechou nos primeiros segundos com o driver de GPU ")
+                        + (c != null ? c.displayLabel() : crashed)
+                        + L.t(". Ele foi desativado e o jogo usa o driver do sistema; escolha-o de novo em Configurações para tentar outra vez."));
+            }
+            String id = prefs.getString(GpuDriverManager.PREF_ID, "");
+            if (id == null || id.isEmpty()) return;
+            if (!adreno) {
+                Log.w(TAG, "driver Vulkan customizado escolhido, mas a GPU não é Adreno: usando o do sistema");
+                return;
+            }
+            if (GpuDriverManager.isBlocked(this, id)) {
+                Log.w(TAG, "driver Vulkan customizado '" + id + "' desativado (o jogo caiu na vez anterior)");
+                return;
+            }
+            GpuDriverManager.DriverInfo drv = GpuDriverManager.getSelected(this, id);
+            if (drv == null) {
+                Log.w(TAG, "driver Vulkan customizado '" + id + "' ausente ou inválido: usando o do sistema");
+                toastLong(L.t("O driver de GPU escolhido não está mais instalado ou ficou inválido; o jogo usa o driver do sistema."));
+                return;
+            }
+            File tmpDir = new File(getCacheDir(), "adrenotools_tmp");
+            //noinspection ResultOfMethodCallIgnored
+            tmpDir.mkdirs();
+            nativeSetenv("RE5VK_DRIVER_PATH", drv.driverPathWithSlash());
+            nativeSetenv("RE5VK_DRIVER_LIB", drv.libraryName);
+            nativeSetenv("RE5VK_DRIVER_TMP", tmpDir.getAbsolutePath());
+            nativeSetenv("RE5VK_DRIVER_STATUS", GpuDriverManager.statusFile(this).getAbsolutePath());
+            String redirect = drv.redirectDirOrNull();
+            if (redirect != null) nativeSetenv("RE5VK_DRIVER_REDIRECT", redirect);
+            Log.i(TAG, "driver Vulkan customizado pedido: " + drv.displayLabel() + " (" + drv.driverPathWithSlash() + drv.libraryName + ")");
+
+            GpuDriverManager.beginLaunch(this, id);
+            hudHandler.postDelayed(driverStableRunnable, GpuDriverManager.STABLE_AFTER_MS);
+            hudHandler.postDelayed(driverStatusRunnable, 2000);
         } catch (Throwable t) {
             Log.w(TAG, "driver env: " + t);
         }
@@ -403,6 +461,7 @@ public class GameActivity extends SDLActivity {
     /** Chamado pelo runtime (ExitProcess, kernel32.c) na thread do jogo, logo antes do exit(). */
     @SuppressWarnings("unused")
     public void onNativeExit() {
+        GpuDriverManager.endLaunch(this);   // saída normal: não é queda do driver
         java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
         runOnUiThread(() -> {
             finish();
@@ -418,6 +477,9 @@ public class GameActivity extends SDLActivity {
     protected void onDestroy() {
         readingLog = false;
         hudHandler.removeCallbacks(hudRunnable);
+        hudHandler.removeCallbacks(driverStatusRunnable);
+        hudHandler.removeCallbacks(driverStableRunnable);
+        if (isFinishing()) GpuDriverManager.endLaunch(this);
         releaseNetworkLocks();
         InputManager im = (InputManager) getSystemService(INPUT_SERVICE);
         if (im != null) im.unregisterInputDeviceListener(deviceListener);

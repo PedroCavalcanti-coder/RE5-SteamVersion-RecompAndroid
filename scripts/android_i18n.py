@@ -806,6 +806,134 @@ T = {
 "Ferramentas": ("Tools", "Herramientas", "工具", "Инструменты", "ツール"),
 "Instalador": ("Installer", "Instalador", "安装程序", "Установщик", "インストーラー"),
 " e ": (" and ", " y ", "、", " и ", "、"),
+"O driver de GPU customizado não foi usado: ": (
+    "The custom GPU driver was not used: ",
+    "No se usó el driver de GPU personalizado: ",
+    "未使用自定义 GPU 驱动：",
+    "Пользовательский драйвер GPU не использован: ",
+    "カスタム GPU ドライバーは使われませんでした："),
+". O jogo está com o driver do sistema.": (
+    ". The game is using the system driver.",
+    ". El juego usa el driver del sistema.",
+    "。游戏正在使用系统驱动。",
+    ". Игра использует системный драйвер.",
+    "。ゲームはシステムのドライバーを使っています。"),
+"O jogo fechou nos primeiros segundos com o driver de GPU ": (
+    "The game closed within the first seconds with the GPU driver ",
+    "El juego se cerró en los primeros segundos con el driver de GPU ",
+    "游戏在最初几秒内关闭了，所用的 GPU 驱动是 ",
+    "Игра закрылась в первые секунды с драйвером GPU ",
+    "最初の数秒でゲームが終了しました。GPU ドライバー: "),
+". Ele foi desativado e o jogo usa o driver do sistema; escolha-o de novo em Configurações para tentar outra vez.": (
+    ". It was disabled and the game uses the system driver; pick it again in Settings to try once more.",
+    ". Se desactivó y el juego usa el driver del sistema; elígelo de nuevo en Ajustes para intentarlo otra vez.",
+    "。该驱动已被停用，游戏改用系统驱动；请在设置中重新选择它以再试一次。",
+    ". Он отключён, игра использует системный драйвер; выберите его снова в настройках, чтобы попробовать ещё раз.",
+    "。このドライバーは無効になり、ゲームはシステムのドライバーを使います。もう一度試すには設定で選び直してください。"),
+"O driver de GPU escolhido não está mais instalado ou ficou inválido; o jogo usa o driver do sistema.": (
+    "The chosen GPU driver is no longer installed or became invalid; the game uses the system driver.",
+    "El driver de GPU elegido ya no está instalado o dejó de ser válido; el juego usa el driver del sistema.",
+    "所选的 GPU 驱动已不再安装或已失效；游戏将使用系统驱动。",
+    "Выбранный драйвер GPU больше не установлен или стал недействительным; игра использует системный драйвер.",
+    "選択した GPU ドライバーはインストールされていないか無効になりました。ゲームはシステムのドライバーを使います。"),
+"Só funciona em GPU Adreno (Snapdragon). Em GPU Mali (Exynos, Tensor, MediaTek) o Android não deixa um app trocar o driver sem root: fica o driver do sistema. Este aparelho: ": (
+    "Only works on Adreno GPUs (Snapdragon). On Mali GPUs (Exynos, Tensor, MediaTek) Android does not let an app swap the driver without root: the system driver stays. This device: ",
+    "Solo funciona en GPU Adreno (Snapdragon). En GPU Mali (Exynos, Tensor, MediaTek) Android no deja que una app cambie el driver sin root: se queda el driver del sistema. Este dispositivo: ",
+    "仅适用于 Adreno GPU（骁龙）。在 Mali GPU（Exynos、Tensor、MediaTek）上，未 root 时 Android 不允许应用更换驱动：保持系统驱动。本设备：",
+    "Работает только на GPU Adreno (Snapdragon). На GPU Mali (Exynos, Tensor, MediaTek) Android не позволяет приложению подменять драйвер без root: остаётся системный. Это устройство: ",
+    "Adreno GPU（Snapdragon）でのみ動作します。Mali GPU（Exynos、Tensor、MediaTek）では root なしにアプリがドライバーを差し替えることはできず、システムのドライバーのままです。この端末："),
+" (desativado)": (" (disabled)", " (desactivado)", "（已停用）", " (отключён)", "（無効）"),
+"Turnip ou Qualcomm, num .zip do AdrenoTools que você escolhe. Vale no DXVK e no Vulkan 1.1 nativo; a troca vale na próxima vez que abrir o jogo.": (
+    "Turnip or Qualcomm, in an AdrenoTools .zip that you pick. Works with DXVK and native Vulkan 1.1; the change applies the next time you open the game.",
+    "Turnip o Qualcomm, en un .zip de AdrenoTools que tú eliges. Vale para DXVK y Vulkan 1.1 nativo; el cambio se aplica la próxima vez que abras el juego.",
+    "Turnip 或 Qualcomm，使用你选择的 AdrenoTools .zip。对 DXVK 和原生 Vulkan 1.1 都有效；下次打开游戏时生效。",
+    "Turnip или Qualcomm в .zip формата AdrenoTools на ваш выбор. Работает с DXVK и нативным Vulkan 1.1; изменение вступит в силу при следующем запуске игры.",
+    "Turnip または Qualcomm。選んだ AdrenoTools の .zip を使います。DXVK とネイティブ Vulkan 1.1 の両方で有効で、次にゲームを開いたときに反映されます。"),
+"Ajuda": ("Help", "Ayuda", "帮助", "Справка", "ヘルプ"),
+"Desativado: o jogo fechou nos primeiros segundos com este driver. Toque na linha e escolha-o de novo para tentar outra vez.": (
+    "Disabled: the game closed within the first seconds with this driver. Tap the row and pick it again to try once more.",
+    "Desactivado: el juego se cerró en los primeros segundos con este driver. Toca la fila y elígelo de nuevo para intentarlo otra vez.",
+    "已停用：游戏使用此驱动时在最初几秒内关闭。点按此行并重新选择它即可再试一次。",
+    "Отключён: с этим драйвером игра закрылась в первые секунды. Нажмите на строку и выберите его снова, чтобы попробовать ещё раз.",
+    "無効：このドライバーではゲームが最初の数秒で終了しました。この行をタップして選び直すと、もう一度試せます。"),
+"1. Pegue um driver para Adreno no formato AdrenoTools: um .zip com meta.json e um .so (Turnip/Mesa ou Qualcomm). O app não baixa nada sozinho.\n\n": (
+    "1. Get an Adreno driver in AdrenoTools format: a .zip with meta.json and a .so (Turnip/Mesa or Qualcomm). The app never downloads anything by itself.\n\n",
+    "1. Consigue un driver para Adreno en formato AdrenoTools: un .zip con meta.json y un .so (Turnip/Mesa o Qualcomm). La app no descarga nada por su cuenta.\n\n",
+    "1. 获取 AdrenoTools 格式的 Adreno 驱动：包含 meta.json 和一个 .so 的 .zip（Turnip/Mesa 或 Qualcomm）。应用不会自行下载任何内容。\n\n",
+    "1. Возьмите драйвер для Adreno в формате AdrenoTools: .zip с meta.json и файлом .so (Turnip/Mesa или Qualcomm). Приложение само ничего не скачивает.\n\n",
+    "1. AdrenoTools 形式の Adreno 用ドライバー（meta.json と .so を含む .zip。Turnip/Mesa または Qualcomm）を用意します。アプリが自動でダウンロードすることはありません。\n\n"),
+"2. Toque em Importar .zip: o app confere o pacote (ARM64, módulo HAL do Vulkan, versão do Android) e o copia para a pasta privada dele.\n\n": (
+    "2. Tap Import .zip: the app checks the package (ARM64, Vulkan HAL module, Android version) and copies it to its private folder.\n\n",
+    "2. Toca Importar .zip: la app comprueba el paquete (ARM64, módulo HAL de Vulkan, versión de Android) y lo copia a su carpeta privada.\n\n",
+    "2. 点按“导入 .zip”：应用会检查该包（ARM64、Vulkan HAL 模块、Android 版本），并将其复制到应用的私有文件夹。\n\n",
+    "2. Нажмите «Импортировать .zip»: приложение проверит пакет (ARM64, модуль HAL Vulkan, версия Android) и скопирует его в свою личную папку.\n\n",
+    "2. 「.zip をインポート」をタップすると、アプリがパッケージ（ARM64、Vulkan HAL モジュール、Android のバージョン）を確認し、アプリ専用フォルダーにコピーします。\n\n"),
+"3. Escolha o driver na lista. Vale na próxima vez que abrir o jogo.\n\n": (
+    "3. Pick the driver in the list. It applies the next time you open the game.\n\n",
+    "3. Elige el driver en la lista. Se aplica la próxima vez que abras el juego.\n\n",
+    "3. 在列表中选择该驱动。下次打开游戏时生效。\n\n",
+    "3. Выберите драйвер в списке. Он вступит в силу при следующем запуске игры.\n\n",
+    "3. 一覧からドライバーを選びます。次にゲームを開いたときに反映されます。\n\n"),
+"Se o driver não carregar, o jogo usa o do sistema e avisa o motivo. Se o jogo fechar nos primeiros segundos com ele, o driver é desativado sozinho.\n\n": (
+    "If the driver fails to load, the game uses the system one and tells you why. If the game closes within the first seconds with it, the driver is disabled automatically.\n\n",
+    "Si el driver no carga, el juego usa el del sistema y avisa del motivo. Si el juego se cierra en los primeros segundos con él, el driver se desactiva solo.\n\n",
+    "如果驱动加载失败，游戏会改用系统驱动并告知原因。如果游戏在使用它的最初几秒内关闭，该驱动会被自动停用。\n\n",
+    "Если драйвер не загрузится, игра использует системный и сообщит причину. Если с ним игра закроется в первые секунды, драйвер отключится автоматически.\n\n",
+    "ドライバーを読み込めない場合、ゲームはシステムのドライバーを使い、理由を表示します。このドライバーで最初の数秒にゲームが終了した場合は、自動的に無効になります。\n\n"),
+"GPU detectada: ": ("Detected GPU: ", "GPU detectada: ", "检测到的 GPU：", "Обнаруженный GPU: ", "検出された GPU："),
+"Não consegui ler o arquivo .zip.": (
+    "I could not read the .zip file.", "No pude leer el archivo .zip.", "无法读取该 .zip 文件。", "Не удалось прочитать файл .zip.", ".zip ファイルを読み込めませんでした。"),
+"O .zip tem arquivos demais para ser um driver.": (
+    "The .zip has too many files to be a driver.", "El .zip tiene demasiados archivos para ser un driver.", "该 .zip 的文件过多，不像是驱动。", "В .zip слишком много файлов для драйвера.", "この .zip はドライバーにしてはファイル数が多すぎます。"),
+"O .zip é grande demais (limite de 128 MB descompactado).": (
+    "The .zip is too big (limit 128 MB uncompressed).", "El .zip es demasiado grande (límite de 128 MB descomprimido).", "该 .zip 过大（解压后上限 128 MB）。", "Файл .zip слишком большой (предел 128 МБ после распаковки).", ".zip が大きすぎます（展開後 128 MB まで）。"),
+"O .zip tem um caminho inválido (fora da pasta do driver): ": (
+    "The .zip has an invalid path (outside the driver folder): ", "El .zip tiene una ruta no válida (fuera de la carpeta del driver): ", "该 .zip 含有无效路径（位于驱动文件夹之外）：", "В .zip недопустимый путь (за пределами папки драйвера): ", ".zip に無効なパスがあります（ドライバーのフォルダーの外）："),
+"Erro ao gravar os arquivos do driver (sem espaço?): ": (
+    "Error writing the driver files (out of space?): ", "Error al escribir los archivos del driver (¿sin espacio?): ", "写入驱动文件出错（空间不足？）：", "Ошибка записи файлов драйвера (нет места?): ", "ドライバーのファイルを書き込めませんでした（空き容量不足？）："),
+"O .zip tem mais de um meta.json: não sei qual é o driver.": (
+    "The .zip has more than one meta.json: I cannot tell which one is the driver.", "El .zip tiene más de un meta.json: no sé cuál es el driver.", "该 .zip 含有多个 meta.json：无法确定哪个是驱动。", "В .zip больше одного meta.json: не понятно, какой из них драйвер.", ".zip に meta.json が複数あります。どれがドライバーか判断できません。"),
+"Formato de pacote não suportado (schemaVersion ": (
+    "Unsupported package format (schemaVersion ", "Formato de paquete no compatible (schemaVersion ", "不支持的包格式（schemaVersion ", "Неподдерживаемый формат пакета (schemaVersion ", "未対応のパッケージ形式です（schemaVersion "),
+"A biblioteca não é um arquivo .so válido: ": (
+    "The library is not a valid .so file: ", "La biblioteca no es un archivo .so válido: ", "该库不是有效的 .so 文件：", "Библиотека не является корректным файлом .so: ", "このライブラリは有効な .so ファイルではありません："),
+"A biblioteca não é ARM64 de 64 bits (o app só roda drivers arm64-v8a): ": (
+    "The library is not 64-bit ARM64 (the app only runs arm64-v8a drivers): ", "La biblioteca no es ARM64 de 64 bits (la app solo ejecuta drivers arm64-v8a): ", "该库不是 64 位 ARM64（应用只能运行 arm64-v8a 驱动）：", "Библиотека не 64-битная ARM64 (приложение запускает только драйверы arm64-v8a): ", "このライブラリは 64 ビット ARM64 ではありません（アプリは arm64-v8a のドライバーのみ実行できます）："),
+"A biblioteca não é uma biblioteca compartilhada (.so): ": (
+    "The library is not a shared library (.so): ", "La biblioteca no es una biblioteca compartida (.so): ", "该库不是共享库（.so）：", "Библиотека не является разделяемой (.so): ", "このライブラリは共有ライブラリ（.so）ではありません："),
+"A biblioteca não é um driver Vulkan de Android (falta o módulo HAL 'HMI'). Pacotes de ICD (Winlator, Linux) não servem: use um pacote do AdrenoTools: ": (
+    "The library is not an Android Vulkan driver (the 'HMI' HAL module is missing). ICD packages (Winlator, Linux) do not work: use an AdrenoTools package: ",
+    "La biblioteca no es un driver Vulkan de Android (falta el módulo HAL 'HMI'). Los paquetes ICD (Winlator, Linux) no sirven: usa un paquete de AdrenoTools: ",
+    "该库不是 Android Vulkan 驱动（缺少 HAL 模块“HMI”）。ICD 包（Winlator、Linux）不适用：请使用 AdrenoTools 包：",
+    "Библиотека не является драйвером Vulkan для Android (нет модуля HAL «HMI»). Пакеты ICD (Winlator, Linux) не подходят: используйте пакет AdrenoTools: ",
+    "このライブラリは Android 用 Vulkan ドライバーではありません（HAL モジュール「HMI」がありません）。ICD パッケージ（Winlator、Linux）は使えません。AdrenoTools のパッケージを使ってください："),
+"as configurações do driver estavam incompletas": (
+    "the driver settings were incomplete", "los ajustes del driver estaban incompletos", "驱动设置不完整", "настройки драйвера были неполными", "ドライバーの設定が不完全でした"),
+"faltam os ganchos do AdrenoTools no app": (
+    "the AdrenoTools hooks are missing from the app", "faltan los hooks de AdrenoTools en la app", "应用中缺少 AdrenoTools 钩子库", "в приложении нет хуков AdrenoTools", "アプリに AdrenoTools のフックがありません"),
+"o arquivo do driver não foi encontrado": (
+    "the driver file was not found", "no se encontró el archivo del driver", "找不到驱动文件", "файл драйвера не найден", "ドライバーのファイルが見つかりませんでした"),
+"o Android recusou abrir o driver (pode ser incompatível com este aparelho)": (
+    "Android refused to open the driver (it may be incompatible with this device)", "Android rechazó abrir el driver (puede ser incompatible con este dispositivo)", "Android 拒绝打开该驱动（可能与此设备不兼容）", "Android отказался открыть драйвер (возможно, он несовместим с этим устройством)", "Android がドライバーを開くのを拒否しました（この端末と互換性がない可能性があります）"),
+"o carregador Vulkan não respondeu": (
+    "the Vulkan loader did not respond", "el cargador de Vulkan no respondió", "Vulkan 加载器没有响应", "загрузчик Vulkan не ответил", "Vulkan ローダーが応答しませんでした"),
+"o Android usou o driver do sistema no lugar dele": (
+    "Android used the system driver instead of it", "Android usó el driver del sistema en su lugar", "Android 改用了系统驱动", "Android использовал вместо него системный драйвер", "Android が代わりにシステムのドライバーを使いました"),
+"o driver não conseguiu criar uma instância Vulkan": (
+    "the driver could not create a Vulkan instance", "el driver no pudo crear una instancia de Vulkan", "该驱动无法创建 Vulkan 实例", "драйвер не смог создать экземпляр Vulkan", "ドライバーが Vulkan インスタンスを作成できませんでした"),
+"o driver não achou a GPU": (
+    "the driver did not find the GPU", "el driver no encontró la GPU", "该驱动没有找到 GPU", "драйвер не нашёл GPU", "ドライバーが GPU を見つけられませんでした"),
+"o driver só tem Vulkan 1.0 (o jogo precisa do 1.1)": (
+    "the driver only has Vulkan 1.0 (the game needs 1.1)", "el driver solo tiene Vulkan 1.0 (el juego necesita 1.1)", "该驱动只有 Vulkan 1.0（游戏需要 1.1）", "у драйвера только Vulkan 1.0 (игре нужен 1.1)", "ドライバーは Vulkan 1.0 のみです（ゲームには 1.1 が必要です）"),
+"este build do app não inclui o AdrenoTools": (
+    "this app build does not include AdrenoTools", "esta compilación de la app no incluye AdrenoTools", "此应用版本不包含 AdrenoTools", "эта сборка приложения не включает AdrenoTools", "このビルドのアプリには AdrenoTools が含まれていません"),
+"motivo desconhecido": ("unknown reason", "motivo desconocido", "原因未知", "причина неизвестна", "理由は不明です"),
+"Última partida: driver customizado em uso": (
+    "Last session: custom driver in use", "Última partida: driver personalizado en uso", "上一局：正在使用自定义驱动", "Последний запуск: используется пользовательский драйвер", "前回：カスタムドライバー使用中"),
+"Última partida: usou o driver do sistema, porque ": (
+    "Last session: used the system driver, because ", "Última partida: usó el driver del sistema, porque ", "上一局：使用了系统驱动，因为", "Последний запуск: использован системный драйвер, потому что ", "前回：システムのドライバーを使いました。理由："),
+"Última partida: o jogo fechou enquanto carregava o driver.": (
+    "Last session: the game closed while loading the driver.", "Última partida: el juego se cerró mientras cargaba el driver.", "上一局：游戏在加载驱动时关闭。", "Последний запуск: игра закрылась во время загрузки драйвера.", "前回：ドライバーの読み込み中にゲームが終了しました。"),
 }
 
 LANGS = ["en", "es", "zh", "ru", "ja"]
