@@ -9,11 +9,18 @@
  *   - os triângulos dos controles (re5_tui_build), desenhados por touch_ui_draw.c.
  *
  * Arquivo de layout (RE5_TOUCH_CFG ou <game_root>/touch_layout.cfg), escrito pelo app:
- *   enabled=1  opacity=0.85  scale=1.0  look_sens=1.0  invert_y=0  vibration=1
- *   menu_buttons=0  hide_with_pad=1          (opções)
+ *   enabled=1  opacity=0.85 (0,01..1)  scale=1.0  look_sens=1.0  invert_y=0  vibration=1
+ *   menu_buttons=0  hide_with_pad=0          (opções; hide_with_pad só esconde se ligado)
+ *   stick_mode=0 (0 flutuante, 1 fixo)  stick_dead=0.10  stick_curve=1.0  stick_size=1.0
+ *   hide_<id>=1    (esconde um botão; vale para todos menos o analógico)
  *   <id>=x,y,s     (fração da tela do centro e escala; id = dpad, stick, fire, partner,
  *                   inventory, map, action, knife, aim, reload, run, switch, pause,
- *                   menu_back, menu_ok)
+ *                   menu_back, menu_ok, qturn)
+ *
+ * Os controles ficam SEMPRE visíveis (menus, vídeos e carregamentos incluídos); só somem se o
+ * usuário os esconder no painel (enabled=0) ou, se ligado, com controle físico em uso. O painel
+ * lateral (Java, botão voltar do aparelho) manda opções ao vivo por JNI (re5_tui_set_option) e
+ * avisa quando abre (re5_tui_set_panel): aberto, os dedos são soltos e novos toques são ignorados.
  *
  * Todas as funções públicas travam o mesmo mutex: o evento chega na thread que bombeia a
  * fila do user32 e o tick/desenho roda na thread de render.
@@ -35,10 +42,12 @@
 #define STICK_DEAD    0.10f
 #define FIRE_AIM_MS   150u
 #define RELOAD_MS     350u
+#define QTURN_MS      300u      /* virada rápida: analógico para trás + A por este tempo */
+#define STICK_GRAB    1.30f     /* analógico fixo: o dedo "pega" a até 1,3 raio do centro */
 #define MAX_F         10
 #define PI_F          3.14159265f
 
-enum { ACT_HOLD, ACT_RUN, ACT_AIM, ACT_KNIFE, ACT_FIRE, ACT_RELOAD, ACT_INV, ACT_DPAD, ACT_STICK };
+enum { ACT_HOLD, ACT_RUN, ACT_AIM, ACT_KNIFE, ACT_FIRE, ACT_RELOAD, ACT_INV, ACT_DPAD, ACT_STICK, ACT_QTURN };
 enum { SHOW_ALWAYS, SHOW_GAMEPLAY, SHOW_MENU, SHOW_MENU_BUTTONS };
 enum { R_NONE, R_CTL, R_STICK, R_LOOK, R_PENDING, R_DRAG };
 
@@ -52,19 +61,20 @@ typedef struct {
 static const def_t k_def[RE5_TUI_COUNT] = {
     [RE5_TUI_DPAD]      = {"dpad", "", ACT_DPAD, SHOW_ALWAYS, 0, 0.085f, 0.33f, 104},
     [RE5_TUI_STICK]     = {"stick", "", ACT_STICK, SHOW_ALWAYS, 0, 0.125f, 0.74f, 132},
-    [RE5_TUI_FIRE]      = {"fire", "TIRO", ACT_FIRE, SHOW_GAMEPLAY, 0, 0.285f, 0.58f, 86},
-    [RE5_TUI_PARTNER]   = {"partner", "PAR", ACT_HOLD, SHOW_GAMEPLAY, RE5_TOUCH_B, 0.795f, 0.24f, 58},
-    [RE5_TUI_INVENTORY] = {"inventory", "INV", ACT_INV, SHOW_GAMEPLAY, RE5_TOUCH_Y, 0.86f, 0.24f, 58},
-    [RE5_TUI_MAP]       = {"map", "MAPA", ACT_HOLD, SHOW_GAMEPLAY, RE5_TOUCH_RB, 0.925f, 0.24f, 58},
-    [RE5_TUI_ACTION]    = {"action", "A\xC7\xC3O", ACT_HOLD, SHOW_GAMEPLAY, RE5_TOUCH_X, 0.845f, 0.42f, 66},
-    [RE5_TUI_KNIFE]     = {"knife", "FACA", ACT_KNIFE, SHOW_GAMEPLAY, 0, 0.935f, 0.45f, 62},
-    [RE5_TUI_AIM]       = {"aim", "MIRA", ACT_AIM, SHOW_GAMEPLAY, 0, 0.757f, 0.52f, 76},
-    [RE5_TUI_RELOAD]    = {"reload", "RECAR", ACT_RELOAD, SHOW_GAMEPLAY, 0, 0.865f, 0.665f, 72},
-    [RE5_TUI_RUN]       = {"run", "CORRE", ACT_RUN, SHOW_GAMEPLAY, 0, 0.74f, 0.76f, 68},
+    [RE5_TUI_FIRE]      = {"fire", "TIRO", ACT_FIRE, SHOW_ALWAYS, 0, 0.285f, 0.58f, 86},
+    [RE5_TUI_PARTNER]   = {"partner", "PAR", ACT_HOLD, SHOW_ALWAYS, RE5_TOUCH_B, 0.795f, 0.24f, 58},
+    [RE5_TUI_INVENTORY] = {"inventory", "INV", ACT_INV, SHOW_ALWAYS, RE5_TOUCH_Y, 0.86f, 0.24f, 58},
+    [RE5_TUI_MAP]       = {"map", "MAPA", ACT_HOLD, SHOW_ALWAYS, RE5_TOUCH_RB, 0.925f, 0.24f, 58},
+    [RE5_TUI_ACTION]    = {"action", "A\xC7\xC3O", ACT_HOLD, SHOW_ALWAYS, RE5_TOUCH_X, 0.845f, 0.42f, 66},
+    [RE5_TUI_KNIFE]     = {"knife", "FACA", ACT_KNIFE, SHOW_ALWAYS, 0, 0.935f, 0.45f, 62},
+    [RE5_TUI_AIM]       = {"aim", "MIRA", ACT_AIM, SHOW_ALWAYS, 0, 0.757f, 0.52f, 76},
+    [RE5_TUI_RELOAD]    = {"reload", "RECAR", ACT_RELOAD, SHOW_ALWAYS, 0, 0.865f, 0.665f, 72},
+    [RE5_TUI_RUN]       = {"run", "CORRE", ACT_RUN, SHOW_ALWAYS, 0, 0.74f, 0.76f, 68},
     [RE5_TUI_SWITCH]    = {"switch", "TROCA", ACT_HOLD, SHOW_ALWAYS, RE5_TOUCH_BACK, 0.378f, 0.935f, 48},
     [RE5_TUI_PAUSE]     = {"pause", "II", ACT_HOLD, SHOW_ALWAYS, RE5_TOUCH_START, 0.49f, 0.935f, 48},
     [RE5_TUI_MENU_BACK] = {"menu_back", "VOLTAR", ACT_HOLD, SHOW_MENU, RE5_TOUCH_B, 0.60f, 0.70f, 64},
     [RE5_TUI_MENU_OK]   = {"menu_ok", "OK", ACT_HOLD, SHOW_MENU_BUTTONS, RE5_TOUCH_A, 0.64f, 0.45f, 72},
+    [RE5_TUI_QTURN]     = {"qturn", "VIRAR", ACT_QTURN, SHOW_ALWAYS, 0, 0.665f, 0.36f, 52},
 };
 
 typedef struct {
@@ -85,29 +95,43 @@ static struct {
     /* opções */
     int   enabled, invert_y, vibration, menu_buttons, hide_with_pad;
     float opacity, scale, look_sens;
+    int   stick_fixed;                       /* analógico fixo (1) ou flutuante (0) */
+    float stick_dead, stick_curve, stick_size;
+    int   off[RE5_TUI_COUNT];                /* botão escondido pelo usuário (hide_<id>) */
     /* contexto */
     float aspect;
-    int   gameplay, hidden;
+    int   gameplay, hidden, panel;           /* panel: o painel lateral (Java) está aberto */
     /* estado */
     ctl_t    c[RE5_TUI_COUNT];
     finger_t f[MAX_F];
     int      inv_mode;
     int      stick_slot, look_slot;
-    float    sbx, sby, skx, sky, lx, ly;     /* analógico flutuante: base, botão, saída */
+    float    sbx, sby, skx, sky, lx, ly;     /* analógico: base, botão, saída */
     float    look_ax, look_ay, rx, ry;       /* câmera: arrasto acumulado e saída */
-    uint32_t look_ms;
-    int      fire_on, reload_on, reload_aim;
-    uint32_t fire_ms, reload_ms;
+    uint32_t look_ms, last_ms;
+    int      fire_on, reload_on, reload_aim, qturn_on;
+    uint32_t fire_ms, reload_ms, qturn_ms;
+    int      vib_pending;                    /* vibrar depois de soltar o mutex (a chamada JNI bloqueia) */
     /* último enviado ao runtime */
     int      sent_valid;
     uint32_t sent_b;
     float    sent_ax[4], sent_lt, sent_rt;
 } g;
 
+/* O mutex nasce no primeiro uso, que pode vir de duas threads ao mesmo tempo (o laço de eventos,
+ * o render e agora a thread de UI do Android pelo JNI): criação por CAS, sem corrida. */
 static void lock(void)
 {
-    if (!g.mu) g.mu = SDL_CreateMutex();
-    SDL_LockMutex(g.mu);
+    SDL_mutex *m = g.mu;
+    if (!m) {
+        SDL_mutex *n = SDL_CreateMutex();
+        if (SDL_AtomicCASPtr((void **)&g.mu, NULL, n)) m = n;
+        else {
+            SDL_DestroyMutex(n);
+            m = g.mu;
+        }
+    }
+    SDL_LockMutex(m);
 }
 
 static void unlock(void) { SDL_UnlockMutex(g.mu); }
@@ -149,7 +173,11 @@ static void vibrate(void) {}
 
 /* ---------------------------------------------------------------- geometria */
 
-static float size_of(int i) { return dp(k_def[i].dsz) * g.c[i].scale * g.scale; }
+static float size_of(int i)
+{
+    float sz = dp(k_def[i].dsz) * g.c[i].scale * g.scale;
+    return i == RE5_TUI_STICK ? sz * g.stick_size : sz;
+}
 
 /* Centro em alturas de tela, preso à tela. */
 static void center_of(int i, float *cx, float *cy)
@@ -162,6 +190,7 @@ static void center_of(int i, float *cx, float *cy)
 static int visible(int i)
 {
     if (!g.enabled || g.hidden) return 0;
+    if (g.off[i] && i != RE5_TUI_STICK) return 0;
     switch (k_def[i].show) {
     case SHOW_GAMEPLAY: return g.gameplay;
     case SHOW_MENU: return !g.gameplay;
@@ -181,50 +210,81 @@ static void stick_visual_reset(void)
 
 /* ---------------------------------------------------------------- estado */
 
-void re5_tui_reset(void)
+static void release_all(void);
+
+/* Layout e opções de fábrica (o que o arquivo não disser fica assim). Com o mutex travado. */
+static void defaults(void)
 {
-    lock();
-    memset(&g.c, 0, sizeof g.c);
-    memset(&g.f, 0, sizeof g.f);
     for (int i = 0; i < RE5_TUI_COUNT; i++) {
         g.c[i].x = k_def[i].dx;
         g.c[i].y = k_def[i].dy;
         g.c[i].scale = 1.0f;
-        g.c[i].finger = -1;
+        g.off[i] = 0;
     }
     g.enabled = 1;
     g.invert_y = 0;
     g.vibration = 1;
     g.menu_buttons = 0;
-    g.hide_with_pad = 1;
+    g.hide_with_pad = 0;   /* sempre visíveis: só somem se o usuário pedir */
     g.opacity = 0.85f;
     g.scale = 1.0f;
     g.look_sens = 1.0f;
+    g.stick_fixed = 0;
+    g.stick_dead = STICK_DEAD;
+    g.stick_curve = 1.0f;
+    g.stick_size = 1.0f;
+}
+
+void re5_tui_reset(void)
+{
+    lock();
+    memset(&g.c, 0, sizeof g.c);
+    memset(&g.f, 0, sizeof g.f);
+    for (int i = 0; i < RE5_TUI_COUNT; i++) g.c[i].finger = -1;
+    defaults();
     g.aspect = 16.0f / 9.0f;
     g.gameplay = 0;
     g.hidden = 0;
+    g.panel = 0;
     g.inv_mode = 0;
     g.stick_slot = g.look_slot = -1;
     g.lx = g.ly = g.rx = g.ry = g.look_ax = g.look_ay = 0;
-    g.fire_on = g.reload_on = 0;
+    g.fire_on = g.reload_on = g.qturn_on = 0;
+    g.vib_pending = 0;
     g.sent_valid = 0;
     stick_visual_reset();
     unlock();
 }
 
-void re5_tui_set_option(const char *key, float v)
+static void set_option_locked(const char *key, float v)
 {
-    lock();
     if (!strcmp(key, "enabled")) g.enabled = v != 0.0f;
-    else if (!strcmp(key, "opacity")) g.opacity = clampf(v, 0.2f, 1.0f);
+    else if (!strcmp(key, "opacity")) g.opacity = clampf(v, 0.01f, 1.0f);
     else if (!strcmp(key, "scale")) g.scale = clampf(v, 0.6f, 1.6f);
     else if (!strcmp(key, "look_sens")) g.look_sens = clampf(v, 0.3f, 4.0f);
     else if (!strcmp(key, "invert_y")) g.invert_y = v != 0.0f;
     else if (!strcmp(key, "vibration")) g.vibration = v != 0.0f;
     else if (!strcmp(key, "menu_buttons")) g.menu_buttons = v != 0.0f;
     else if (!strcmp(key, "hide_with_pad")) g.hide_with_pad = v != 0.0f;
-    else RE5_WARN("touch_ui", "opção de toque desconhecida: %s", key);
-    stick_visual_reset();
+    else if (!strcmp(key, "stick_mode")) g.stick_fixed = v != 0.0f;
+    else if (!strcmp(key, "stick_dead")) g.stick_dead = clampf(v, 0.0f, 0.5f);
+    else if (!strcmp(key, "stick_curve")) g.stick_curve = clampf(v, 0.5f, 2.0f);
+    else if (!strcmp(key, "stick_size")) g.stick_size = clampf(v, 0.5f, 2.0f);
+    else if (!strncmp(key, "hide_", 5) && strcmp(key, "hide_with_pad") != 0) {
+        for (int i = 0; i < RE5_TUI_COUNT; i++)
+            if (!strcmp(key + 5, k_def[i].id)) {
+                g.off[i] = v != 0.0f;
+                return;
+            }
+        RE5_WARN("touch_ui", "botão desconhecido em %s", key);
+    } else RE5_WARN("touch_ui", "opção de toque desconhecida: %s", key);
+}
+
+void re5_tui_set_option(const char *key, float v)
+{
+    lock();
+    set_option_locked(key, v);
+    if (g.stick_slot < 0) stick_visual_reset();   /* com o dedo no analógico, não o tira do lugar */
     unlock();
 }
 
@@ -242,25 +302,37 @@ int re5_tui_load(const char *path)
         int ctl = -1;
         for (int i = 0; i < RE5_TUI_COUNT; i++)
             if (!strcmp(key, k_def[i].id)) ctl = i;
+        lock();
         if (ctl >= 0) {
             float x, y, s;
             if (sscanf(val, "%f,%f,%f", &x, &y, &s) == 3) {
-                lock();
                 g.c[ctl].x = clampf(x, 0.0f, 1.0f);
                 g.c[ctl].y = clampf(y, 0.0f, 1.0f);
                 g.c[ctl].scale = clampf(s, 0.5f, 2.0f);
-                stick_visual_reset();
-                unlock();
                 n++;
             }
         } else {
-            re5_tui_set_option(key, (float)atof(val));
+            set_option_locked(key, (float)atof(val));
             n++;
         }
+        if (g.stick_slot < 0) stick_visual_reset();
+        unlock();
     }
     fclose(fp);
     RE5_INFO("touch_ui", "layout de toque lido de %s (%d entradas)", path, n);
     return 1;
+}
+
+/* Recarrega tudo do arquivo (o app salvou outro layout/opções): solta os dedos e volta ao padrão
+ * antes de ler, para o que sumiu do arquivo (restaurar padrão) voltar ao padrão. */
+int re5_tui_apply_file(const char *path)
+{
+    lock();
+    release_all();
+    defaults();
+    stick_visual_reset();
+    unlock();
+    return re5_tui_load(path);
 }
 
 void re5_tui_set_aspect(float a)
@@ -280,6 +352,7 @@ static void flush(uint32_t ms)
 {
     uint32_t b = 0;
     float lt = 0, rt = 0, ax[4] = {0, 0, 0, 0};
+    g.last_ms = ms;
     if (g.enabled && !g.hidden) {
         ctl_t *c = g.c;
         for (int i = 0; i < RE5_TUI_COUNT; i++)
@@ -310,6 +383,14 @@ static void flush(uint32_t ms)
         ax[1] = g.ly;
         ax[2] = g.rx;
         ax[3] = g.ry;
+        if (g.qturn_on) {      /* virada rápida: analógico para trás + A (correr) */
+            if (ms - g.qturn_ms < QTURN_MS) {
+                b |= RE5_TOUCH_A;
+                ax[1] = -1.0f;
+            } else {
+                g.qturn_on = 0;
+            }
+        }
     }
     if (g.sent_valid && b == g.sent_b && lt == g.sent_lt && rt == g.sent_rt && !memcmp(ax, g.sent_ax, sizeof ax)) return;
     g.sent_valid = 1;
@@ -371,6 +452,14 @@ static int hit(float x, float y)
     return best;
 }
 
+/* Analógico fixo: o dedo caiu na área do analógico (até STICK_GRAB raios do centro)? */
+static int in_stick_zone(float x, float y)
+{
+    float cx, cy, r = size_of(RE5_TUI_STICK) * 0.5f * STICK_GRAB;
+    center_of(RE5_TUI_STICK, &cx, &cy);
+    return (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r;
+}
+
 static uint32_t dpad_dir(float x, float y)
 {
     float cx, cy;
@@ -398,28 +487,38 @@ static void release_gameplay_latches(void)
 {
     g.c[RE5_TUI_RUN].latched = g.c[RE5_TUI_AIM].latched = g.c[RE5_TUI_KNIFE].latched = 0;
     g.fire_on = 0;
+    g.qturn_on = 0;
 }
 
+/* Analógico: zona morta radial com reescala (sem degrau na saída da zona morta) e curva de resposta
+ * (expoente: <1 mais sensível perto do centro, >1 mais fino). Flutuante: passou da borda, a base
+ * acompanha o dedo. Fixo: a base não sai do lugar e o botão fica preso ao raio. */
 static void stick_update(float x, float y)
 {
     float r = size_of(RE5_TUI_STICK) * 0.5f;
     float dx = x - g.sbx, dy = y - g.sby, dist = sqrtf(dx * dx + dy * dy);
-    if (dist > r) {   /* passou da borda: a base acompanha o dedo */
+    if (dist > r) {
         float over = dist - r;
-        g.sbx += dx / dist * over;
-        g.sby += dy / dist * over;
-        dx = x - g.sbx;
-        dy = y - g.sby;
+        if (!g.stick_fixed) {
+            g.sbx += dx / dist * over;
+            g.sby += dy / dist * over;
+            dx = x - g.sbx;
+            dy = y - g.sby;
+        } else {
+            dx *= r / dist;
+            dy *= r / dist;
+        }
         dist = r;
     }
     g.skx = g.sbx + dx;
     g.sky = g.sby + dy;
     float mag = dist / r;
-    if (mag < STICK_DEAD || dist == 0.0f) {
+    if (mag < g.stick_dead || dist == 0.0f) {
         g.lx = g.ly = 0;
         return;
     }
-    float out = fminf(1.0f, (mag - STICK_DEAD) / (1.0f - STICK_DEAD));
+    float out = fminf(1.0f, (mag - g.stick_dead) / (1.0f - g.stick_dead));
+    if (g.stick_curve != 1.0f) out = powf(out, g.stick_curve);
     g.lx = dx / dist * out;
     g.ly = -dy / dist * out;   /* XInput: Y para cima positivo */
 }
@@ -429,8 +528,12 @@ static void stick_start(int s, float x, float y)
     float r = size_of(RE5_TUI_STICK) * 0.5f;
     g.stick_slot = s;
     g.f[s].role = R_STICK;
-    g.sbx = fmaxf(r * 0.6f, x);
-    g.sby = fminf(1.0f - r * 0.6f, fmaxf(r, y));
+    if (g.stick_fixed) {
+        center_of(RE5_TUI_STICK, &g.sbx, &g.sby);
+    } else {
+        g.sbx = fmaxf(r * 0.6f, x);
+        g.sby = fminf(1.0f - r * 0.6f, fmaxf(r, y));
+    }
     g.skx = x;
     g.sky = y;
     stick_update(x, y);
@@ -475,6 +578,10 @@ static void press(int s, int ctl, float x, float y, uint32_t ms)
             g.reload_ms = ms;
         }
         return;
+    case ACT_QTURN:   /* um toque = um pulso (QTURN_MS) de "para trás + A" */
+        g.qturn_on = 1;
+        g.qturn_ms = ms;
+        return;
     case ACT_FIRE:
         fg->role = R_CTL;
         fg->ctl = ctl;
@@ -507,6 +614,23 @@ static void press(int s, int ctl, float x, float y, uint32_t ms)
     }
 }
 
+/* Solta o dedo do slot sem clique (id repetido, troca de contexto, fim do toque). */
+static void finger_cancel(int s)
+{
+    finger_t *fg = &g.f[s];
+    if (fg->role == R_DRAG) pointer(RE5_TOUCH_PTR_UP, fg->x, fg->y);
+    if (fg->role == R_CTL && fg->ctl >= 0) {
+        g.c[fg->ctl].finger = -1;
+        if (fg->ctl == RE5_TUI_DPAD) g.c[fg->ctl].dpad = 0;
+        if (fg->ctl == RE5_TUI_FIRE) g.fire_on = 0;
+    }
+    if (g.stick_slot == s) {
+        g.lx = g.ly = 0;
+        stick_visual_reset();
+    }
+    slot_free(s);
+}
+
 static void release_all(void)
 {
     for (int i = 0; i < RE5_TUI_COUNT; i++) {
@@ -515,6 +639,7 @@ static void release_all(void)
     }
     release_gameplay_latches();
     g.reload_on = 0;
+    g.inv_mode = 0;
     for (int i = 0; i < MAX_F; i++) {
         if (g.f[i].used && g.f[i].role == R_DRAG) pointer(RE5_TOUCH_PTR_UP, g.f[i].x, g.f[i].y);
         g.f[i].used = 0;
@@ -527,7 +652,7 @@ static void release_all(void)
 static void f_down(int64_t id, float x, float y, uint32_t ms)
 {
     int s = slot_of(id);
-    if (s >= 0) slot_free(s);   /* id repetido sem UP: recomeça */
+    if (s >= 0) finger_cancel(s);   /* id repetido sem UP: recomeça (sem deixar botão preso) */
     s = slot_new(id);
     if (s < 0) return;
     g.f[s].x = g.f[s].x0 = x;
@@ -540,17 +665,18 @@ static void f_down(int64_t id, float x, float y, uint32_t ms)
     }
     int c = hit(x, y);
     if (c >= 0) {
-        vibrate();
+        g.vib_pending = 1;
         press(s, c, x, y, ms);
         return;
     }
+    int in_stick = g.stick_fixed ? in_stick_zone(x, y) : x < g.aspect * 0.45f;
     if (direct_touch()) {
-        pending_start(s, x, y, x < g.aspect * 0.45f);
+        pending_start(s, x, y, in_stick);
         return;
     }
-    if (x < g.aspect * 0.45f) {
+    if (in_stick) {
         if (g.stick_slot < 0) stick_start(s, x, y);
-    } else if (g.gameplay && g.look_slot < 0) {
+    } else if (g.gameplay && g.look_slot < 0 && (!g.stick_fixed || x >= g.aspect * 0.45f)) {
         look_start(s, x, y, ms);
         g.f[s].role = R_LOOK;
     }
@@ -572,7 +698,7 @@ static void f_move(int s, float x, float y)
     if (fg->role == R_PENDING) {
         float dx = x - fg->x0, dy = y - fg->y0, lim = dp(14);
         if (dx * dx + dy * dy > lim * lim) {
-            if (fg->left) {
+            if (fg->left && g.stick_slot < 0) {
                 stick_start(s, fg->x0, fg->y0);
                 stick_update(x, y);
             } else {
@@ -590,22 +716,14 @@ static void f_up(int s, float x, float y)
 {
     finger_t *fg = &g.f[s];
     if (fg->role == R_PENDING) {   /* toque parado: clique onde tocou */
-        vibrate();
+        g.vib_pending = 1;
         pointer(RE5_TOUCH_PTR_DOWN, fg->x0, fg->y0);
         pointer(RE5_TOUCH_PTR_UP, fg->x0, fg->y0);
     } else if (fg->role == R_DRAG) {
         pointer(RE5_TOUCH_PTR_UP, x, y);
-    } else if (fg->role == R_CTL) {
-        int c = fg->ctl;
-        g.c[c].finger = -1;
-        if (c == RE5_TUI_DPAD) g.c[c].dpad = 0;
-        if (c == RE5_TUI_FIRE) g.fire_on = 0;
+        fg->role = R_NONE;   /* o fim do arrasto já foi enviado */
     }
-    if (g.stick_slot == s) {
-        g.lx = g.ly = 0;
-        stick_visual_reset();
-    }
-    slot_free(s);
+    finger_cancel(s);
 }
 
 void re5_tui_finger(int action, int64_t id, float nx, float ny, uint32_t ms)
@@ -614,7 +732,9 @@ void re5_tui_finger(int action, int64_t id, float nx, float ny, uint32_t ms)
     float x = nx * g.aspect, y = ny;
     int s = slot_of(id);
     switch (action) {
-    case RE5_TUI_DOWN: f_down(id, x, y, ms); break;
+    case RE5_TUI_DOWN:
+        if (!g.panel) f_down(id, x, y, ms);   /* painel aberto: o jogo não recebe toque */
+        break;
     case RE5_TUI_MOVE:
         if (s >= 0) f_move(s, x, y);
         break;
@@ -624,10 +744,29 @@ void re5_tui_finger(int action, int64_t id, float nx, float ny, uint32_t ms)
     default: release_all(); break;
     }
     flush(ms);
+    int vib = g.vib_pending && g.vibration;
+    g.vib_pending = 0;
+    unlock();
+    if (vib) vibrate();   /* JNI/binder: fora do mutex, senão o desenho espera pela vibração */
+}
+
+/* Painel lateral aberto/fechado (Java, botão voltar): solta tudo e ignora toques novos. */
+void re5_tui_set_panel(int open)
+{
+    lock();
+    open = open != 0;
+    if (open != g.panel) {
+        g.panel = open;
+        if (open) {
+            release_all();
+            flush(g.last_ms);
+        }
+    }
     unlock();
 }
 
-/* Troca menu <-> jogo: solta o que só existe num dos lados e desliga os interruptores. */
+/* Troca menu <-> jogo: desliga os interruptores e solta os dedos de botões (o que o dedo fazia no
+ * outro contexto não deve continuar: tiro, direcional preso...). Os botões continuam visíveis. */
 void re5_tui_set_gameplay(int gameplay, uint32_t ms)
 {
     lock();
@@ -635,9 +774,10 @@ void re5_tui_set_gameplay(int gameplay, uint32_t ms)
     if (gameplay != g.gameplay) {
         g.gameplay = gameplay;
         for (int i = 0; i < RE5_TUI_COUNT; i++)
-            if (k_def[i].show != SHOW_ALWAYS && g.c[i].finger >= 0) {
+            if (g.c[i].finger >= 0) {
                 g.f[g.c[i].finger].role = R_NONE;
                 g.c[i].finger = -1;
+                g.c[i].dpad = 0;
             }
         release_gameplay_latches();
         g.reload_on = 0;
@@ -745,7 +885,20 @@ static uint32_t with_alpha(uint32_t rgb, float a)
     return ((uint32_t)(clampf(a, 0.0f, 1.0f) * 255.0f + 0.5f) << 24) | (rgb & 0xFFFFFFu);
 }
 
-#define SEG 28
+#define SEG 20   /* 20 lados: a flecha do arco em 40 px de raio é 0,5 px (invisível) e o vetor encolhe 30% */
+
+static float g_cs[SEG + 1][2];   /* cos/sen dos vértices do círculo unitário: calculado uma vez */
+
+static void circle_init(void)
+{
+    if (g_cs[SEG][0] != 0.0f) return;
+    for (int i = 0; i <= SEG; i++) {
+        g_cs[i][0] = cosf(2 * PI_F * i / SEG);
+        g_cs[i][1] = sinf(2 * PI_F * i / SEG);
+    }
+    g_cs[SEG][0] = g_cs[0][0];
+    g_cs[SEG][1] = g_cs[0][1];
+}
 
 /* Disco com borda macia: 1 px de alfa decrescente para fora (a tela é maior que o back buffer). */
 static void disc(float cx, float cy, float r, uint32_t c)
@@ -753,8 +906,7 @@ static void disc(float cx, float cy, float r, uint32_t c)
     uint32_t c0a = c & 0x00FFFFFFu;
     float ro = r + 1.0f;
     for (int i = 0; i < SEG; i++) {
-        float a0 = 2 * PI_F * i / SEG, a1 = 2 * PI_F * (i + 1) / SEG;
-        float x0 = cosf(a0), y0 = sinf(a0), x1 = cosf(a1), y1 = sinf(a1);
+        float x0 = g_cs[i][0], y0 = g_cs[i][1], x1 = g_cs[i + 1][0], y1 = g_cs[i + 1][1];
         tri(cx, cy, cx + x0 * r, cy + y0 * r, cx + x1 * r, cy + y1 * r, c);
         vtx(cx + x0 * r, cy + y0 * r, c);
         vtx(cx + x0 * ro, cy + y0 * ro, c0a);
@@ -770,8 +922,7 @@ static void ring(float cx, float cy, float r, float th, uint32_t c)
 {
     float ri = r - th * 0.5f, ro = r + th * 0.5f;
     for (int i = 0; i < SEG; i++) {
-        float a0 = 2 * PI_F * i / SEG, a1 = 2 * PI_F * (i + 1) / SEG;
-        float c0 = cosf(a0), s0 = sinf(a0), c1 = cosf(a1), s1 = sinf(a1);
+        float c0 = g_cs[i][0], s0 = g_cs[i][1], c1 = g_cs[i + 1][0], s1 = g_cs[i + 1][1];
         tri(cx + c0 * ri, cy + s0 * ri, cx + c0 * ro, cy + s0 * ro, cx + c1 * ri, cy + s1 * ri, c);
         tri(cx + c1 * ri, cy + s1 * ri, cx + c0 * ro, cy + s0 * ro, cx + c1 * ro, cy + s1 * ro, c);
     }
@@ -799,16 +950,23 @@ static void text_centered(float cx, float cy, float maxw, const char *s, uint32_
     float x = cx - n * LAN_FONT_W * sc * 0.5f, y0 = cy - LAN_FONT_H * sc * 0.5f;
     for (const char *p = s; *p; x += LAN_FONT_W * sc) {
         int gl = next_glyph(&p);
+        /* cobertura gulosa por retângulos: cada trecho aceso estende para baixo enquanto as linhas de
+         * baixo tiverem o mesmo trecho (os traços verticais viram um quad só): ~metade dos vértices. */
+        uint16_t used[LAN_FONT_H] = {0};
         for (int row = 0; row < LAN_FONT_H; row++) {
             uint8_t bits = lan_font[gl][row];
             for (int col = 0; col < LAN_FONT_W;) {
-                if (!(bits & (0x80 >> col))) {
+                if (!(bits & (0x80 >> col)) || (used[row] & (0x80 >> col))) {
                     col++;
                     continue;
                 }
                 int c1 = col;
-                while (c1 < LAN_FONT_W && (bits & (0x80 >> c1))) c1++;
-                quad(x + col * sc, y0 + row * sc, x + c1 * sc, y0 + (row + 1) * sc, c);
+                while (c1 < LAN_FONT_W && (bits & (0x80 >> c1)) && !(used[row] & (0x80 >> c1))) c1++;
+                uint16_t mask = (uint16_t)(((0xFF00 >> (c1 - col)) & 0xFF) >> col);   /* bits col..c1-1 */
+                int r2 = row + 1;
+                while (r2 < LAN_FONT_H && (lan_font[gl][r2] & mask) == mask && !(used[r2] & mask)) r2++;
+                for (int k = row; k < r2; k++) used[k] |= mask;
+                quad(x + col * sc, y0 + row * sc, x + c1 * sc, y0 + r2 * sc, c);
                 col = c1;
             }
         }
@@ -823,13 +981,14 @@ static void draw_ctl(int i, float m, float u)   /* u = pixels por altura de tela
     cy *= g_ph;
     float r = size_of(i) * 0.5f * u;
     int active = g.c[i].finger >= 0 || g.c[i].latched || (i == RE5_TUI_INVENTORY && g.inv_mode) ||
-                 (i == RE5_TUI_FIRE && g.fire_on) || (i == RE5_TUI_RELOAD && g.reload_on);
+                 (i == RE5_TUI_FIRE && g.fire_on) || (i == RE5_TUI_RELOAD && g.reload_on) ||
+                 (i == RE5_TUI_QTURN && g.qturn_on);
     float mod = m * (g.gameplay ? 1.0f : 0.85f);
     disc(cx, cy, r * 0.96f, with_alpha(active ? 0xB91C1C : 0x0B0F19, (active ? 0.70f : 0.28f) * mod));
     ring(cx, cy, r - dp(2) * u, dp(2.2f) * u, with_alpha(0xFFFFFF, 0.9f * mod));
     if (i == RE5_TUI_DPAD) {
         float d = r * 0.55f, s = r * 0.26f;
-        uint32_t col = with_alpha(0xFFFFFF, 0.8f * mod), on = with_alpha(0xF87171, 0.95f);
+        uint32_t col = with_alpha(0xFFFFFF, 0.8f * mod), on = with_alpha(0xF87171, 0.95f * mod);
         uint32_t b = g.c[i].dpad;
         /* quatro setas (triângulos) */
         tri(cx, cy - d - s, cx - s, cy - d + s, cx + s, cy - d + s, b & RE5_TOUCH_DPAD_UP ? on : col);
@@ -842,9 +1001,9 @@ static void draw_ctl(int i, float m, float u)   /* u = pixels por altura de tela
         quad(cx - w * 2.2f, cy - h, cx - w * 0.6f, cy + h, col);
         quad(cx + w * 0.6f, cy - h, cx + w * 2.2f, cy + h, col);
     } else if (k_def[i].label[0]) {
-        text_centered(cx, cy, r * 1.5f, k_def[i].label, with_alpha(0xFFFFFF, fminf(1.0f, mod + 0.15f)));
+        text_centered(cx, cy, r * 1.5f, k_def[i].label, with_alpha(0xFFFFFF, fminf(1.0f, mod * 1.18f)));   /* nada passa de 1,18x a opacidade */
     }
-    if (g.c[i].latched) ring(cx, cy, r + dp(3) * u, dp(3) * u, with_alpha(0xF87171, 0.95f));
+    if (g.c[i].latched) ring(cx, cy, r + dp(3) * u, dp(3) * u, with_alpha(0xF87171, 0.95f * mod));
 }
 
 static void draw_stick(float m, float u)
@@ -858,9 +1017,63 @@ static void draw_stick(float m, float u)
     ring(kx, ky, kr, dp(2) * u, with_alpha(0xFFFFFF, 0.9f * m));
 }
 
+/* Assinatura de tudo o que muda o desenho (FNV-1a sobre os bits). Quadro a quadro quase nada muda
+ * (o dedo parado, o menu aberto): com a mesma assinatura e o mesmo vetor de saída, o vetor do
+ * quadro anterior ainda vale e o desenho não regera nenhum triângulo. */
+static uint32_t mix(uint32_t h, uint32_t v) { return (h ^ v) * 16777619u; }
+
+static uint32_t mixf(uint32_t h, float f)
+{
+    uint32_t u;
+    memcpy(&u, &f, sizeof u);
+    return mix(h, u);
+}
+
+static uint32_t visual_sig(float w, float h)
+{
+    uint32_t k = 2166136261u;
+    k = mixf(k, w);
+    k = mixf(k, h);
+    k = mixf(k, g.aspect);
+    k = mixf(k, g.opacity);
+    k = mixf(k, g.scale);
+    k = mixf(k, g.stick_size);
+    k = mix(k, (uint32_t)(g.enabled | g.hidden << 1 | g.gameplay << 2 | g.menu_buttons << 3 | g.inv_mode << 4 |
+                          g.fire_on << 5 | g.reload_on << 6 | g.qturn_on << 7 | (g.stick_slot >= 0) << 8));
+    k = mixf(k, g.sbx);
+    k = mixf(k, g.sby);
+    k = mixf(k, g.skx);
+    k = mixf(k, g.sky);
+    for (int i = 0; i < RE5_TUI_COUNT; i++) {
+        const ctl_t *c = &g.c[i];
+        k = mixf(k, c->x);
+        k = mixf(k, c->y);
+        k = mixf(k, c->scale);
+        k = mix(k, (uint32_t)((c->finger >= 0) | c->latched << 1 | g.off[i] << 2));
+        k = mix(k, c->dpad);
+    }
+    return k;
+}
+
+static struct {
+    uint32_t sig, nv, max;
+    const re5_lan_vtx *out;
+    int valid;
+    uint32_t rebuilds;
+} g_cache;
+
+uint32_t re5_tui_stat_rebuilds(void) { return g_cache.rebuilds; }
+
 uint32_t re5_tui_build(float w, float h, re5_lan_vtx *out, uint32_t max)
 {
     lock();
+    uint32_t sig = visual_sig(w, h);
+    if (out && g_cache.valid && g_cache.sig == sig && g_cache.out == out && g_cache.max == max) {
+        uint32_t nv = g_cache.nv;
+        unlock();
+        return nv;   /* nada mudou: o vetor do quadro anterior vale */
+    }
+    circle_init();
     g_out = out;
     g_nv = 0;
     g_maxv = max;
@@ -868,13 +1081,24 @@ uint32_t re5_tui_build(float w, float h, re5_lan_vtx *out, uint32_t max)
     g_ph = h;
     if (g.enabled && !g.hidden) {
         float u = h;   /* pixels por altura de tela */
-        if (g.gameplay || g.menu_buttons || g.inv_mode) draw_stick(g.opacity * (g.gameplay ? 1.0f : 0.6f), u);
+        draw_stick(g.opacity * (g.gameplay ? 1.0f : 0.85f), u);
         for (int i = 0; i < RE5_TUI_COUNT; i++)
             if (i != RE5_TUI_STICK && visible(i)) draw_ctl(i, g.opacity, u);
     }
     g_out = NULL;
+    uint32_t nv = g_nv - g_nv % 3;   /* sem out só conta; com out nunca passa de max */
+    if (out) {
+        g_cache.valid = 1;
+        g_cache.sig = sig;
+        g_cache.out = out;
+        g_cache.max = max;
+        g_cache.nv = nv;
+        g_cache.rebuilds++;
+    } else {
+        g_cache.valid = 0;
+    }
     unlock();
-    return g_nv - g_nv % 3;   /* sem out só conta; com out nunca passa de max */
+    return nv;
 }
 
 /* ---------------------------------------------------------------- SDL */
@@ -882,15 +1106,21 @@ uint32_t re5_tui_build(float w, float h, re5_lan_vtx *out, uint32_t max)
 int re5_touch_ui_enabled(void)
 {
     static int v = -1;
-    if (v < 0) {
+    static SDL_SpinLock init_lock;
+    int cur = __atomic_load_n(&v, __ATOMIC_ACQUIRE);
+    if (cur >= 0) return cur;
+    /* Primeiro uso: o laço de eventos, o render e (Android) a thread de UI podem chegar juntos. */
+    SDL_AtomicLock(&init_lock);
+    cur = v;
+    if (cur < 0) {
         const char *n = getenv("RE5_TOUCH_NATIVE");
 #if defined(__ANDROID__)
         const char *j = getenv("RE5_TOUCH_JAVA"), *no = getenv("RE5_NO_TOUCH");
-        v = !((n && n[0] == '0') || (j && j[0] == '1') || (no && no[0] == '1'));
+        cur = !((n && n[0] == '0') || (j && j[0] == '1') || (no && no[0] == '1'));
 #else
-        v = n && n[0] == '1';
+        cur = n && n[0] == '1';
 #endif
-        if (v) {
+        if (cur) {
             const char *p = getenv("RE5_TOUCH_CFG");
             char path[1100];
             re5_tui_reset();
@@ -902,15 +1132,49 @@ int re5_touch_ui_enabled(void)
             if (!re5_tui_load(p)) RE5_INFO("touch_ui", "sem %s: layout e opções padrão", p);
             RE5_INFO("touch_ui", "toque nativo ligado (sem View por cima do jogo)");
         }
+        __atomic_store_n(&v, cur, __ATOMIC_RELEASE);
     }
-    return v;
+    SDL_AtomicUnlock(&init_lock);
+    return cur;
 }
 
 int re5_touch_ui_event(const SDL_Event *e)
 {
+    /* Janela sem foco / app indo para segundo plano: o UP dos dedos pode nunca chegar. Solta tudo
+     * (sem isso o botão fica preso e a câmera gira sozinha ao voltar). Não consome o evento. */
+    if ((e->type == SDL_WINDOWEVENT && e->window.event == SDL_WINDOWEVENT_FOCUS_LOST) ||
+        e->type == SDL_APP_WILLENTERBACKGROUND) {
+        if (re5_touch_ui_enabled()) re5_tui_finger(RE5_TUI_CANCEL, 0, 0.0f, 0.0f, SDL_GetTicks());
+        return 0;
+    }
     if (e->type != SDL_FINGERDOWN && e->type != SDL_FINGERUP && e->type != SDL_FINGERMOTION) return 0;
     if (!re5_touch_ui_enabled()) return 0;
     int action = e->type == SDL_FINGERDOWN ? RE5_TUI_DOWN : e->type == SDL_FINGERUP ? RE5_TUI_UP : RE5_TUI_MOVE;
     re5_tui_finger(action, (int64_t)e->tfinger.fingerId, e->tfinger.x, e->tfinger.y, SDL_GetTicks());
     return 1;
 }
+
+#if defined(__ANDROID__)
+/* Painel lateral (GameActivity/TouchPanel, thread de UI) -> opções ao vivo. Fora do caminho do quadro. */
+JNIEXPORT void JNICALL Java_org_libsdl_app_SDLActivity_nativeTouchOption(JNIEnv *env, jclass cls, jstring key, jfloat v)
+{
+    (void)cls;
+    if (!key || !re5_touch_ui_enabled()) return;
+    const char *k = (*env)->GetStringUTFChars(env, key, NULL);
+    if (!k) return;
+    if (!strcmp(k, "panel")) re5_tui_set_panel(v != 0.0f);
+    else re5_tui_set_option(k, v);
+    (*env)->ReleaseStringUTFChars(env, key, k);
+}
+
+/* O app salvou outro layout/opções (editor dentro do jogo): relê o arquivo. */
+JNIEXPORT void JNICALL Java_org_libsdl_app_SDLActivity_nativeTouchReload(JNIEnv *env, jclass cls, jstring path)
+{
+    (void)cls;
+    if (!path || !re5_touch_ui_enabled()) return;
+    const char *p = (*env)->GetStringUTFChars(env, path, NULL);
+    if (!p) return;
+    if (!re5_tui_apply_file(p)) RE5_WARN("touch_ui", "nativeTouchReload: sem %s", p);
+    (*env)->ReleaseStringUTFChars(env, path, p);
+}
+#endif

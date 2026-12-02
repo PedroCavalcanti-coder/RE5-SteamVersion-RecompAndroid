@@ -52,13 +52,13 @@ import java.util.List;
  * editor (setEditMode) é desenhado aqui mesmo: barra com voltar, Opções, Restaurar e Salvar;
  * arrastar move, pinça com dois dedos muda o tamanho. O launcher e o painel do jogo usam o mesmo.
  *
- * Gameplay x menu: o cursor escondido pelo jogo = gameplay (nativeIsCursorHidden).
+ * Gameplay x menu: o cursor escondido pelo jogo = gameplay (nativeIsCursorHidden). Os botões ficam
+ * SEMPRE visíveis (menus, vídeos e carregamentos): só somem se o usuário os esconder no painel lateral
+ * (botão voltar do aparelho, {@link TouchPanel}) ou, se ligado, com controle físico em uso. Este é o
+ * sistema "clássico" (View por cima do jogo); o padrão é o toque nativo (runtime/src/win32/touch_ui.c) e
+ * este é usado quando o renderizador é o vk2 (que ainda não desenha o toque nativo) ou por escolha.
  */
 public class TouchControlsView extends View {
-
-    public interface OnMenuToggleListener {
-        void onToggleMenu();
-    }
 
     /** Editor de layout: a barra do alto chama de volta quem o abriu. */
     public interface EditorListener {
@@ -78,16 +78,17 @@ public class TouchControlsView extends View {
 
     /** O que o controle faz. */
     private static final int ACT_HOLD = 0, ACT_RUN = 1, ACT_AIM = 2, ACT_KNIFE = 3, ACT_FIRE = 4, ACT_RELOAD = 5,
-            ACT_INVENTORY = 6, ACT_DPAD = 7, ACT_STICK = 8;
+            ACT_INVENTORY = 6, ACT_DPAD = 7, ACT_STICK = 8, ACT_QTURN = 9;
     /** Onde aparece. */
     private static final int SHOW_ALWAYS = 0, SHOW_GAMEPLAY = 1, SHOW_MENU = 2, SHOW_MENU_BUTTONS = 3;
 
     private static final float STICK_DEADZONE = 0.10f;   // fração do raio
     private static final long TICK_MS = 16;
     private static final long FIRE_AIM_DELAY_MS = 150;  // tiro rápido: mira antes de atirar
+    private static final long QTURN_MS = 300;
+    private static final float STICK_GRAB = 1.3f;       // analógico fixo: o dedo "pega" a até 1,3 raio do centro
     private static final String PREFS_LAYOUT = "re5_layout";
 
-    private OnMenuToggleListener menuToggleListener;
     private EditorListener editorListener;
 
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -105,6 +106,7 @@ public class TouchControlsView extends View {
         int pointerId = -1;
         boolean latched;
         int dpadBits;                       // D-pad: direção do dedo agora
+        boolean userHidden;                 // escondido no painel ("Botões visíveis")
 
         Ctl(String id, String label, int icon, int act, int bits, int show, float defX, float defY, float defSize) {
             this.id = id;
@@ -125,10 +127,7 @@ public class TouchControlsView extends View {
 
     private final List<Ctl> ctls = new ArrayList<>();
     private Ctl cDpad, cStick, cFire, cRun, cAim, cKnife, cReload, cAction, cPartner, cInventory, cMap;
-    private Ctl cSwitch, cPause, cOk, cBackMenu;
-
-    // Pílulas do topo (do app, não do jogo)
-    private final RectF pillMenu = new RectF(), pillHide = new RectF();
+    private Ctl cSwitch, cPause, cOk, cBackMenu, cQTurn;
 
     // Analógico esquerdo flutuante
     private int stickPointer = -1;
@@ -160,7 +159,12 @@ public class TouchControlsView extends View {
     private boolean inventoryMode = false;
     private boolean menuButtons = false;   // menus por botões em vez de toque direto
     private boolean controlsEnabled = true;
-    private boolean hideWithPad = true;
+    private boolean hideWithPad = false;   // padrão: sempre visíveis
+    private boolean panelOpen;             // painel lateral aberto: o jogo não recebe toque
+    // Analógico: fixo ou flutuante, zona morta, curva de resposta e tamanho
+    private boolean stickFixed;
+    private float stickDead = STICK_DEADZONE, stickCurve = 1f, stickSize = 1f;
+    private long qturnStart;               // virada rápida: analógico para trás + A por QTURN_MS
     private boolean hiddenByDevice = false;
     private boolean vibration = true;
     private float controlsOpacity = 0.85f;
@@ -229,7 +233,7 @@ public class TouchControlsView extends View {
         public void run() {
             updateLook();
             sendPad();
-            if (lookPointer != -1 || rx != 0 || ry != 0 || fireStart != 0 || reloadStart != 0) {
+            if (lookPointer != -1 || rx != 0 || ry != 0 || fireStart != 0 || reloadStart != 0 || qturnStart != 0) {
                 handler.postDelayed(this, TICK_MS);
             } else {
                 ticking = false;
@@ -276,8 +280,6 @@ public class TouchControlsView extends View {
 
     // ------------------------------------------------------------------ configuração
 
-    public void setOnMenuToggleListener(OnMenuToggleListener listener) { menuToggleListener = listener; }
-
     public void setEditorListener(EditorListener l) { editorListener = l; }
 
     public void setControlsEnabled(boolean enabled) {
@@ -287,7 +289,7 @@ public class TouchControlsView extends View {
     }
 
     public void setControlsOpacity(float opacity) {
-        controlsOpacity = Math.max(0.2f, Math.min(1.0f, opacity));
+        controlsOpacity = Math.max(0.01f, Math.min(1.0f, opacity));
         invalidate();
     }
 
@@ -309,7 +311,61 @@ public class TouchControlsView extends View {
         invalidate();
     }
 
-    public void setHideWithPad(boolean hide) { hideWithPad = hide; }
+    public void setHideWithPad(boolean hide) {
+        hideWithPad = hide;
+        if (!hide && hiddenByDevice) {
+            hiddenByDevice = false;
+            invalidate();
+        }
+    }
+
+    /** Analógico: fixo (1) ou flutuante, zona morta (0..0,5), curva (expoente 0,5..2) e tamanho (0,5..2). */
+    public void setStickOptions(boolean fixed, float dead, float curve, float size) {
+        stickFixed = fixed;
+        stickDead = Math.max(0f, Math.min(0.5f, dead));
+        stickCurve = Math.max(0.5f, Math.min(2f, curve));
+        stickSize = Math.max(0.5f, Math.min(2f, size));
+        layoutControls();
+        invalidate();
+    }
+
+    /** Uma opção ao vivo, com as mesmas chaves do toque nativo (painel lateral). */
+    public void setOption(String key, float v) {
+        switch (key) {
+            case "enabled": setControlsEnabled(v != 0f); break;
+            case "opacity": setControlsOpacity(v); break;
+            case "scale": setControlsScale(v); break;
+            case "look_sens": setLookSensitivity(v); break;
+            case "invert_y": setInvertY(v != 0f); break;
+            case "vibration": setVibration(v != 0f); break;
+            case "menu_buttons": setMenuButtons(v != 0f); break;
+            case "hide_with_pad": setHideWithPad(v != 0f); break;
+            case "stick_mode": setStickOptions(v != 0f, stickDead, stickCurve, stickSize); break;
+            case "stick_dead": setStickOptions(stickFixed, v, stickCurve, stickSize); break;
+            case "stick_curve": setStickOptions(stickFixed, stickDead, v, stickSize); break;
+            case "stick_size": setStickOptions(stickFixed, stickDead, stickCurve, v); break;
+            default:
+                if (key.startsWith("hide_")) setButtonHidden(key.substring(5), v != 0f);
+        }
+    }
+
+    /** Sai do editor sem salvar (voltar do aparelho): descarta o que não foi salvo. */
+    public void cancelEdit() {
+        if (!editMode) return;
+        loadLayout();
+        if (editorListener != null) editorListener.onEditorClose(false);
+    }
+
+    public void setButtonHidden(String id, boolean hidden) {
+        for (Ctl c : ctls) if (c.id.equals(id)) c.userHidden = hidden;
+        invalidate();
+    }
+
+    /** Painel lateral aberto/fechado: aberto, solta tudo. */
+    public void setPanelOpen(boolean open) {
+        panelOpen = open;
+        if (open) releaseAll();
+    }
 
     /** Editor de layout: tudo aparece, nada vai ao jogo. */
     public void setEditMode(boolean on) {
@@ -348,20 +404,21 @@ public class TouchControlsView extends View {
         // junto do analógico e das setas.
         cDpad = add("dpad", "", R.drawable.ic_ctl_dpad, ACT_DPAD, 0, SHOW_ALWAYS, 0.085f, 0.33f, 104);
         cStick = add("stick", "", R.drawable.ic_ctl_joystick, ACT_STICK, 0, SHOW_ALWAYS, 0.125f, 0.74f, 132);
-        cFire = add("fire", "", R.drawable.ic_ctl_gun, ACT_FIRE, 0, SHOW_GAMEPLAY, 0.285f, 0.58f, 86);
-        cPartner = add("partner", "", R.drawable.ic_ctl_partner, ACT_HOLD, B, SHOW_GAMEPLAY, 0.795f, 0.24f, 58);
-        cInventory = add("inventory", "", R.drawable.ic_ctl_inventory, ACT_INVENTORY, Y, SHOW_GAMEPLAY, 0.86f, 0.24f, 58);
-        cMap = add("map", "", R.drawable.ic_ctl_map, ACT_HOLD, RB, SHOW_GAMEPLAY, 0.925f, 0.24f, 58);
-        cAction = add("action", "", R.drawable.ic_ctl_hand, ACT_HOLD, X, SHOW_GAMEPLAY, 0.845f, 0.42f, 66);
-        cKnife = add("knife", "", R.drawable.ic_ctl_knife, ACT_KNIFE, 0, SHOW_GAMEPLAY, 0.935f, 0.45f, 62);
-        cAim = add("aim", "", R.drawable.ic_ctl_aim, ACT_AIM, 0, SHOW_GAMEPLAY, 0.757f, 0.52f, 76);
-        cReload = add("reload", "", R.drawable.ic_ctl_reload, ACT_RELOAD, 0, SHOW_GAMEPLAY, 0.865f, 0.665f, 72);
-        cRun = add("run", "", R.drawable.ic_ctl_run, ACT_RUN, 0, SHOW_GAMEPLAY, 0.74f, 0.76f, 68);
+        cFire = add("fire", "", R.drawable.ic_ctl_gun, ACT_FIRE, 0, SHOW_ALWAYS, 0.285f, 0.58f, 86);
+        cPartner = add("partner", "", R.drawable.ic_ctl_partner, ACT_HOLD, B, SHOW_ALWAYS, 0.795f, 0.24f, 58);
+        cInventory = add("inventory", "", R.drawable.ic_ctl_inventory, ACT_INVENTORY, Y, SHOW_ALWAYS, 0.86f, 0.24f, 58);
+        cMap = add("map", "", R.drawable.ic_ctl_map, ACT_HOLD, RB, SHOW_ALWAYS, 0.925f, 0.24f, 58);
+        cAction = add("action", "", R.drawable.ic_ctl_hand, ACT_HOLD, X, SHOW_ALWAYS, 0.845f, 0.42f, 66);
+        cKnife = add("knife", "", R.drawable.ic_ctl_knife, ACT_KNIFE, 0, SHOW_ALWAYS, 0.935f, 0.45f, 62);
+        cAim = add("aim", "", R.drawable.ic_ctl_aim, ACT_AIM, 0, SHOW_ALWAYS, 0.757f, 0.52f, 76);
+        cReload = add("reload", "", R.drawable.ic_ctl_reload, ACT_RELOAD, 0, SHOW_ALWAYS, 0.865f, 0.665f, 72);
+        cRun = add("run", "", R.drawable.ic_ctl_run, ACT_RUN, 0, SHOW_ALWAYS, 0.74f, 0.76f, 68);
         cSwitch = add("switch", "", R.drawable.ic_ctl_switch, ACT_HOLD, BACK, SHOW_ALWAYS, 0.378f, 0.935f, 48);
         cPause = add("pause", "", R.drawable.ic_ctl_pause, ACT_HOLD, START, SHOW_ALWAYS, 0.49f, 0.935f, 48);
         // Menus: Voltar sempre; OK só no modo "menus por botões".
         cBackMenu = add("menu_back", L.t("VOLTAR"), 0, ACT_HOLD, B, SHOW_MENU, 0.60f, 0.70f, 64);
         cOk = add("menu_ok", L.t("OK"), 0, ACT_HOLD, A, SHOW_MENU_BUTTONS, 0.64f, 0.45f, 72);
+        cQTurn = add("qturn", L.t("VIRAR"), 0, ACT_QTURN, 0, SHOW_ALWAYS, 0.665f, 0.36f, 52);
         for (Ctl c : ctls) {
             if (c.icon != 0) c.bmp = BitmapFactory.decodeResource(getResources(), c.icon);
         }
@@ -407,6 +464,8 @@ public class TouchControlsView extends View {
     protected void onDetachedFromWindow() {
         handler.removeCallbacks(stateCheck);
         handler.removeCallbacks(tick);
+        handler.removeCallbacks(redrawLater);
+        redrawPending = false;
         ticking = false;
         super.onDetachedFromWindow();
     }
@@ -417,7 +476,7 @@ public class TouchControlsView extends View {
         layoutControls();
     }
 
-    private float sizeOf(Ctl c) { return dp(c.defSize) * c.scale * controlsScale; }
+    private float sizeOf(Ctl c) { return dp(c.defSize) * c.scale * controlsScale * (c == cStick ? stickSize : 1f); }
 
     private void placeCtl(Ctl c) {
         float w = getWidth(), h = getHeight();
@@ -433,9 +492,6 @@ public class TouchControlsView extends View {
         stickRadius = cStick.bounds.width() / 2f;
         stickKnobRadius = stickRadius * 0.42f;
         if (stickPointer == -1) resetStickVisual();
-        float topY = dp(12);
-        pillMenu.set(w / 2f - dp(52), topY, w / 2f + dp(52), topY + dp(32));
-        pillHide.set(w - dp(50), topY, w - dp(14), topY + dp(32));
         float bh = dp(46), by = dp(14);
         barBack.set(dp(16), by, dp(16) + bh, by + bh);
         barSave.set(w - dp(16) - dp(150), by, w - dp(16), by + bh);
@@ -450,7 +506,7 @@ public class TouchControlsView extends View {
 
     private boolean visible(Ctl c) {
         if (editMode) return true;
-        if (!controlsEnabled || hiddenByDevice) return false;
+        if (!controlsEnabled || hiddenByDevice || (c.userHidden && c != cStick)) return false;
         boolean menu = !inGameplay;
         switch (c.show) {
             case SHOW_GAMEPLAY: return !menu;
@@ -469,12 +525,10 @@ public class TouchControlsView extends View {
             drawEditor(canvas);
             return;
         }
-        drawPill(canvas, pillMenu, L.t("⚙ PAINEL"), 0xFF3B82F6);
-        drawPill(canvas, pillHide, controlsEnabled ? "🎮" : "✋", 0xFF64748B);
         drawNotice(canvas);
         if (!controlsEnabled || hiddenByDevice) return;
 
-        if (inGameplay || menuButtons || inventoryMode) drawStick(canvas, inGameplay ? 1f : 0.6f);
+        drawStick(canvas, inGameplay ? 1f : 0.85f);
         for (Ctl c : ctls) {
             if (c == cStick || !visible(c)) continue;
             drawCtl(canvas, c, false);
@@ -491,7 +545,8 @@ public class TouchControlsView extends View {
     private void drawCtl(Canvas canvas, Ctl c, boolean selected) {
         float m = controlsOpacity * (inGameplay || editMode ? 1f : 0.85f);
         boolean active = c.isDown() || c.latched || (c == cInventory && inventoryMode)
-                || (c == cFire && (fireStart != 0)) || (c == cReload && reloadStart != 0);
+                || (c == cFire && (fireStart != 0)) || (c == cReload && reloadStart != 0)
+                || (c == cQTurn && qturnStart != 0);
         float r = c.bounds.width() / 2f, cx = c.bounds.centerX(), cy = c.bounds.centerY();
         // fundo: escuro em repouso; vermelho do RE5 quando ativo (ligado ou apertado)
         paint.setStyle(Paint.Style.FILL);
@@ -555,19 +610,6 @@ public class TouchControlsView extends View {
         paint.setStrokeWidth(dp(2));
         paint.setColor(alpha(0.9f * m) << 24 | 0xFFFFFF);
         canvas.drawCircle(stickKnobX, stickKnobY, stickKnobRadius, paint);
-    }
-
-    private void drawPill(Canvas canvas, RectF r, String label, int color) {
-        paint.setStyle(Paint.Style.FILL);
-        paint.setColor(0x770F172A);
-        canvas.drawRoundRect(r, dp(16), dp(16), paint);
-        paint.setStyle(Paint.Style.STROKE);
-        paint.setStrokeWidth(dp(1.2f));
-        paint.setColor(color);
-        canvas.drawRoundRect(r, dp(16), dp(16), paint);
-        textPaint.setTextSize(dp(11));
-        textPaint.setColor(Color.WHITE);
-        canvas.drawText(label, r.centerX(), r.centerY() - (textPaint.descent() + textPaint.ascent()) / 2, textPaint);
     }
 
     private void drawHint(Canvas canvas, String t) {
@@ -637,6 +679,7 @@ public class TouchControlsView extends View {
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         if (editMode) return onEditTouch(e);
+        if (panelOpen) return true;
         int action = e.getActionMasked();
         int idx = e.getActionIndex();
         switch (action) {
@@ -680,16 +723,6 @@ public class TouchControlsView extends View {
     private boolean directTouch() { return inventoryMode || (!inGameplay && !menuButtons); }
 
     private void onDown(int id, float x, float y) {
-        if (pillMenu.contains(x, y)) {
-            vibrateClick();
-            if (menuToggleListener != null) menuToggleListener.onToggleMenu();
-            return;
-        }
-        if (pillHide.contains(x, y)) {
-            vibrateClick();
-            setControlsEnabled(!controlsEnabled);
-            return;
-        }
         noteTouch();
         hiddenByDevice = false;   // voltou para o toque depois do controle físico
         if (!controlsEnabled) {
@@ -703,13 +736,14 @@ public class TouchControlsView extends View {
             press(c, id, x, y);
             return;
         }
+        boolean inStick = stickFixed ? inStickZone(x, y) : x < getWidth() * 0.45f;
         if (directTouch()) {
-            startPending(id, x, y, x < getWidth() * 0.45f);
+            startPending(id, x, y, inStick);
             return;
         }
-        if (x < getWidth() * 0.45f) {
+        if (inStick) {
             if (stickPointer == -1) startStick(id, x, y);
-        } else if (inGameplay && lookPointer == -1) {
+        } else if (inGameplay && lookPointer == -1 && (!stickFixed || x >= getWidth() * 0.45f)) {
             startLook(id, x, y);
         }
     }
@@ -732,6 +766,10 @@ public class TouchControlsView extends View {
                     reloadStart = SystemClock.uptimeMillis();
                     startTick();
                 }
+                return;
+            case ACT_QTURN:   // um toque = um pulso de "para trás + A"
+                qturnStart = SystemClock.uptimeMillis();
+                startTick();
                 return;
             case ACT_FIRE:
                 c.pointerId = id;
@@ -772,6 +810,7 @@ public class TouchControlsView extends View {
     private void releaseGameplayLatches() {
         cRun.latched = cAim.latched = cKnife.latched = false;
         fireStart = 0;
+        qturnStart = 0;
     }
 
     private int dpadDir(Ctl c, float x, float y) {
@@ -786,6 +825,12 @@ public class TouchControlsView extends View {
         return bits;
     }
 
+    /** Analógico fixo: o dedo caiu na área do analógico (até STICK_GRAB raios do centro)? */
+    private boolean inStickZone(float x, float y) {
+        float dx = x - cStick.bounds.centerX(), dy = y - cStick.bounds.centerY(), r = stickRadius * STICK_GRAB;
+        return dx * dx + dy * dy <= r * r;
+    }
+
     private void startPending(int id, float x, float y, boolean left) {
         if (pendingPointer != -1 || dragPointer != -1) return;
         pendingPointer = id;
@@ -796,8 +841,13 @@ public class TouchControlsView extends View {
 
     private void startStick(int id, float x, float y) {
         stickPointer = id;
-        stickBaseX = Math.max(stickRadius * 0.6f, x);
-        stickBaseY = Math.min(getHeight() - stickRadius * 0.6f, Math.max(stickRadius, y));
+        if (stickFixed) {
+            stickBaseX = cStick.bounds.centerX();
+            stickBaseY = cStick.bounds.centerY();
+        } else {
+            stickBaseX = Math.max(stickRadius * 0.6f, x);
+            stickBaseY = Math.min(getHeight() - stickRadius * 0.6f, Math.max(stickRadius, y));
+        }
         stickKnobX = x;
         stickKnobY = y;
         updateStick(x, y);
@@ -825,7 +875,7 @@ public class TouchControlsView extends View {
             float dx = x - pendingX, dy = y - pendingY;
             if (dx * dx + dy * dy > dp(14) * dp(14)) {
                 pendingPointer = -1;
-                if (pendingLeft) {
+                if (pendingLeft && stickPointer == -1) {
                     startStick(id, pendingX, pendingY);
                     updateStick(x, y);
                 } else {
@@ -874,21 +924,27 @@ public class TouchControlsView extends View {
         float dx = x - stickBaseX, dy = y - stickBaseY;
         float dist = (float) Math.sqrt(dx * dx + dy * dy);
         if (dist > stickRadius) {
-            float over = dist - stickRadius;   // passou da borda: a base acompanha o dedo
-            stickBaseX += dx / dist * over;
-            stickBaseY += dy / dist * over;
-            dx = x - stickBaseX;
-            dy = y - stickBaseY;
+            float over = dist - stickRadius;
+            if (!stickFixed) {   // flutuante: passou da borda, a base acompanha o dedo
+                stickBaseX += dx / dist * over;
+                stickBaseY += dy / dist * over;
+                dx = x - stickBaseX;
+                dy = y - stickBaseY;
+            } else {             // fixo: o botão fica preso ao raio
+                dx *= stickRadius / dist;
+                dy *= stickRadius / dist;
+            }
             dist = stickRadius;
         }
         stickKnobX = stickBaseX + dx;
         stickKnobY = stickBaseY + dy;
         float mag = dist / stickRadius;
-        if (mag < STICK_DEADZONE || dist == 0) {
+        if (mag < stickDead || dist == 0) {
             lx = ly = 0;
             return;
         }
-        float out = Math.min(1f, (mag - STICK_DEADZONE) / (1f - STICK_DEADZONE));
+        float out = Math.min(1f, (mag - stickDead) / (1f - stickDead));
+        if (stickCurve != 1f) out = (float) Math.pow(out, stickCurve);
         lx = dx / dist * out;
         ly = -dy / dist * out;   // XInput: Y para cima positivo
     }
@@ -1050,6 +1106,14 @@ public class TouchControlsView extends View {
                 rt = 1f;   // mirando: tiro; faca pronta: facada
             }
         }
+        if (qturnStart != 0) {   // virada rápida: analógico para trás + A
+            if (now - qturnStart < QTURN_MS) {
+                bits |= A;
+                sy = -1f;
+            } else {
+                qturnStart = 0;
+            }
+        }
         if (reloadStart != 0) {   // recarregar: (mira) + A de 120 a 250 ms; tudo em 350 ms
             long t = now - reloadStart;
             if (t < 350) {
@@ -1089,8 +1153,8 @@ public class TouchControlsView extends View {
     /** Troca menu <-> jogo: solta o que só existe no gameplay e desliga os alternáveis. */
     private void releaseGameplayOnly() {
         for (Ctl c : ctls) {
-            if (c.show == SHOW_GAMEPLAY) c.pointerId = -1;
-            if (c.show == SHOW_MENU || c.show == SHOW_MENU_BUTTONS) c.pointerId = -1;
+            c.pointerId = -1;
+            c.dpadBits = 0;
         }
         releaseGameplayLatches();
         reloadStart = 0;

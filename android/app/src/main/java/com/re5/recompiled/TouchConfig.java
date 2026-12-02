@@ -22,7 +22,7 @@ import java.util.Locale;
 final class TouchConfig {
     private static final String TAG = "TouchConfig";
     private static final String[] IDS = {"dpad", "stick", "fire", "partner", "inventory", "map", "action",
-            "knife", "aim", "reload", "run", "switch", "pause", "menu_back", "menu_ok"};
+            "knife", "aim", "reload", "run", "switch", "pause", "menu_back", "menu_ok", "qturn"};
 
     private TouchConfig() {}
 
@@ -37,7 +37,13 @@ final class TouchConfig {
         opt(b, "invert_y", s.getBoolean("touch_invert_y", false) ? 1f : 0f);
         opt(b, "vibration", s.getBoolean("touch_vibration", true) ? 1f : 0f);
         opt(b, "menu_buttons", s.getBoolean("touch_menu_buttons", false) ? 1f : 0f);
-        opt(b, "hide_with_pad", s.getBoolean("touch_hide_with_pad", true) ? 1f : 0f);
+        opt(b, "hide_with_pad", s.getBoolean("touch_autohide_pad", false) ? 1f : 0f);   // padrão: sempre visíveis
+        opt(b, "stick_mode", s.getBoolean("touch_stick_fixed", false) ? 1f : 0f);
+        opt(b, "stick_dead", s.getFloat("touch_stick_dead", 0.10f));
+        opt(b, "stick_curve", s.getFloat("touch_stick_curve", 1.0f));
+        opt(b, "stick_size", s.getFloat("touch_stick_size", 1.0f));
+        for (String[] btn : ControlsOptions.BUTTONS)
+            if (s.getBoolean("touch_hide_" + btn[0], false)) b.append("hide_").append(btn[0]).append("=1\n");
         for (String id : IDS) {
             // o editor sempre grava x, y e s juntos: só vai o que o usuário mexeu
             if (!(l.contains(id + "_x") && l.contains(id + "_y") && l.contains(id + "_s"))) continue;
@@ -48,6 +54,16 @@ final class TouchConfig {
             w.write(b.toString());
         } catch (Exception e) {
             Log.w(TAG, "não gravou " + out + ": " + e);
+        }
+    }
+
+    /** Grava o arquivo e manda o runtime relê-lo (editor de layout dentro do jogo). */
+    static void exportAndReload(Context ctx, File out) {
+        export(ctx, out);
+        try {
+            org.libsdl.app.SDLActivity.nativeTouchReload(out.getAbsolutePath());
+        } catch (Throwable t) {
+            Log.w(TAG, "nativeTouchReload: " + t);
         }
     }
 

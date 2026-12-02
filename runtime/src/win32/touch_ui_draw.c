@@ -21,11 +21,13 @@
 #endif
 #include <d3d9.h>
 
+#include "re5/d3d9_bridge.h"
+#include "re5/log.h"
 #include "re5/touch.h"
 #include "re5/touch_ui.h"
 #include "re5/user32.h"
 
-#define MAX_VTX 12288u
+#define MAX_VTX 16384u   /* ~7,6 mil no pior caso medido (tests/unit/test_touch_ui.c); estourar corta botões em silêncio */
 
 static re5_lan_vtx g_vtx[MAX_VTX];
 static IDirect3DStateBlock9 *g_sb;
@@ -46,6 +48,19 @@ void re5_touch_ui_draw(IDirect3DDevice9 *dev)
     re5_tui_set_source((int)re5_input_active());
     re5_tui_set_gameplay(re5_user32_is_cursor_hidden() ? 1 : 0, ms);
     re5_tui_tick(ms);
+
+    /* O device do vk2 deixa CreateStateBlock / SetFVF / DrawPrimitiveUP como "sem implementação" (aborta o
+     * jogo, D8), como o lan_menu.c já trata. Sob RE5_GFX=vk2 a lógica do toque continua (acima), mas o
+     * desenho nativo não existe: no Android o app usa os controles em View (TouchControlsView) quando o
+     * renderizador é o vk2 (GameActivity). Desenhar o toque pelo vk2 é pendência (docs/INTEGRACAO_CONTROLES.md). */
+    if (re5_gfx_mode() == RE5_GFX_VK2) {
+        static int warned;
+        if (!warned) {
+            warned = 1;
+            RE5_WARN("touch_ui", "renderizador vk2: o toque nativo não desenha (use os controles em View)");
+        }
+        return;
+    }
 
     IDirect3DSurface9 *bb = NULL, *rt0 = NULL, *ds = NULL;
     if (FAILED(dev->lpVtbl->GetBackBuffer(dev, 0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb) return;

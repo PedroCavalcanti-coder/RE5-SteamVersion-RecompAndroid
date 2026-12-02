@@ -237,19 +237,24 @@ public final class SettingsActivity extends Activity {
 
     private void buildControls() {
         section(L.t("Controles na tela"));
-        choicePref(L.t("Sistema de controles"), L.t("Nativo: desenhado dentro do jogo, sem camada do Android por cima (mais fps). Clássico: os controles do app, por cima do jogo (com painel e monitor). A troca vale na próxima vez que abrir o jogo."),
+        choicePref(L.t("Sistema de controles"), L.t("Nativo: desenhado dentro do jogo, sem camada do Android por cima (mais fps). Clássico: os controles do app, por cima do jogo. Com o renderizador vk2 os controles clássicos são usados automaticamente. A troca vale na próxima vez que abrir o jogo."),
                 new String[]{L.t("Nativo (dentro do jogo)"), L.t("Clássico (do app)")}, new String[]{"", "java"}, "touch_mode");
         action(L.t("Editar layout"), L.t("Arraste os botões e pince para mudar o tamanho de cada um."),
                 () -> startActivity(new Intent(this, ControlsEditorActivity.class)));
         switchPref(L.t("Mostrar os controles na tela"), "", "touch_enabled", true);
-        sliderPref(L.t("Sensibilidade da câmera"), L.t("Arrastar no lado direito gira a câmera (e a mira)."), "touch_look_sens", 50, 400, 100f, 1f, "%");
+        sliderPref(L.t("Sensibilidade da câmera"), L.t("Arrastar no lado direito gira a câmera (e a mira)."), "touch_look_sens", 30, 400, 100f, 1f, "%");
         switchPref(L.t("Inverter o eixo vertical da câmera"), "", "touch_invert_y", false);
-        sliderPref(L.t("Opacidade dos botões"), "", "touch_opacity", 20, 100, 100f, 0.85f, "%");
+        sliderPref(L.t("Opacidade dos controles"), L.t("1% quase invisível, 100% o máximo."), "touch_opacity", 1, 100, 100f, 0.85f, "%");
         sliderPref(L.t("Tamanho de todos os botões"), L.t("Cada botão também tem tamanho próprio no editor."), "touch_scale", 60, 160, 100f, 1f, "%");
         switchPref(L.t("Vibrar ao tocar nos botões"), "", "touch_vibration", true);
         switchPref(L.t("Menus por botões"), L.t("Desligado: toque direto no item do menu. Ligado: setas ou analógico + OK/Voltar."),
                 "touch_menu_buttons", false);
-        switchPref(L.t("Esconder com controle físico"), L.t("Os botões voltam no primeiro toque na tela."), "touch_hide_with_pad", true);
+        switchPref(L.t("Analógico fixo"), L.t("Desligado: o analógico nasce onde você toca."), "touch_stick_fixed", false);
+        sliderPref(L.t("Zona morta do analógico"), "", "touch_stick_dead", 0, 40, 100f, 0.10f, "%");
+        sliderPref(L.t("Curva de resposta do analógico"), L.t("Menor = mais sensível; maior = mais fino perto do centro."), "touch_stick_curve", 50, 200, 100f, 1f, "%");
+        sliderPref(L.t("Tamanho do analógico"), "", "touch_stick_size", 50, 200, 100f, 1f, "%");
+        switchPref(L.t("Esconder com controle físico"), L.t("Os botões voltam no primeiro toque na tela."), "touch_autohide_pad", false);
+        note(L.t("Durante o jogo, o botão voltar do celular (ou o gesto de voltar) abre e fecha o painel lateral dos controles."));
         section(L.t("Como os botões agem"));
         note(L.t("Correr, Mirar e Faca alternam: um toque liga, outro desliga. A arma atira mirando ou dá a facada com a faca ")
                 + L.t("pronta; sem nenhum dos dois, segurar a arma mira e atira. Recarregar funciona mirando ou não. O ")

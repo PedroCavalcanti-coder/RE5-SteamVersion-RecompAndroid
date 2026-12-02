@@ -2,6 +2,9 @@
 
 Só o usuário usa o A54. Nada aqui foi rodado no aparelho pela IA.
 
+> Atualização: painel lateral (botão voltar), opacidade 1–100%, controles sempre visíveis, analógico fixo/flutuante, VIRAR e
+> botões escondíveis: ver `docs/INTEGRACAO_CONTROLES.md` (tabela de testes de aparelho na seção 5).
+
 ## Antes
 
 1. `adb install -r` do APK (caminho do Windows). Limpe os caches (`a54-install-check-cache`).

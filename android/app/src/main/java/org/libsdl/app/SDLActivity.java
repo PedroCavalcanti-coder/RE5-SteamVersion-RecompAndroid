@@ -992,6 +992,10 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
     public static native void nativeTouchPointer(int action, float nx, float ny);
     public static native void nativeTouchNote();
     public static native int nativeActiveInput();
+    /** Opção do toque nativo ao vivo (runtime/src/win32/touch_ui.c): "opacity", "stick_mode"..., "panel" (1 = painel aberto). */
+    public static native void nativeTouchOption(String key, float value);
+    /** Relê o arquivo touch_layout.cfg (o app salvou outro layout). */
+    public static native void nativeTouchReload(String path);
 
     /**
      * This method is called by SDL using JNI.
