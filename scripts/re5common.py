@@ -13,7 +13,9 @@ import subprocess
 import sys
 import tomllib
 
-REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+# Congelado pelo PyInstaller (scripts/build_exe.py): os arquivos de dados ficam em sys._MEIPASS.
+REPO = (sys._MEIPASS if getattr(sys, "frozen", False)
+        else os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")))
 CONFIG_DIR = os.path.join(REPO, "config")
 WORK_DIR = os.path.join(REPO, "work")          # derived from the game binary: gitignored
 DOCS_DIR = os.path.join(REPO, "docs")

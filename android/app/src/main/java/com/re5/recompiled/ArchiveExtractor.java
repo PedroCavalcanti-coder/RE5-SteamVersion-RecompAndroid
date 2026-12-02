@@ -1,28 +1,42 @@
 package com.re5.recompiled;
 
 import android.content.Context;
+import android.database.Cursor;
 import android.net.Uri;
-import android.os.Environment;
+import android.provider.OpenableColumns;
 import android.util.Log;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.FilterInputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.util.ArrayDeque;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
+/**
+ * Extrai o game.rar / .zip do jogo. O tipo vem dos primeiros bytes (não do nome: o seletor do Android
+ * devolve nomes como "document:1234" sem extensão), há checagem de espaço antes de começar, e os erros
+ * trazem a causa (a saída do unrar). Progresso em milésimos: copiar para o cache (RAR escolhido no seletor),
+ * ler o conteúdo e extrair têm cada um a sua fase.
+ */
 public class ArchiveExtractor {
     private static final String TAG = "ArchiveExtractor";
     private static final int BUFFER_SIZE = 64 * 1024;
+    private static final long MARGIN = 200L << 20;   // folga para saves, caches e o que o sistema grava
 
     public interface Callback {
-        void onProgress(String currentFile, long processedCount, int percent);
+        void onProgress(String currentFile, long processedCount, int permille);
         void onSuccess(int totalFiles, long totalBytes);
         void onError(String error);
+        /** Nova fase (título mostrado no launcher e no progresso). */
+        default void onPhase(String title) {}
     }
 
     private volatile boolean isCancelled = false;
@@ -75,87 +89,157 @@ public class ArchiveExtractor {
         }
     }
 
+    // ------------------------------------------------------------------ o arquivo escolhido
+
+    private enum Kind { RAR, ZIP, UNKNOWN }
+
+    /** Nome mostrado pelo seletor (o último trecho do Uri não é o nome). */
+    private static String displayName(Context c, Uri uri) {
+        if (uri == null) return null;
+        try (Cursor q = c.getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (q != null && q.moveToFirst() && !q.isNull(0)) return q.getString(0);
+        } catch (Exception ignored) {}
+        return uri.getLastPathSegment();
+    }
+
+    private static long uriSize(Context c, Uri uri) {
+        if (uri == null) return -1;
+        try (Cursor q = c.getContentResolver().query(uri, new String[]{OpenableColumns.SIZE}, null, null, null)) {
+            if (q != null && q.moveToFirst() && !q.isNull(0)) return q.getLong(0);
+        } catch (Exception ignored) {}
+        return -1;
+    }
+
+    private static Kind sniff(InputStream in, String nameFallback) {
+        try {
+            byte[] h = new byte[4];
+            int n = 0, r;
+            while (n < 4 && (r = in.read(h, n, 4 - n)) > 0) n += r;
+            if (n == 4 && h[0] == 'R' && h[1] == 'a' && h[2] == 'r' && h[3] == '!') return Kind.RAR;
+            if (n >= 2 && h[0] == 'P' && h[1] == 'K') return Kind.ZIP;
+        } catch (IOException ignored) {}
+        String f = nameFallback == null ? "" : nameFallback.toLowerCase();
+        return f.endsWith(".rar") ? Kind.RAR : f.endsWith(".zip") ? Kind.ZIP : Kind.UNKNOWN;
+    }
+
+    private static String need(long bytes) {
+        return GameStorage.formatSize(bytes);
+    }
+
     public void extractArchive(Context context, Uri archiveUri, String directFilePath, File targetDir, Callback callback) {
         new Thread(() -> {
+            File tempRar = null;
             try {
                 if (!targetDir.exists() && !targetDir.mkdirs()) {
                     callback.onError(L.t("Não foi possível criar a pasta: ") + targetDir.getAbsolutePath());
                     return;
                 }
 
-                String fileName = "";
-                if (directFilePath != null) {
-                    fileName = new File(directFilePath).getName();
-                } else if (archiveUri != null) {
-                    fileName = archiveUri.getLastPathSegment();
-                }
-                if (fileName == null) fileName = "arquivo";
-                fileName = fileName.toLowerCase();
-
-                boolean isRar = fileName.endsWith(".rar");
-
-                if (isRar) {
-                    extractRarNative(context, archiveUri, directFilePath, targetDir, callback);
-                } else {
-                    extractZip(context, archiveUri, targetDir, callback);
-                }
-            } catch (Exception e) {
-                Log.e(TAG, "Falha na extração", e);
-                callback.onError(L.t("Erro na descompactação: ") + e.getMessage());
-            }
-        }).start();
-    }
-
-    private void extractRarNative(Context context, Uri archiveUri, String directFilePath, File targetDir, Callback callback) throws Exception {
-        File unrarBin = findExecutableUnrar(context);
-
-        String rarPath = directFilePath;
-        File tempRar = null;
-
-        if (rarPath == null && archiveUri != null) {
-            // Tenta obter o caminho direto de Download caso venha de /sdcard
-            File test = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "game.rar");
-            if (test.exists()) {
-                rarPath = test.getAbsolutePath();
-            } else {
-                tempRar = new File(context.getCacheDir(), "import_temp.rar");
-                try (InputStream in = context.getContentResolver().openInputStream(archiveUri);
-                     FileOutputStream out = new FileOutputStream(tempRar)) {
+                String fileName = directFilePath != null ? new File(directFilePath).getName() : displayName(context, archiveUri);
+                Kind kind;
+                try (InputStream in = directFilePath != null ? new FileInputStream(directFilePath)
+                        : context.getContentResolver().openInputStream(archiveUri)) {
                     if (in == null) {
                         callback.onError(L.t("Não foi possível abrir o arquivo."));
                         return;
                     }
-                    byte[] buf = new byte[BUFFER_SIZE];
-                    int r;
-                    long copied = 0;
-                    while ((r = in.read(buf)) != -1) {
-                        if (isCancelled) {
-                            if (tempRar.exists()) tempRar.delete();
-                            callback.onError(L.t("Cancelado."));
-                            return;
-                        }
-                        out.write(buf, 0, r);
-                        copied += r;
-                        callback.onProgress(L.t("Copiando arquivo para extração..."), copied / (1024 * 1024), -1);
-                    }
+                    kind = sniff(in, fileName);
                 }
-                rarPath = tempRar.getAbsolutePath();
-            }
-        }
+                if (kind == Kind.UNKNOWN) {
+                    callback.onError(L.t("Formato não reconhecido: ") + fileName + L.t(". Use um arquivo .rar ou .zip com a pasta do jogo."));
+                    return;
+                }
 
-        if (rarPath == null) {
-            callback.onError(L.t("Arquivo .rar não encontrado."));
+                if (kind == Kind.RAR) {
+                    String rarPath = directFilePath;
+                    if (rarPath == null) {
+                        tempRar = copyToCache(context, archiveUri, callback);
+                        if (tempRar == null) return;   // erro já avisado
+                        rarPath = tempRar.getAbsolutePath();
+                    }
+                    extractRarNative(context, rarPath, targetDir, callback);
+                } else {
+                    extractZip(context, archiveUri, directFilePath, targetDir, callback);
+                }
+            } catch (IOException e) {
+                Log.e(TAG, "Falha na extração", e);
+                String m = e.getMessage() == null ? e.toString() : e.getMessage();
+                if (m.contains("ENOSPC") || m.toLowerCase().contains("no space"))
+                    m = L.t("acabou o espaço no aparelho (") + m + ")";
+                callback.onError(L.t("Erro na descompactação: ") + m);
+            } catch (Exception e) {
+                Log.e(TAG, "Falha na extração", e);
+                callback.onError(L.t("Erro na descompactação: ") + e);
+            } finally {
+                if (tempRar != null && tempRar.exists()) tempRar.delete();
+            }
+        }).start();
+    }
+
+    /** Copia o RAR escolhido no seletor para o cache (o unrar precisa de um caminho). null = erro avisado. */
+    private File copyToCache(Context context, Uri uri, Callback callback) throws IOException {
+        long size = uriSize(context, uri);
+        File dir = context.getCacheDir();
+        if (size > 0 && dir.getUsableSpace() < size + (64L << 20)) {
+            callback.onError(L.t("Sem espaço para copiar o arquivo: precisa de ") + need(size) + L.t(" livres e há ")
+                    + need(dir.getUsableSpace()) + ". " + L.t("Se o arquivo estiver em Download, use \"Extrair Download/game.rar\" (não copia)."));
+            return null;
+        }
+        File tempRar = new File(dir, "import_temp.rar");
+        callback.onPhase(L.t("Copiando o arquivo (1 de 2)…"));
+        try (InputStream in = context.getContentResolver().openInputStream(uri);
+             FileOutputStream out = new FileOutputStream(tempRar)) {
+            if (in == null) {
+                callback.onError(L.t("Não foi possível abrir o arquivo."));
+                return null;
+            }
+            byte[] buf = new byte[BUFFER_SIZE];
+            int r;
+            long copied = 0, lastReport = 0;
+            while ((r = in.read(buf)) != -1) {
+                if (isCancelled) {
+                    callback.onError(L.t("Cancelado."));
+                    return null;
+                }
+                out.write(buf, 0, r);
+                copied += r;
+                if (copied - lastReport >= (4 << 20)) {
+                    lastReport = copied;
+                    callback.onProgress(need(copied) + (size > 0 ? L.t(" de ") + need(size) : ""), 0,
+                            size > 0 ? (int) Math.min(1000, copied * 1000 / size) : -1);
+                }
+            }
+        } catch (IOException e) {
+            tempRar.delete();
+            throw e;
+        }
+        if (size > 0 && tempRar.length() != size) {
+            callback.onError(L.t("A cópia veio incompleta (") + need(tempRar.length()) + L.t(" de ") + need(size)
+                    + L.t("). Escolha o arquivo de novo."));
+            return null;
+        }
+        return tempRar;
+    }
+
+    private void extractRarNative(Context context, String rarPath, File targetDir, Callback callback) throws Exception {
+        File unrarBin = findExecutableUnrar(context);
+        if (!unrarBin.exists() || !unrarBin.canExecute()) {
+            callback.onError(L.t("Não encontrei o descompactador (unrar) neste aparelho: ") + unrarBin.getAbsolutePath());
             return;
         }
-
         long archiveSize = new File(rarPath).length();
 
         // Retomável: lista o arquivo, apaga o que ficou pela metade (tamanho diferente) e extrai
         // pulando o que já está completo (-o-). Se tudo está numa pasta "game/" (o game.rar), extrai
         // na pasta acima, direto no lugar: antes ia para game/game/ e era movido depois, e uma
         // segunda tentativa deixava uma cópia inteira em game/game/ (o jogo passava de 16 GB).
-        callback.onProgress(L.t("Lendo o conteúdo do arquivo…"), 0, -1);
+        callback.onPhase(L.t("Lendo o conteúdo do arquivo…"));
+        callback.onProgress(new File(rarPath).getName(), 0, -1);
         java.util.List<RarEntry> entries = listRar(unrarBin, rarPath);
+        if (entries.isEmpty()) {
+            callback.onError(L.t("Não consegui ler o conteúdo do .rar: o arquivo está corrompido, incompleto ou não é um RAR do jogo."));
+            return;
+        }
         File base = targetDir;
         boolean wrapped = allUnder(entries, targetDir.getName());
         if (wrapped && targetDir.getParentFile() != null) {
@@ -183,9 +267,18 @@ public class ArchiveExtractor {
                 }
             }
         }
+        long remaining = total - done;
+        base.mkdirs();
+        if (base.getUsableSpace() < remaining + MARGIN) {
+            callback.onError(L.t("Sem espaço para extrair: precisa de ") + need(remaining + MARGIN) + L.t(" livres e há ")
+                    + need(base.getUsableSpace()) + L.t(". Libere espaço e tente de novo."));
+            return;
+        }
         boolean resume = !sizes.isEmpty();
         if (skipped > 0) Log.i(TAG, "retomando: " + skipped + " arquivos já completos");
 
+        callback.onPhase(L.t("Extraindo arquivos do jogo…"));
+        callback.onProgress(L.t("Começando…"), skipped, total > 0 ? (int) Math.min(1000, done * 1000 / total) : -1);
         ProcessBuilder pb = new ProcessBuilder(
                 unrarBin.getAbsolutePath(),
                 "x",
@@ -198,6 +291,7 @@ public class ArchiveExtractor {
         unrarProcess = pb.start();
 
         int fileCount = 0;
+        ArrayDeque<String> tail = new ArrayDeque<>();   // últimas linhas que não são progresso: a causa de um erro
 
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(unrarProcess.getInputStream()))) {
             String line;
@@ -217,21 +311,37 @@ public class ArchiveExtractor {
                     if (sz != null) done += sz;
                     callback.onProgress(name, skipped + fileCount,
                             total > 0 ? (int) Math.min(1000, done * 1000 / total) : -1);
+                } else if (!line.isEmpty() && !line.startsWith("UNRAR") && !line.startsWith("Copyright")
+                        && !line.startsWith("Extracting from") && !line.startsWith("Todos") && !line.equals("All OK")) {
+                    if (tail.size() >= 4) tail.removeFirst();
+                    tail.addLast(line.length() > 160 ? line.substring(0, 160) : line);
                 }
             }
         }
 
         int exitCode = unrarProcess.waitFor();
 
-        if (tempRar != null && tempRar.exists()) {
-            tempRar.delete();
-        }
-
         if (exitCode == 0 || exitCode == 1) {
             if (!wrapped) organizeExtractedFolder(targetDir);
             callback.onSuccess(fileCount, archiveSize);
         } else {
-            callback.onError(L.t("UnRAR falhou com código de saída: ") + exitCode);
+            callback.onError(L.t("UnRAR falhou com código de saída: ") + exitCode + unrarHint(exitCode)
+                    + (tail.isEmpty() ? "" : "\n" + String.join("\n", tail)));
+        }
+    }
+
+    /** Significado dos códigos do unrar, em português. */
+    private static String unrarHint(int code) {
+        switch (code) {
+            case 3: return " (" + L.t("arquivo corrompido ou senha/CRC errado") + ")";
+            case 4: return " (" + L.t("arquivo bloqueado") + ")";
+            case 5: return " (" + L.t("erro ao gravar: sem espaço ou sem permissão na pasta do jogo") + ")";
+            case 6: return " (" + L.t("não consegui abrir o arquivo") + ")";
+            case 7: return " (" + L.t("comando inválido") + ")";
+            case 8: return " (" + L.t("sem memória") + ")";
+            case 10: return " (" + L.t("nada para extrair") + ")";
+            case 255: return " (" + L.t("interrompido") + ")";
+            default: return "";
         }
     }
 
@@ -300,18 +410,37 @@ public class ArchiveExtractor {
         return true;
     }
 
-    private void extractZip(Context context, Uri archiveUri, File targetDir, Callback callback) throws Exception {
-        InputStream rawInput = context.getContentResolver().openInputStream(archiveUri);
+    /** Conta os bytes lidos do .zip (comprimidos): dá a porcentagem sem saber o tamanho de cada entrada. */
+    private static final class CountingStream extends FilterInputStream {
+        long count;
+        CountingStream(InputStream in) { super(in); }
+        @Override public int read() throws IOException { int b = super.read(); if (b >= 0) count++; return b; }
+        @Override public int read(byte[] b, int o, int l) throws IOException { int n = super.read(b, o, l); if (n > 0) count += n; return n; }
+        @Override public long skip(long n) throws IOException { long s = super.skip(n); if (s > 0) count += s; return s; }
+    }
+
+    private void extractZip(Context context, Uri archiveUri, String directPath, File targetDir, Callback callback) throws Exception {
+        InputStream rawInput = directPath != null ? new FileInputStream(directPath) : context.getContentResolver().openInputStream(archiveUri);
         if (rawInput == null) {
             callback.onError(L.t("Não foi possível abrir o arquivo ZIP selecionado."));
             return;
         }
+        long archiveSize = directPath != null ? new File(directPath).length() : uriSize(context, archiveUri);
+        if (archiveSize > 0 && targetDir.getUsableSpace() < archiveSize + MARGIN) {
+            rawInput.close();
+            callback.onError(L.t("Sem espaço para extrair: precisa de pelo menos ") + need(archiveSize + MARGIN) + L.t(" livres e há ")
+                    + need(targetDir.getUsableSpace()) + L.t(". Libere espaço e tente de novo."));
+            return;
+        }
 
+        callback.onPhase(L.t("Extraindo arquivos do jogo…"));
         long totalBytesExtracted = 0;
         int fileCount = 0;
         byte[] buffer = new byte[BUFFER_SIZE];
+        CountingStream counter = new CountingStream(new BufferedInputStream(rawInput, BUFFER_SIZE));
+        String canonicalDest = targetDir.getCanonicalPath();
 
-        try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(rawInput, BUFFER_SIZE))) {
+        try (ZipInputStream zis = new ZipInputStream(counter)) {
             ZipEntry entry;
             while ((entry = zis.getNextEntry()) != null) {
                 if (isCancelled) {
@@ -322,12 +451,12 @@ public class ArchiveExtractor {
                 String entryName = entry.getName();
                 File targetFile = new File(targetDir, entryName);
 
-                String canonicalDest = targetDir.getCanonicalPath();
                 String canonicalTarget = targetFile.getCanonicalPath();
                 if (!canonicalTarget.startsWith(canonicalDest + File.separator) && !canonicalTarget.equals(canonicalDest)) {
                     zis.closeEntry();
                     continue;
                 }
+                int permille = archiveSize > 0 ? (int) Math.min(1000, counter.count * 1000 / archiveSize) : -1;
 
                 if (entry.isDirectory()) {
                     if (!targetFile.exists()) targetFile.mkdirs();
@@ -337,10 +466,11 @@ public class ArchiveExtractor {
                     if (entry.getSize() >= 0 && targetFile.isFile() && targetFile.length() == entry.getSize()) {
                         fileCount++;   // já extraído numa tentativa anterior
                         zis.closeEntry();
-                        callback.onProgress(entryName, fileCount, -1);
+                        callback.onProgress(entryName, fileCount, permille);
                         continue;
                     }
 
+                    long lastReport = 0;
                     try (BufferedOutputStream bos = new BufferedOutputStream(new FileOutputStream(targetFile), BUFFER_SIZE)) {
                         int len;
                         while ((len = zis.read(buffer)) > 0) {
@@ -350,13 +480,17 @@ public class ArchiveExtractor {
                             }
                             bos.write(buffer, 0, len);
                             totalBytesExtracted += len;
+                            if (totalBytesExtracted - lastReport >= (8 << 20) && archiveSize > 0) {   // arquivos grandes não ficam parados em 0%
+                                lastReport = totalBytesExtracted;
+                                callback.onProgress(entryName, fileCount, (int) Math.min(1000, counter.count * 1000 / archiveSize));
+                            }
                         }
                     }
                     fileCount++;
                 }
                 zis.closeEntry();
 
-                callback.onProgress(entryName, fileCount, -1);
+                callback.onProgress(entryName, fileCount, permille);
             }
         }
 

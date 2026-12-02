@@ -77,6 +77,8 @@ public final class LauncherActivity extends Activity {
     private View migrateCard, installCard, permCard, rarCleanCard, progressCard, filesActions;
     private TextView migrateText, installRarButton, rarCleanText, progressTitle, progressDetail;
     private ProgressBar progressBar;
+    private TextView progressPercent;
+    private LinearLayout modsList;
     private TextView playButton;
     private GradientDrawable playBackground;
 
@@ -126,6 +128,7 @@ public final class LauncherActivity extends Activity {
         filesActions.setVisibility(GameStorage.hasData(dir) ? View.VISIBLE : View.GONE);
         updateSize(dir);
         refreshLan();
+        refreshMods();
 
         migrateCard.setVisibility(legacyData && !busy ? View.VISIBLE : View.GONE);
         if (legacyData) {
@@ -185,6 +188,7 @@ public final class LauncherActivity extends Activity {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             progressTitle.setText(title);
             progressDetail.setText("");
+            progressPercent.setText("");
             progressBar.setIndeterminate(true);
         } else {
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -200,11 +204,13 @@ public final class LauncherActivity extends Activity {
         new Thread(() -> {   /* extração opcional do asset de teste + hash de 16 MB fora da thread de UI */
             GameStorage.provisionCleanFromAssets(this, dir);
             String err = GameStorage.checkCleanExe(dir);
+            if (err == null) err = PackManager.prepare(this, dir);   // copia o libre5.so do pacote do PC para a área interna
+            final String fErr = err;
             main.post(() -> {
-                if (err == null) startGame(dir);
+                if (fErr == null) startGame(dir);
                 else new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                         .setTitle(L.t("Executável do jogo"))
-                        .setMessage(err)
+                        .setMessage(fErr)
                         .setPositiveButton(L.t("Fechar"), null)
                         .show();
             });
@@ -285,10 +291,15 @@ public final class LauncherActivity extends Activity {
         }, "re5-move").start();
     }
 
+    private static String percentText(int permille) {
+        return String.format(Locale.US, "%d%%", Math.max(0, Math.min(1000, permille)) / 10);
+    }
+
     private void showProgress(String file, long done, long total) {
         progressBar.setIndeterminate(false);
         progressBar.setMax(1000);
         progressBar.setProgress(total > 0 ? (int) (done * 1000 / total) : 0);
+        progressPercent.setText(total > 0 ? percentText((int) (done * 1000 / total)) : "");
         progressDetail.setText(GameStorage.formatSize(done) + L.t(" de ") + GameStorage.formatSize(total) + "\n" + file);
     }
 
@@ -319,8 +330,13 @@ public final class LauncherActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFICATIONS);
-        if (!ExtractService.start(this, uri, directPath))
-            Toast.makeText(this, L.t("A extração já está em andamento."), Toast.LENGTH_SHORT).show();
+        if (!ExtractService.start(this, uri, directPath)) {
+            String err = ExtractService.state.error;
+            if (ExtractService.state.running || err == null)
+                Toast.makeText(this, L.t("A extração já está em andamento."), Toast.LENGTH_SHORT).show();
+            else
+                alert(L.t("Erro na extração"), err);
+        }
         watchExtraction();
     }
 
@@ -335,9 +351,13 @@ public final class LauncherActivity extends Activity {
                     progressBar.setIndeterminate(false);
                     progressBar.setMax(1000);
                     progressBar.setProgress(st.permille);
+                    progressPercent.setText(percentText(st.permille));
+                } else {
+                    progressBar.setIndeterminate(true);
+                    progressPercent.setText("…");
                 }
-                progressDetail.setText(st.files + L.t(" arquivos") + (st.permille >= 0
-                        ? String.format(Locale.US, " · %.1f%%", st.permille / 10f) : "") + "\n" + st.detail);
+                if (st.title != null && !st.title.isEmpty()) progressTitle.setText(st.title);
+                progressDetail.setText((st.files > 0 ? st.files + L.t(" arquivos") + "\n" : "") + st.detail);
                 main.postDelayed(this, 500);
                 return;
             }
@@ -563,13 +583,16 @@ public final class LauncherActivity extends Activity {
         progressCard = prog;
         progressTitle = text("", 14, TEXT, true);
         prog.addView(progressTitle);
+        progressPercent = text("", 30, TEXT, true);
+        progressPercent.setPadding(0, dp(6), 0, 0);
+        prog.addView(progressPercent);
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setProgressTintList(android.content.res.ColorStateList.valueOf(RED));
         LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8));
         pbLp.setMargins(0, dp(10), 0, dp(8));
         prog.addView(progressBar, pbLp);
         progressDetail = text("", 12, TEXT_DIM, false);
-        progressDetail.setMaxLines(2);
+        progressDetail.setMaxLines(3);
         prog.addView(progressDetail);
         prog.setVisibility(View.GONE);
 
@@ -633,6 +656,15 @@ public final class LauncherActivity extends Activity {
             tiles.addView(line, lLp);
         }
 
+        // Mods: uma chave por pasta de <jogo>/mods/
+        LinearLayout modsCard = card(body);
+        modsCard.addView(cardTitle(L.t("Mods"), TEXT));
+        modsCard.addView(text(L.t("Cada pasta dentro de mods/, na pasta do jogo, é um mod. Ligue a chave para usar; o jogo ")
+                + L.t("original não é alterado. Se dois mods trazem o mesmo arquivo, vale o que está mais acima: use ▲ e ▼ para mudar a prioridade."), 12, TEXT_DIM, false));
+        modsList = new LinearLayout(this);
+        modsList.setOrientation(LinearLayout.VERTICAL);
+        modsCard.addView(modsList);
+
         // Arquivos do jogo
         LinearLayout info = card(body);
         info.addView(cardTitle(L.t("Arquivos do jogo"), TEXT));
@@ -661,6 +693,13 @@ public final class LauncherActivity extends Activity {
         dev.addView(cardTitle(L.t("Aparelho"), TEXT));
         rowDevice = text("", 13, TEXT_DIM, false);
         dev.addView(rowDevice);
+
+        // Agradecimentos e créditos
+        LinearLayout thanks = card(body);
+        thanks.addView(cardTitle(L.t("Agradecimentos"), TEXT));
+        thanks.addView(text(L.t("Obrigado a quem fez a tradução e a dublagem em português e aos projetos abertos que ")
+                + L.t("tornam este app possível."), 13, TEXT_DIM, false));
+        thanks.addView(button(L.t("Ver créditos"), SURFACE_2, TEXT, v -> showCredits()), buttonLp());
 
         root.addView(scroll, match());
 
@@ -940,6 +979,106 @@ public final class LauncherActivity extends Activity {
             dlg.dismiss();
         }));
         dlg.show();
+    }
+
+    private TextView moveButton(String glyph, boolean enabled, Runnable action) {
+        TextView b = text(glyph, 18, enabled ? TEXT : TEXT_DIM, true);
+        b.setPadding(dp(10), dp(6), dp(10), dp(6));
+        b.setAlpha(enabled ? 1f : 0.3f);
+        if (enabled) b.setOnClickListener(v -> action.run());
+        return b;
+    }
+
+    /** Lista as pastas de mods, cada uma com uma chave; o que está ligado vai para o jogo no próximo JOGAR. */
+    private void refreshMods() {
+        modsList.removeAllViews();
+        java.util.List<ModManager.Mod> mods = ModManager.list(this);
+        if (mods.isEmpty()) {
+            modsList.addView(text(L.t("Nenhum mod encontrado. Copie as pastas dos mods para ")
+                    + ModManager.modsDir(this).getAbsolutePath(), 12, AMBER, false));
+            return;
+        }
+        for (ModManager.Mod m : mods) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout names = new LinearLayout(this);
+            names.setOrientation(LinearLayout.VERTICAL);
+            names.addView(text(m.folder, 14, TEXT, true));
+            String sub = !m.valid ? L.t("Pasta inválida: falta nativePC_MT/ dentro dela")
+                    : m.description + (m.authors.isEmpty() ? "" : (m.description.isEmpty() ? "" : "\n") + L.t("Créditos: ") + m.authors);
+            if (!sub.isEmpty()) names.addView(text(sub, 12, m.valid ? TEXT_DIM : AMBER, false));
+            row.addView(names, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            if (mods.size() > 1) {   // prioridade: o de cima vence quando dois mods têm o mesmo arquivo
+                int idx = mods.indexOf(m);
+                row.addView(moveButton("▲", idx > 0, () -> { ModManager.move(this, m.folder, -1); refreshMods(); }));
+                row.addView(moveButton("▼", idx < mods.size() - 1, () -> { ModManager.move(this, m.folder, 1); refreshMods(); }));
+            }
+            android.widget.Switch sw = new android.widget.Switch(this);
+            sw.setChecked(m.enabled);
+            sw.setEnabled(m.valid);
+            sw.setOnCheckedChangeListener((b, on) -> ModManager.setEnabled(this, m.folder, on));
+            row.addView(sw);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(12);
+            modsList.addView(row, lp);
+        }
+    }
+
+    /** Créditos: o pacote de tradução e dublagem em português e os projetos abertos usados pelo app. */
+    private void showCredits() {
+        String msg = L.t("Tradução e dublagem em português do Brasil") + "\n"
+                + L.t("Pacote \"Tradução e Dublagem do Resident Evil 5 Gold Edition\". Obrigado a toda a equipe que traduziu os ")
+                + L.t("textos e dublou as vozes: sem esse trabalho de fãs o jogo não estaria em português aqui.") + "\n\n"
+                + L.t("Créditos Central de Traduções") + "\n"
+                + "• " + L.t("Administração") + ": MJay" + L.t(" e ") + "WannaNowProductions\n"
+                + "• " + L.t("Tradução e revisão") + ": MJay\n"
+                + "• " + L.t("Dublagem") + ": " + L.t("vozes originais dubladas por IA") + "\n"
+                + "• " + L.t("Edição gráfica") + ": MJay" + L.t(" e ") + "TyAgO-ExTrEmE\n"
+                + "• " + L.t("Testes no jogo") + ": MJay, TyAgO-ExTrEmE" + L.t(" e ") + "WannaNowProductions\n"
+                + "• " + L.t("Ferramentas") + ": MJay, ElevenLabs" + L.t(" e ") + "Rask\n"
+                + "• " + L.t("Instalador") + ": Brtraducoes (RevolutionJTG)" + L.t(" e ") + "TyAgO-ExTrEmE\n\n"
+                + L.t("Como usar") + "\n"
+                + L.t("Cada pasta em mods/ aparece no card Mods, com uma chave. ptbr-texto traz textos, menus e vídeos; ")
+                + L.t("ptbr-dublagem traz as vozes. Ligue as duas para ter tudo em português. Os outros idiomas não são alterados.")
+                + "\n\n"
+                + L.t("Projetos abertos") + "\n"
+                + "DXVK, SDL2, FAudio, FFmpeg, Dear ImGui, sse2neon, libadrenotools.\n\n"
+                + L.t("Resident Evil 5 é obra e marca da Capcom. Este app é um projeto de fãs, sem ligação com a Capcom, e não ")
+                + L.t("traz arquivos do jogo.");
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(L.t("Agradecimentos"))
+                .setMessage(msg)
+                .setPositiveButton("OK", null)
+                .setNeutralButton(L.t("Licenças"), (d, w) -> showLicenses())
+                .show();
+    }
+
+    /** Avisos e textos das licenças dos componentes de terceiros (assets/THIRD_PARTY_NOTICES.txt, gerado por scripts/gen_notices.py). */
+    private void showLicenses() {
+        String text;
+        try (java.io.InputStream in = getAssets().open("THIRD_PARTY_NOTICES.txt")) {
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int r;
+            while ((r = in.read(buf)) != -1) bo.write(buf, 0, r);
+            text = bo.toString("UTF-8");
+        } catch (java.io.IOException e) {
+            text = L.t("Não foi possível abrir os avisos de licença.");
+        }
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(11);
+        tv.setTextIsSelectable(true);
+        tv.setPadding(dp(16), dp(8), dp(16), dp(8));
+        android.widget.ScrollView sv = new android.widget.ScrollView(this);
+        sv.addView(tv);
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(L.t("Licenças"))
+                .setView(sv)
+                .setPositiveButton("OK", null)
+                .show();
     }
 
     private static final int REQUEST_SETTINGS = 1003;

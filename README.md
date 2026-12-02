@@ -72,6 +72,35 @@ no game files.
 
 Tip for Samsung phones: add the app to **Game Launcher** and set Game Booster to *Performance*.
 
+## Mods
+
+Data mods (files that replace game data in `nativePC_MT`) live in a **`mods/` folder inside the game folder** that
+the launcher extracts (on Android: the app's `files/game/mods/`). Mods that patch the executable or inject code
+(DLL proxies, `.asi`, trainers) do not work: the executable is recompiled code.
+
+- **One folder per mod**, named after the mod, mirroring the game folder: `mods/<name>/nativePC_MT/...`.
+  An optional `mods/<name>/mod.json` (`{"descricao": "...", "autores": "..."}`) is shown in the launcher.
+- The launcher's **Mods** card lists every folder by name with a **switch**. Switched-on mods are passed to the
+  runtime (`RE5_MODS=<folder>;<folder>`, on PC set it in the environment): a file in a mod folder wins over the
+  game's, read-only, so the original files are never touched and the game's other languages keep working.
+  With two mods touching the same file, the first in alphabetical order wins.
+- `python scripts/build_ptbr_mods.py` splits an installed translation/dub package into `ptbr-texto` and
+  `ptbr-dublagem` mod folders by comparing it with a clean game folder.
+
+## Credits
+
+- **Brazilian Portuguese translation and dub** — package *"Tradução e Dublagem do Resident Evil 5 Gold Edition"*,
+  by **Central de Traduções** (fan work, not distributed here):
+  - Administration: MJay and WannaNowProductions
+  - Translation and proofreading: MJay
+  - Dub: original voices dubbed by AI
+  - Graphic editing: MJay and TyAgO-ExTrEmE
+  - In-game testing: MJay, TyAgO-ExTrEmE and WannaNowProductions
+  - Tools: MJay, ElevenLabs and Rask
+  - Installer: Brtraducoes (RevolutionJTG) and TyAgO-ExTrEmE
+- Open-source projects used by the app: DXVK, SDL2, FAudio, FFmpeg, Dear ImGui, sse2neon, libadrenotools.
+- *Resident Evil 5* is a work and trademark of Capcom.
+
 ## Building
 
 Requirements: CMake 3.22+, Ninja, Python 3.10+, MinGW-w64/Clang (Windows) or the Android NDK (r25+) and

@@ -3,6 +3,7 @@
  */
 #include <ctype.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "re5/log.h"
@@ -17,8 +18,16 @@
 
 #define MAXP 1024
 
+#if defined(RE5_HOST_WINDOWS)
+#include <sys/stat.h>
+#endif
+
+#define MAX_OVL 8
+
 static char g_game[MAXP];
 static char g_user[MAXP];
+static char g_ovl[MAX_OVL][MAXP];   /* pastas de mod, da maior para a menor prioridade */
+static int g_novl;
 
 static void strip_trailing_slash(char *p)
 {
@@ -35,7 +44,27 @@ int re5_vfs_init(const char *game_root, const char *user_root)
     if (n < 0 || n >= (int)sizeof g_user) return -1;
     strip_trailing_slash(g_user);
     RE5_DEBUG("vfs", "jogo em %s, dados do usuário em %s", g_game, g_user);
+    re5_vfs_set_overlays(getenv("RE5_MODS"));
     return 0;
+}
+
+int re5_vfs_set_overlays(const char *list)
+{
+    g_novl = 0;
+    if (!list) return 0;
+    while (*list && g_novl < MAX_OVL) {
+        const char *e = strchr(list, ';');
+        size_t n = e ? (size_t)(e - list) : strlen(list);
+        if (n > 0 && n < MAXP) {
+            memcpy(g_ovl[g_novl], list, n);
+            g_ovl[g_novl][n] = 0;
+            strip_trailing_slash(g_ovl[g_novl]);
+            RE5_INFO("vfs", "mod: %s", g_ovl[g_novl]);
+            g_novl++;
+        }
+        list = e ? e + 1 : list + n;
+    }
+    return g_novl;
 }
 
 const char *re5_vfs_game_root(void) { return g_game; }
@@ -77,6 +106,21 @@ static void append_component(char *dir, size_t cap, const char *comp, int *exist
     snprintf(dir + n, cap - n, "/%s", comp);
 }
 #endif
+
+/* Monta root + componentes. `exists` = 0 se algum componente não existe (no Windows, não se sabe: 1). */
+static void build_path(const char *root, char comps[][256], int nc, char *res, int *exists)
+{
+    snprintf(res, MAXP, "%s", root);
+    *exists = 1;
+#if defined(RE5_HOST_WINDOWS)
+    for (int i = 0; i < nc; i++) {
+        size_t n = strlen(res);
+        snprintf(res + n, MAXP - n, "\\%s", comps[i]);
+    }
+#else
+    for (int i = 0; i < nc; i++) append_component(res, MAXP, comps[i], exists);
+#endif
+}
 
 int re5_vfs_resolve(const char *guest_path, char *out, size_t out_size)
 {
@@ -122,16 +166,22 @@ int re5_vfs_resolve(const char *guest_path, char *out, size_t out_size)
     }
 
     char res[MAXP];
-    snprintf(res, sizeof res, "%s", base);
-#if defined(RE5_HOST_WINDOWS)
-    for (int i = 0; i < nc; i++) {
-        size_t n = strlen(res);
-        snprintf(res + n, sizeof res - n, "\\%s", comps[i]);
+    int exists;
+    build_path(base, comps, nc, res, &exists);
+
+    /* Sobreposição (mods): arquivo da pasta do jogo que exista numa pasta de mod vem do mod. Só
+     * arquivos comuns: um diretório nunca é trocado, para a listagem do jogo continuar inteira. */
+    if (nc > 0 && g_novl > 0 && strcmp(base, g_game) == 0) {
+        for (int k = 0; k < g_novl; k++) {
+            char cand[MAXP];
+            struct stat st;
+            build_path(g_ovl[k], comps, nc, cand, &exists);
+            if (exists && stat(cand, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG) {
+                memcpy(res, cand, strlen(cand) + 1);
+                break;
+            }
+        }
     }
-#else
-    int exists = 1;
-    for (int i = 0; i < nc; i++) append_component(res, sizeof res, comps[i], &exists);
-#endif
     if (strlen(res) + 1 > out_size) return -1;
     memcpy(out, res, strlen(res) + 1);
     return 0;

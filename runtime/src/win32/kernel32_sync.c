@@ -33,12 +33,12 @@
  * e o giro não pagam nada): tipo, ponto do jogo que chamou (endereço de retorno no guest) e
  * a função inicial da thread (o gXXXXXXXX do nome; 0 = principal). re5_k32_wait_report imprime
  * as maiores a cada 10 s e zera. Desligado (sem RE5_FPS_LOG), custa uma leitura de inteiro. */
-enum { WK_CS, WK_WAIT, WK_N };
-static const char *const g_wk_name[WK_N] = {"EnterCriticalSection", "WaitFor*Object(s)"};
+enum { WK_CS, WK_WAIT, WK_SLEEP, WK_N };
+static const char *const g_wk_name[WK_N] = {"EnterCriticalSection", "WaitFor*Object(s)", "Sleep"};
 typedef struct {
     uint32_t site, start;
     uint8_t kind, used;
-    uint64_t n, ns;
+    uint64_t n, ns, to_n, inf_n, req_ms;   /* to_n: acabou por tempo esgotado; inf_n: pedidos INFINITE; req_ms: soma dos finitos */
 } k32_wsite;
 #define K32_WSITES 512
 static k32_wsite g_ws[K32_WSITES];
@@ -60,7 +60,12 @@ static void ws_mu_ready(void)
     while (__atomic_load_n(&g_ws_mu_ready, __ATOMIC_ACQUIRE) != 2) re5_host_yield();
 }
 
-static void wait_stat(int kind, uint32_t site, uint64_t ns)
+static void wait_stat(int kind, uint32_t site, uint64_t ns, uint32_t req_ms, int timed_out);
+
+/* RE5_FPS_LOG: o Sleep (kernel32.c) entra no mesmo ranking de esperas, com o ponto de chamada e a thread. */
+void re5_k32_sleep_stat(uint32_t site, uint64_t ns) { wait_stat(WK_SLEEP, site, ns, 0xFFFFFFFEu, 0); }
+
+static void wait_stat(int kind, uint32_t site, uint64_t ns, uint32_t req_ms, int timed_out)
 {
     ws_mu_ready();
     re5_thread *t = re5_thread_current();
@@ -72,12 +77,15 @@ static void wait_stat(int kind, uint32_t site, uint64_t ns)
     for (uint32_t i = 0; i < K32_WSITES; i++, h = (h + 1) % K32_WSITES) {
         k32_wsite *e = &g_ws[h];
         if (!e->used) {
-            *e = (k32_wsite){site, start, (uint8_t)kind, 1, 0, 0};
+            *e = (k32_wsite){site, start, (uint8_t)kind, 1, 0, 0, 0, 0, 0};
         } else if (e->site != site || e->start != start || e->kind != kind) {
             continue;
         }
         e->n++;
         e->ns += ns;
+        e->to_n += (uint64_t)(timed_out != 0);
+        if (req_ms == 0xFFFFFFFFu) e->inf_n++;
+        else e->req_ms += req_ms == 0xFFFFFFFEu ? 0 : req_ms;
         re5_mutex_unlock(&g_ws_mu);
         return;
     }
@@ -89,10 +97,10 @@ void re5_k32_wait_report(double secs)
 {
     if (__atomic_load_n(&g_ws_mu_ready, __ATOMIC_ACQUIRE) != 2 || secs <= 0) return;
     re5_mutex_lock(&g_ws_mu);
-    RE5_INFO("espera", "por s (só esperas que dormiram): CS %.0f sonos %.1f ms; WaitFor* %.0f sonos %.1f ms%s",
+    RE5_INFO("espera", "por s (só esperas que dormiram): CS %.0f sonos %.1f ms; WaitFor* %.0f sonos %.1f ms; Sleep %.0f chamadas %.1f ms%s",
              g_ws_n[WK_CS] / secs, g_ws_ns[WK_CS] / 1e6 / secs, g_ws_n[WK_WAIT] / secs,
-             g_ws_ns[WK_WAIT] / 1e6 / secs, g_ws_lost ? " (tabela cheia: parte perdida)" : "");
-    for (int k = 0; k < 12; k++) {   /* as 12 maiores por tempo dormido */
+             g_ws_ns[WK_WAIT] / 1e6 / secs, g_ws_n[WK_SLEEP] / secs, g_ws_ns[WK_SLEEP] / 1e6 / secs, g_ws_lost ? " (tabela cheia: parte perdida)" : "");
+    for (int k = 0; k < 20; k++) {   /* as 20 maiores por tempo dormido */
         int best = -1;
         for (int i = 0; i < K32_WSITES; i++)
             if (g_ws[i].used && g_ws[i].n && (best < 0 || g_ws[i].ns > g_ws[best].ns)) best = i;
@@ -101,12 +109,14 @@ void re5_k32_wait_report(double secs)
         char who[16];
         if (e->start) snprintf(who, sizeof who, "g%08X", e->start);
         else snprintf(who, sizeof who, "principal");
-        RE5_INFO("espera", "  %-21s de 0x%08X  thread %-9s  %7.0f sonos/s  %7.1f ms/s  (média %.3f ms)",
-                 g_wk_name[e->kind], e->site, who, e->n / secs, e->ns / 1e6 / secs, e->ns / 1e6 / (double)e->n);
-        e->n = 0;   /* sai do ranking deste relatório */
-        e->ns = 0;
+        uint64_t fin = e->n - e->inf_n;
+        RE5_INFO("espera", "  %-21s de 0x%08X  thread %-9s  %7.0f sonos/s  %7.1f ms/s  (média %.3f ms)  tempo esgotado %.0f%%  INFINITE %.0f%%  pedido médio %.2f ms",
+                 g_wk_name[e->kind], e->site, who, e->n / secs, e->ns / 1e6 / secs, e->ns / 1e6 / (double)e->n,
+                 100.0 * (double)e->to_n / (double)e->n, 100.0 * (double)e->inf_n / (double)e->n,
+                 fin ? (double)e->req_ms / (double)fin : 0.0);
+        e->n = e->ns = e->to_n = e->inf_n = e->req_ms = 0;   /* sai do ranking deste relatório */
     }
-    for (int i = 0; i < K32_WSITES; i++) g_ws[i].n = g_ws[i].ns = 0;
+    for (int i = 0; i < K32_WSITES; i++) g_ws[i].n = g_ws[i].ns = g_ws[i].to_n = g_ws[i].inf_n = g_ws[i].req_ms = 0;
     for (int k = 0; k < WK_N; k++) g_ws_n[k] = g_ws_ns[k] = 0;
     g_ws_lost = 0;
     re5_mutex_unlock(&g_ws_mu);
@@ -546,7 +556,7 @@ static void cs_enter_hle(CPU *c)
         t->cs_waiting = 0;
         t->cs_owner = 0;
     }
-    if (ws0) wait_stat(WK_CS, ws_site, re5_stat_now_ns() - ws0);
+    if (ws0) wait_stat(WK_CS, ws_site, re5_stat_now_ns() - ws0, K32_INFINITE_MS, 0);
     RE5_BLOCKING_END();
 }
 
@@ -1025,7 +1035,7 @@ static uint32_t wait_objects(uint32_t n, const uint32_t *handles, int all, uint3
         re5_cond_destroy(&me.cv);
     }
     re5_mutex_unlock(&g_mu);
-    if (ws0) wait_stat(WK_WAIT, site, re5_stat_now_ns() - ws0);
+    if (ws0) wait_stat(WK_WAIT, site, re5_stat_now_ns() - ws0, ms, result == K32_WAIT_TIMEOUT);
     RE5_BLOCKING_END();
     return result;
 }

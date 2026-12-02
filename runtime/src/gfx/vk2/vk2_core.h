@@ -402,6 +402,7 @@ struct vk_device {
         uint64_t hash, gen;    /* gen != set_cache_gen: vaga */
         VkDescriptorSet set;
     } *set_cache;
+    struct { uint64_t hash, gen; } *set_tag;   /* sondagem compacta (16 B por slot): as entradas acima têm ~480 B */
     uint32_t set_cache_n, set_cache_cap;
     uint64_t set_cache_gen;   /* sobe a cada slot_begin (re5vk.c) */
     uint32_t pipe_hash_cap;

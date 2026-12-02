@@ -111,6 +111,35 @@ void re5_thunk_log_top(int n, double secs)
     RE5_INFO("thunk", "%s", line);
 }
 
+void re5_thunk_api_report(int n, double secs)
+{
+    if (!env_on("RE5_API_PROF")) return;
+    enum { MAXN = 48 };
+    if (n > MAXN) n = MAXN;
+    re5_thunk *best[MAXN] = {0};
+    uint64_t dns[MAXN] = {0}, dcalls[MAXN] = {0};
+    for (uint32_t i = 0; i < g_next; i++) {
+        re5_thunk *t = &g_thunks[i];
+        uint64_t ns = __atomic_load_n(&t->xns, __ATOMIC_RELAXED), cl = __atomic_load_n(&t->xcalls, __ATOMIC_RELAXED);
+        uint64_t d = ns - t->xns_prev, dc = cl - t->xcalls_prev;
+        t->xns_prev = ns;
+        t->xcalls_prev = cl;
+        for (int k = 0; k < n; k++) {
+            if (d > dns[k]) {
+                for (int j = n - 1; j > k; j--) { best[j] = best[j - 1]; dns[j] = dns[j - 1]; dcalls[j] = dcalls[j - 1]; }
+                best[k] = t;
+                dns[k] = d;
+                dcalls[k] = dc;
+                break;
+            }
+        }
+    }
+    for (int k = 0; k < n && best[k]; k++)
+        RE5_INFO("apiprof", "%-48s ms/s %8.2f  chamadas/s %8.0f  us/chamada %8.2f", best[k]->name,
+                 (double)dns[k] / 1e6 / secs, (double)dcalls[k] / secs,
+                 dcalls[k] ? (double)dns[k] / 1e3 / (double)dcalls[k] : 0.0);
+}
+
 void re5_thunk_set_flags(uint32_t va, uint32_t flags)
 {
     if (!re5_is_thunk(va) || (va - RE5_THUNK_BASE) % RE5_THUNK_STRIDE) return;
@@ -174,12 +203,20 @@ void re5_thunk_invoke(CPU *c, uint32_t va)
     }
     int lk = re5_guest_lock_mode_hle() && !(t->flags & (RE5_THUNK_NOLOCK | g_nolock_mask));
     if (lk) re5_guest_lock_as(th);
-    uint64_t t0 = d3d9_timed ? re5_stat_now_ns() : 0;
+    static int api_prof = -1;
+    if (api_prof < 0) api_prof = env_on("RE5_API_PROF");
+    uint64_t t0 = (d3d9_timed || api_prof) ? re5_stat_now_ns() : 0;
     t->fn(c);
-    if (d3d9_timed) {
+    if (d3d9_timed || api_prof) {
         uint64_t dt = re5_stat_now_ns() - t0;
-        RE5_STAT_ADD(RE5_ST_D3D9_NS, dt);
-        ((re5_thunk *)t)->ns += dt;   /* sem trava: ordem de grandeza, como calls */
+        if (d3d9_timed) {
+            RE5_STAT_ADD(RE5_ST_D3D9_NS, dt);
+            ((re5_thunk *)t)->ns += dt;   /* sem trava: ordem de grandeza, como calls */
+        }
+        if (api_prof) {
+            __atomic_fetch_add(&((re5_thunk *)t)->xcalls, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&((re5_thunk *)t)->xns, dt, __ATOMIC_RELAXED);
+        }
     }
     if (lk) re5_guest_unlock_as(th);
     if (th) {

@@ -34,7 +34,13 @@ static re5_mutex g_lk;      /* fila do lock do guest (ver re5_guest_lock) */
 static re5_cond g_lk_cv;
 static re5_mutex g_hle_mu;   /* lock do HLE no modo RE5_GUEST_LOCK=hle: protege g_hle_held */
 static re5_cond g_hle_cv;
-static int g_hle_held, g_hle_waiting;
+/* Cada um na sua linha de cache (64 B): g_hle_held e g_holder sao escritos a cada lock/unlock por quem disputa
+ * (principal e render, cerca de um milhao de vezes por segundo) e g_hle_waiting e lido a cada unlock; juntos
+ * (ou ao lado de g_hle_mu/g_lk) trocavam a linha entre os nucleos (false sharing; re5_guest_unlock_as era
+ * 14,9% da thread de render no perfil de 23/11). */
+static int g_hle_held __attribute__((aligned(64)));
+static int g_hle_waiting __attribute__((aligned(64)));
+static char g_hle_pad[64] __attribute__((unused));   /* nada divide a linha de g_hle_waiting */
 static int g_ready;
 RE5_TLS_PTR(re5_thread *, t_self)   /* re5/fast_tls.h: no MinGW, sem o __emutls_get_address */
 
@@ -280,7 +286,7 @@ static uint64_t g_next_ticket, g_serving;
 static volatile int g_waiting;          /* threads na fila, sem a vez */
 static volatile uint64_t g_turn_ns;     /* quando a dona atual pegou a vez */
 RE5_TLS_PTR(int *, t_anon_depth)   /* threads do host sem re5_thread */
-static re5_thread *volatile g_holder;   /* quem tem o lock agora (RE5_PROFILE: quem faz os outros esperarem) */
+static re5_thread *volatile g_holder __attribute__((aligned(64)));   /* quem tem o lock agora (RE5_PROFILE: quem faz os outros esperarem) */
 typedef void (*pump_fn)(void);
 RE5_TLS_PTR(pump_fn, t_pump)   /* re5_thread_set_lock_wait_pump */
 
@@ -926,12 +932,6 @@ static void pr_dump(void)
     memset(g_pr_hits, 0, sizeof g_pr_hits);
 }
 
-static void po_hit(uintptr_t rip)
-{
-    rip &= ~(uintptr_t)15;
-    uint32_t h = (uint32_t)(rip >> 4) % PROF_OTHER;
-    for (uint32_t i = 0; i < 64; i++, h = (h + 1) % PROF_OTHER) {
-        if (g_po_rip[h] == rip || !g_po_rip[h]) {
 /* RE5_PROFILE_HRIPS=<arquivo>: o mesmo para as amostras DENTRO de handlers do host (D3D9/vk2, kernel32...):
  * o perfil só dizia em qual thunk a thread estava; aqui sai o endereço exato do host para o addr2line. */
 static uintptr_t g_hr_rip[PROF_RIPS];
@@ -964,6 +964,12 @@ static void hr_dump(void)
     memset(g_hr_hits, 0, sizeof g_hr_hits);
 }
 
+static void po_hit(uintptr_t rip)
+{
+    rip &= ~(uintptr_t)15;
+    uint32_t h = (uint32_t)(rip >> 4) % PROF_OTHER;
+    for (uint32_t i = 0; i < 64; i++, h = (h + 1) % PROF_OTHER) {
+        if (g_po_rip[h] == rip || !g_po_rip[h]) {
             g_po_rip[h] = rip;
             g_po_hits[h]++;
             return;
@@ -1124,13 +1130,13 @@ static void prof_report(uint64_t total, uint64_t gen, uint64_t host, uint64_t ot
     }
     re5_k32_cs_contend_report();
     pr_dump();
+    hr_dump();
     memset(g_po_rip, 0, sizeof g_po_rip);
     memset(g_po_hits, 0, sizeof g_po_hits);
     memset(g_pf_hits, 0, g_npf * sizeof *g_pf_hits);
     memset(g_pt_hits, 0, sizeof g_pt_hits);
     memset((void *)g_pt_name, 0, sizeof g_pt_name);
 }
-    hr_dump();
 
 /* RE5_PROFILE_THREAD: amostra só as threads que casam. "main" = a principal do jogo (a que
  * segura o fps); um número hexadecimal = a função inicial da thread (o nome "gXXXXXXXX" que o
@@ -1204,13 +1210,13 @@ static void profile_main(void *arg)
             if (th) {
                 host++;
                 pt_hit(th);
+                hr_hit((uintptr_t)ctx.Rip);
             } else if (f >= 0) {
                 gen++;
                 g_pf_hits[f]++;
                 pr_hit((uintptr_t)ctx.Rip);
             } else {
                 other++;
-                hr_hit((uintptr_t)ctx.Rip);
                 po_hit((uintptr_t)ctx.Rip);
             }
         }
@@ -1223,6 +1229,16 @@ static void profile_main(void *arg)
             if (ticks) RE5_INFO("profile", "  threads rodando (código do guest ou handler) por tick: %.2f; %.1f Present/s",
                                 (double)running / (double)ticks, (double)(pc - last_pc) * 1000.0 / (double)(GetTickCount() - last));
             last_pc = pc;
+            {   /* chamadas diretas entre funções geradas (RE5_CALL/TAILCALL) por segundo, somadas nas threads */
+                static uint64_t last_calls;
+                uint64_t calls = 0;
+                re5_mutex_lock(&g_tid_mu);
+                for (int i = 0; i < MAX_THREADS; i++) if (g_threads[i]) calls += g_threads[i]->cpu.ncalls;
+                re5_mutex_unlock(&g_tid_mu);
+                RE5_INFO("profile", "  chamadas diretas entre funções geradas: %.2f milhões/s (+ as indiretas, que passam pelo dispatch)",
+                         (double)(uint32_t)(calls - last_calls) / 1e3 / (double)(GetTickCount() - last));
+                last_calls = calls;
+            }
             total = gen = host = other = lockw = busy = ticks = running = 0;
             last = GetTickCount();
         }

@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "re5/runtime.h"
+#include "re5/stats.h"
 #include "kernel32_internal.h"
 
 #if defined(RE5_HOST_WINDOWS)
@@ -171,10 +172,12 @@ static void k_GetCurrentThreadId(CPU *c)
 static void k_Sleep(CPU *c)
 {
     uint32_t ms = re5_arg(c, 0);
+    uint64_t t0 = re5_stats_on ? re5_stat_now_ns() : 0;
     RE5_BLOCKING_BEGIN();
     if (ms) host_sleep_us(k32_guest_sleep_us(ms));
     else host_sleep_ms(0);
     RE5_BLOCKING_END();
+    if (t0) re5_k32_sleep_stat(rd32(c->esp), re5_stat_now_ns() - t0);   /* o esp aponta para o retorno: quem dormiu */
 }
 
 #if defined(__ANDROID__)

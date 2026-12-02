@@ -1409,16 +1409,24 @@ static struct vk_set_cache_entry *set_cache_slot(vk_device *d, const uint64_t *k
     *found = 0;
     if (!d->set_cache) {
         d->set_cache = calloc(SET_CACHE_CAP, sizeof *d->set_cache);
-        if (!d->set_cache) return NULL;
+        d->set_tag = calloc(SET_CACHE_CAP, sizeof *d->set_tag);
+        if (!d->set_cache || !d->set_tag) {
+            free(d->set_cache); free(d->set_tag);
+            d->set_cache = NULL; d->set_tag = NULL;
+            return NULL;
+        }
         d->set_cache_cap = SET_CACHE_CAP;
     }
     uint32_t m = d->set_cache_cap - 1;
+    const uint64_t gen = d->set_cache_gen;
     for (uint32_t i = (uint32_t)h & m;; i = (i + 1) & m) {
-        struct vk_set_cache_entry *e = &d->set_cache[i];
-        if (e->gen != d->set_cache_gen) return e;
-        if (e->hash == h && e->nkey == n && !memcmp(e->key, k, n * sizeof k[0])) {
-            *found = 1;
-            return e;
+        if (d->set_tag[i].gen != gen) return &d->set_cache[i];   /* vaga, sem tocar na entrada grande */
+        if (d->set_tag[i].hash == h) {
+            struct vk_set_cache_entry *e = &d->set_cache[i];
+            if (e->nkey == n && !memcmp(e->key, k, n * sizeof k[0])) {
+                *found = 1;
+                return e;
+            }
         }
     }
 }
@@ -2436,6 +2444,8 @@ static void prepare(vk_device *d, D3DPRIMITIVETYPE pt)
                     e->nkey = nk;
                     e->hash = h;
                     e->gen = d->set_cache_gen;
+                    d->set_tag[e - d->set_cache].hash = h;
+                    d->set_tag[e - d->set_cache].gen = d->set_cache_gen;
                     e->set = d->set;
                     d->set_cache_n++;
                 }
@@ -2868,7 +2878,9 @@ static HRESULT STDMETHODCALLTYPE v_StretchRect(IDirect3DDevice9 *self, IDirect3D
 void vk2_draw_destroy(vk_device *d)
 {
     free(d->set_cache);
+    free(d->set_tag);
     d->set_cache = NULL;
+    d->set_tag = NULL;
     d->set_cache_cap = d->set_cache_n = 0;
 }
 

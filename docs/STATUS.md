@@ -1158,6 +1158,61 @@ Faltando (270/270): nenhum. `re5 --census --missing` em 2026-10-21: `imports: 27
 - **Evidência:** PC, `RE5_GFX=dxvk RE5_FPS_LOG=1`: o menu passou de 120 fps (teto) para 320-385 fps; `ctest -R "d3d9|perf"` 4/4.
   Não medido no aparelho Android (lá o `RE5_FPS_CAP=60` do launcher continua valendo).
 
+## Mods por pasta (ptbr-texto, ptbr-dublagem) e extração com porcentagem no launcher (2026-11-25) — código pronto; **não testado no aparelho nem no jogo**
+- **Origem:** `bin_input/game com mods` é o jogo depois do instalador "Tradução e Dublagem do Resident Evil 5 Gold Edition"
+  (sobrescreve os arquivos do inglês; os originais ficam em `Backup/`). O jogo continua em `Language=English`; o pacote só troca os dados.
+- **Separação (sem tocar no jogo original):** `python3 scripts/build_ptbr_mods.py` compara com `bin_input/game` (MD5) e copia só o que muda
+  para `work/mods/ptbr-texto` (47 arquivos, 798 MB: `.arc` de texto/imagens, `font00_j.tex`, 3 vídeos, 6 texturas) e
+  `work/mods/ptbr-dublagem` (3147 arquivos, 371 MB: `sound/bgm/oto` e `sound/bgm_dc/oto`, 22 deles novos).
+- **Runtime:** `re5_vfs_set_overlays` / `RE5_MODS=<pasta>;<pasta>` (vfs.c): arquivo comum que exista na pasta de mod vence o do jogo;
+  diretórios e saves nunca. Os outros idiomas (`id/eng`, `id/spa`...) ficam intactos.
+- **Launcher:** cada pasta de `<jogo>/mods/` (`ptbr-texto`, `ptbr-dublagem`, outras) aparece no card **Mods** pelo nome, com uma chave
+  (`ModManager.java`; `mod.json` opcional com descrição/autores); as ligadas vão em `RE5_MODS` (`GameActivity`). O seletor de idioma voltou a ser só
+  o da interface. Card "Agradecimentos" com os créditos.
+- **Extração (launcher):** barra com porcentagem grande; tipo do arquivo pelos primeiros bytes (o seletor do Android dá nomes sem extensão e antes
+  caía no ZIP); removido o atalho que extraía `Download/game.rar` no lugar do arquivo escolhido; checagem de espaço antes (cópia para o cache e extração);
+  porcentagem também na cópia e no ZIP; erro do unrar com código explicado e as últimas linhas; cópia incompleta detectada; cache temporário apagado sempre.
+- **Evidência:** teste de overlay (prioridade, caixa, diretório, saves, limpar) passou compilando `vfs.c` no modo POSIX no PC; `vfs.c` compila no modo
+  Windows; `:app:compileDebugJavaWithJavac` ok. Extração e chaves **não** exercitadas no aparelho. `ctest -R vfs` só roda em Linux (o teste do vfs é `if(NOT WIN32)`); falta rodá-lo lá.
+- **Créditos** (Central de Traduções: MJay, WannaNowProductions, TyAgO-ExTrEmE, Brtraducoes/RevolutionJTG, Rask, ElevenLabs; dublagem por IA) no README, nos `mod.json` e no launcher.
+- **APK de teste:** `work/android/app-mods-1.apk` (NDK r27, `libre5.so` recompilada com o overlay). Pendente: copiar `work/mods/ptbr-*` para `<jogo>/mods/` no aparelho e conferir chaves, extração, texto, vozes e vídeos.
+
+## Launcher de PC: jogo + mods entram, zip pronto sai (2026-11-26) — PC: construção medida; **celular: não testado**
+
+O jogador dá a pasta do jogo (`re5dx9.clean.exe` + `nativePC_MT`) e mods; o `scripts/pc_builder.py` (janela:
+`scripts/pc_launcher.py`) devolve UM zip com o jogo, `mods/<nome>/` e `re5pack/{manifest.json,libre5.so}`. Só o código
+traduzido é compilado no PC do jogador; o resto vem do SDK pré-compilado (`scripts/make_sdk.py`, 390 MB com o NDK r27).
+
+| Item | Estado | Evidência |
+|---|---|---|
+| SDK Android arm64 | **FEITO** | `make_sdk.py` sobre `build/sdk-android` (runtime sem código gerado): 49 itens de link, clang 18.0.3 + lld; `pc_builder.py check` verde |
+| Construção do jogo real com o SDK | **FEITO** (PC) | exe de referência, `--mod` de teste: catálogo 625 s (70.660) + 1464 sementes → 72.124; lift ~11 min, **0 falhas de lift**, 181 arquivos de janela + tabela de dispatch; compilação 182 `.o`; ligação 2 s: `libre5.so` 81,7 MB. Total ~30 min (16 núcleos, 6 jobs) |
+| Equivalência com o caminho antigo | **FEITO** | `llvm-size`: `.text` 75,18 MB (novo) contra 74,53 MB (`build/android-arm64-ndk27`), `.data`/`.bss` iguais; 75.416 contra 75.413 símbolos exportados (3 funções a mais; o runtime mudou) |
+| Zip | **FEITO** (com jogo de teste pequeno) | 98 MB: exe, `nativePC_MT`, `mods/`, `re5pack/`; sem compressão, zip64; manifesto com SHA-256 do exe e do `.so` |
+| Limpeza | **FEITO** | temporários (877 MB de `.c`, objetos, catálogo) apagados; pasta do jogo intacta (testes + conferência) |
+| Exe com SHA desconhecido | **FEITO** | aviso em vez de recusa; o portão é o `recon` (proteção). Testes `test_pc_builder.py` (24 testes verdes) |
+| Prioridade dos mods | **código pronto** | manifesto `mods` (topo = vence); `ModManager.move` + ▲▼ no card; Java compila (`compileDebugJavaWithJavac`) |
+| `PackManager` (extrai, confere SHA do exe pelo manifesto, copia o `.so` para `filesDir/native`, `GameActivity` o carrega) | **código pronto; não testado no aparelho** | Java compila; nada rodou no celular |
+
+Achados: (1) o catálogo do zero **não** reproduz o do projeto sem `config/catalog_seeds.txt` (1.320 endereços; fora do git,
+D7; vai só no SDK/release); (2) o `ld.lld.exe` precisa de `libxml2.dll` (o `pc_builder.py check` agora roda o lld);
+(3) o FFmpeg de `build/ffmpeg` (Windows) é de outro MinGW e não liga com este gcc (`clock_gettime64`): o SDK Windows
+(llvm-mingw, decidido) exige recompilá-lo. Não feitos: SDK Windows, `.exe` único com janela (PyInstaller), limpeza do
+histórico do git (`b6c0da42`), o APK sem `libre5.so`, as strings novas em `i18n/*.json`.
+
+### RE5Builder.exe (PyInstaller) e licenças (2026-11-26)
+
+| Item | Estado | Evidência |
+|---|---|---|
+| `dist/RE5Builder/` (`RE5Builder.exe` janela + `re5-pipeline.exe` console + `sdk/`) | **FEITO**, 432 MB | `scripts/build_exe.py`; a janela abre (título conferido); a saída do tradutor chega em 2 s por pipe |
+| Equivalência do `.exe` com o Python | **FEITO** | `lift` completo pelo `.exe` (633 s, 72.121 funções, 0 falhas, 1.471 `RECOMP_TODO`): **183 arquivos comparados, 0 diferentes** do lift em Python; `re5_0000.c` igual ao `generated/src` do projeto |
+| Defeito achado e corrigido | **FEITO** | o lifter lê `tools/pcrecomp/runtime/recomp32_cpu/cpu.h`; sem ele desliga a análise de flags em silêncio (0 máscaras `_m(` no `.exe` contra 3527 só no `re5_0000.c`). Agora empacotado, e `check_sdk` o confere |
+| `THIRD_PARTY_NOTICES.txt` + tela "Licenças" no app | código pronto | `scripts/gen_notices.py` (75 KB); Java compila; tela não vista no celular |
+| `libhook_*.so` | origem confirmada | alvos do libadrenotools (BSD-2); nenhuma string do jogo |
+
+Pendências: origem do binário `unrar` (assets/unrar, libunrar.so) e texto da licença dele; `LICENSE` na raiz (README diz MIT);
+README mostra captura do benchmark com arte da Capcom; clique na janela e construção completa pelo `.exe` ainda não testadas.
+
 ## Comparação original x porte na mesma DXVK 2.6.2 (2026-11-26, PC i7-13620H + RTX 4050, 1280x720 janela, qualidade baixa, benchmark embutido, 120 s)
 - Original (`re5dx9.exe`, DXVK 2.6.2 x86 oficial) 443,5 fps médio (p10 259, máx 954), 2,25 ms/quadro; porte (`re5.exe`, `RE5_GFX=dxvk RE5_DXVK=2.6.2`, lock do guest `hle`) 68,7 fps (p10 46, máx 136), 14,56 ms/quadro: **6,4x** em fps. PresentMon 2.6.0.
 - CPU por quadro: original 316,9% de um núcleo / 443 fps = 7,2 ms de CPU somada; porte 197,1% / 68,7 fps = 28,7 ms (**4x mais CPU por quadro**, e menos paralelismo: 2,0 contra 3,2 núcleos). Thread principal do porte 83% de um núcleo (pico 101%); no original a maior thread usa 55% e quatro threads passam de 24%.

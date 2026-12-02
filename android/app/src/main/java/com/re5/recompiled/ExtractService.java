@@ -29,7 +29,7 @@ public class ExtractService extends Service {
     /** Estado lido pelo launcher (thread de UI) a cada 500 ms. */
     public static final class State {
         public volatile boolean running, finished, reported;
-        public volatile String detail = "", error;
+        public volatile String detail = "", error, title = "";
         public volatile long files;
         public volatile int permille = -1;   // -1 = indeterminado
         public volatile Uri uri;
@@ -47,13 +47,20 @@ public class ExtractService extends Service {
         state.reported = false;
         state.error = null;
         state.detail = "";
+        state.title = "";
         state.files = 0;
         state.permille = -1;
         state.uri = uri;
         Intent i = new Intent(ctx, ExtractService.class);
         if (uri != null) i.putExtra(EXTRA_URI, uri.toString());
         if (directPath != null) i.putExtra(EXTRA_PATH, directPath);
-        ctx.startForegroundService(i);
+        try {
+            ctx.startForegroundService(i);
+        } catch (RuntimeException e) {   // ex.: sistema nega serviço em primeiro plano com o app em segundo plano
+            state.running = false;
+            state.error = e.getMessage();
+            return false;
+        }
         return true;
     }
 
@@ -96,6 +103,12 @@ public class ExtractService extends Service {
                     lastNotify = now;
                     if (nm != null) nm.notify(NOTIF_ID, notification(currentFile, state.permille));
                 }
+            }
+
+            @Override
+            public void onPhase(String title) {
+                state.title = title;
+                state.permille = -1;
             }
 
             @Override

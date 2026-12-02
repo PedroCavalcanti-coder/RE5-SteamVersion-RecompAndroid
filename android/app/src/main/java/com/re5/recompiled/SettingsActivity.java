@@ -182,6 +182,8 @@ public final class SettingsActivity extends Activity {
 
     private void buildControls() {
         section(L.t("Controles na tela"));
+        choicePref(L.t("Sistema de controles"), L.t("Nativo: desenhado dentro do jogo, sem camada do Android por cima (mais fps). Clássico: os controles do app, por cima do jogo (com painel e monitor). A troca vale na próxima vez que abrir o jogo."),
+                new String[]{L.t("Nativo (dentro do jogo)"), L.t("Clássico (do app)")}, new String[]{"", "java"}, "touch_mode");
         action(L.t("Editar layout"), L.t("Arraste os botões e pince para mudar o tamanho de cada um."),
                 () -> startActivity(new Intent(this, ControlsEditorActivity.class)));
         switchPref(L.t("Mostrar os controles na tela"), "", "touch_enabled", true);

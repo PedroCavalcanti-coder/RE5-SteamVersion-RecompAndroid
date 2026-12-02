@@ -91,6 +91,20 @@ public class GameActivity extends SDLActivity {
         return new String[] { "re5" };
     }
 
+    /** Com pacote do PC o jogo traduzido vem dele (área interna do app); sem pacote, do próprio APK. */
+    @Override
+    public void loadLibraries() {
+        String p = PackManager.libPath(this);
+        if (p != null) System.load(p);
+        else super.loadLibraries();
+    }
+
+    @Override
+    protected String getMainSharedObject() {
+        String p = PackManager.libPath(this);
+        return p != null ? p : super.getMainSharedObject();
+    }
+
     @Override
     protected String getMainFunction() {
         return "SDL_main";
@@ -127,6 +141,7 @@ public class GameActivity extends SDLActivity {
         gameDir = getIntent().getStringExtra("GAME_DIR");
         if (gameDir == null) gameDir = GameStorage.gameDir(this).getAbsolutePath();
         GameStorage.provisionCleanFromAssets(this, new File(gameDir));
+        TouchConfig.export(this, new File(gameDir, "touch_layout.cfg"));   // layout/opções do toque nativo (runtime C)
 
         super.onCreate(savedInstanceState);
         if (isFinishing()) return;   // recriada pelo sistema: shouldStartGame recusou
@@ -158,11 +173,22 @@ public class GameActivity extends SDLActivity {
         }
         setenvPref(prefs, "gfx_renderer", "RE5_GFX");               // "" = DXVK (padrão); "vk2" = Vulkan 1.1 nativo
         setenvPref(prefs, "gfx_precompile", "RE5VK2_PRECOMPILE");   // "" = segundo plano; "wait" = antes de entrar; "0" = desligada
+        // Mods ligados no launcher (pastas de <jogo>/mods/): o runtime os lê por cima do jogo, que fica intacto.
+        String mods = ModManager.overlay(this);
+        if (!mods.isEmpty()) {
+            try { nativeSetenv("RE5_MODS", mods); } catch (Throwable ignored) {}
+        }
         applyCacheDirs();
         applyVulkanDriverEnv(prefs);
         java.util.Set<String> flags = envFlags();
+        // Opção do launcher "Sistema de controles": "java" = controles clássicos do app; o runtime lê RE5_TOUCH_JAVA.
+        boolean javaTouch = "java".equals(prefs.getString("touch_mode", "")) || flags.contains("RE5_TOUCH_JAVA=1");
+        if (javaTouch) {
+            try { nativeSetenv("RE5_TOUCH_JAVA", "1"); } catch (Throwable ignored) {}
+        }
         boolean lean = flags.contains("RE5_LEAN=1");
-        boolean noTouch = lean || flags.contains("RE5_NO_TOUCH=1");     // controles na tela
+        // Toque nativo (runtime C, sem View por cima do jogo) é o padrão; RE5_TOUCH_JAVA=1 volta à TouchControlsView.
+        boolean noTouch = lean || !javaTouch || flags.contains("RE5_NO_TOUCH=1");
         boolean noHud = lean || flags.contains("RE5_NO_HUD=1");         // monitor de desempenho
         boolean noOverlay = lean || flags.contains("RE5_NO_OVERLAY=1"); // tela de carregamento + leitor de log
         boolean noMisc = lean || flags.contains("RE5_NO_MISC=1");       // vigia de controles + locks de Wi-Fi
@@ -251,6 +277,25 @@ public class GameActivity extends SDLActivity {
         } catch (Exception ignored) {
         }
         return out;
+    }
+
+    private android.os.Vibrator tickVibrator;
+
+    /** Chamado pelo runtime (JNI direto, 1 vez por toque) no toque nativo: sem View, sem camada. */
+    @SuppressWarnings("unused")
+    public void vibrateTick() {
+        try {
+            if (tickVibrator == null) tickVibrator = (android.os.Vibrator) getSystemService(VIBRATOR_SERVICE);
+            if (tickVibrator == null || !tickVibrator.hasVibrator()) return;
+            if (Build.VERSION.SDK_INT >= 29) {
+                tickVibrator.vibrate(android.os.VibrationEffect.createPredefined(android.os.VibrationEffect.EFFECT_TICK));
+            } else if (Build.VERSION.SDK_INT >= 26) {
+                tickVibrator.vibrate(android.os.VibrationEffect.createOneShot(12, android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+            } else {
+                tickVibrator.vibrate(12);
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     /** Esconde a barra de status e a de navegação (voltam com um deslize e somem sozinhas). */
@@ -435,6 +480,49 @@ public class GameActivity extends SDLActivity {
         }
         // Mostrado quando a tela de carregamento sai (embaixo dela ninguém veria).
         if (already.length() > 0) startupNotice = L.t("Conectado: ") + already;
+    }
+
+    /** Chamado pelo runtime (JNI) pelo multiplayer LAN: quem quer entrar, quem entrou, falhas. */
+    @SuppressWarnings("unused")
+    public void showNotice(final String text) {
+        runOnUiThread(() -> android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_LONG).show());
+    }
+
+    // ---- enlace Bluetooth do multiplayer LAN (runtime/src/win32/bt_link.c chama por JNI) ----
+    private BtLink btLink;
+    private boolean btAsked;
+
+    /** Conecta ou aceita (host). false = ainda nao: o runtime tenta de novo a cada 2 s. */
+    @SuppressWarnings("unused")
+    public boolean btOpen(String cfg) {
+        if (Build.VERSION.SDK_INT >= 31
+                && checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            if (!btAsked) {
+                btAsked = true;
+                runOnUiThread(() -> requestPermissions(new String[]{android.Manifest.permission.BLUETOOTH_CONNECT}, 4711));
+            }
+            return false;
+        }
+        if (btLink == null) btLink = new BtLink();
+        return btLink.open(this, cfg);
+    }
+
+    @SuppressWarnings("unused")
+    public byte[] btRead() {
+        BtLink l = btLink;
+        return l != null ? l.read() : null;
+    }
+
+    @SuppressWarnings("unused")
+    public boolean btWrite(byte[] d) {
+        BtLink l = btLink;
+        return l != null && l.write(d);
+    }
+
+    @SuppressWarnings("unused")
+    public void btClose() {
+        BtLink l = btLink;
+        if (l != null) l.close();
     }
 
     private void notice(String text) {

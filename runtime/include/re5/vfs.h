@@ -21,6 +21,11 @@
  * ficam saves e configurações gravadas pelo jogo (NULL = game_root/user). */
 int re5_vfs_init(const char *game_root, const char *user_root);
 
+/* Pastas de mod ("a;b", da maior para a menor prioridade; lidas de RE5_MODS no re5_vfs_init).
+ * Cada uma imita a pasta do jogo (nativePC_MT/...): um arquivo que exista nela substitui o do
+ * jogo, só na leitura; o original não é tocado. Devolve quantas ficaram (NULL/"" limpa). */
+int re5_vfs_set_overlays(const char *list);
+
 /* Resolve um caminho do guest. 0 = ok (o arquivo pode não existir: o último
  * componente que não existe é mantido como veio, para CreateFile criar). */
 int re5_vfs_resolve(const char *guest_path, char *out, size_t out_size);

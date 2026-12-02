@@ -1,6 +1,6 @@
 # tests/ — unitários do runtime, ponta a ponta com PE sintético e testes Python do pipeline.
 
-foreach(t guest_memory handle_table dispatch user32 xinput ws2_32 dsound x87 heap_mt overrides fast_tls perf_hint)
+foreach(t guest_memory handle_table dispatch user32 xinput touch_ui ws2_32 dsound x87 heap_mt overrides fast_tls perf_hint)
     add_executable(test_${t} unit/test_${t}.c)
     target_link_libraries(test_${t} PRIVATE re5_runtime)
     add_test(NAME ${t} COMMAND test_${t})
@@ -91,6 +91,8 @@ set(RE5_LAN_ID_MENU "${CMAKE_CURRENT_BINARY_DIR}/lan_identity_menu/re5_lan.ini")
 add_test(NAME lan_menu COMMAND test_lan_menu "${RE5_LAN_ID_MENU}")
 set_tests_properties(lan_menu PROPERTIES ENVIRONMENT "RE5_LAN_CONFIG=${RE5_LAN_ID_MENU};RE5_LAN_PORT=27060")
 add_test(NAME lan_coop COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_lan_coop.py" "$<TARGET_FILE:test_steam_lan>")
+add_test(NAME lan_relay COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_lan_relay.py" "$<TARGET_FILE:test_steam_lan>" "$<TARGET_FILE:re5_server>")
+add_test(NAME lan_bt COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_lan_bt.py" "$<TARGET_FILE:test_steam_lan>")
 
 if(NOT WIN32)
     add_executable(test_vfs unit/test_vfs.c)

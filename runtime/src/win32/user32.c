@@ -37,6 +37,7 @@
 #include "re5/lan_menu.h"
 #include "re5/runtime.h"
 #include "re5/touch.h"
+#include "re5/touch_ui.h"
 #include "re5/user32.h"
 #include "re5_cursors.h"
 
@@ -549,6 +550,10 @@ static void sdl_init(void)
     SDL_SetHint(SDL_HINT_ACCELEROMETER_AS_JOYSTICK, "0");
     SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");   /* o handler de crash do runtime fica */
+    if (re5_touch_ui_enabled()) SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");   /* o toque é tratado em C, sem mouse falso */
+#if !defined(__ANDROID__)
+    if (re5_touch_ui_enabled()) SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "1");   /* PC sem tela de toque: o mouse vira um dedo (teste) */
+#endif
     if (SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0)
         re5_fatal("user32", "SDL_InitSubSystem(VIDEO) falhou: %s", SDL_GetError());
     SDL_StartTextInput();
@@ -1129,6 +1134,7 @@ void re5_user32_handle_event(const SDL_Event *e)
 {
     const SDL_Event ev = *e;
     window *w = NULL;
+    if (re5_touch_ui_event(e)) return;   /* dedos: controles nativos (touch_ui.c) */
 #if !defined(__ANDROID__)
     if (re5_lan_menu_event(e)) return;   /* menu LAN aberto (F12 / três dedos): a entrada é dele */
 #endif
