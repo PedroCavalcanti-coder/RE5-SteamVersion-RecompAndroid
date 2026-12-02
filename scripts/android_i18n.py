@@ -805,6 +805,18 @@ T = {
 "Testes no jogo": ("In-game testing", "Pruebas en el juego", "游戏内测试", "Тестирование в игре", "ゲーム内テスト"),
 "Ferramentas": ("Tools", "Herramientas", "工具", "Инструменты", "ツール"),
 "Instalador": ("Installer", "Instalador", "安装程序", "Установщик", "インストーラー"),
+"Servidor / Bluetooth": ("Server / Bluetooth", "Servidor / Bluetooth", "服务器 / 蓝牙", "Сервер / Bluetooth", "サーバー / Bluetooth"),
+"servidor ": ("server ", "servidor ", "服务器 ", "сервер ", "サーバー "),
+"desligado": ("off", "desactivado", "已关闭", "выключено", "オフ"),
+"Servidor de retransmissão (opcional)": ("Relay server (optional)", "Servidor de retransmisión (opcional)", "中继服务器（可选）", "Сервер ретрансляции (необязательно)", "中継サーバー（任意）"),
+"Ex.: 203.0.113.5:27040": ("E.g.: 203.0.113.5:27040", "Ej.: 203.0.113.5:27040", "例：203.0.113.5:27040", "Напр.: 203.0.113.5:27040", "例：203.0.113.5:27040"),
+"Para redes diferentes ou Wi-Fi que isola os aparelhos. Rode o servidor_re5.bat num PC; ": ("For different networks or Wi-Fi that isolates devices. Run servidor_re5.bat on a PC; ", "Para redes distintas o Wi-Fi que aísla los dispositivos. Ejecuta servidor_re5.bat en un PC; ", "适用于不同网络或隔离设备的 Wi-Fi。在电脑上运行 servidor_re5.bat；", "Для разных сетей или Wi-Fi с изоляцией устройств. Запустите servidor_re5.bat на ПК; ", "別のネットワークや、端末同士を隔離する Wi-Fi 用です。PC で servidor_re5.bat を実行してください。"),
+"a porta padrão é 27040 (UDP).": ("the default port is 27040 (UDP).", "el puerto predeterminado es 27040 (UDP).", "默认端口为 27040（UDP）。", "порт по умолчанию — 27040 (UDP).", "既定のポートは 27040（UDP）です。"),
+"Bluetooth (opcional)": ("Bluetooth (optional)", "Bluetooth (opcional)", "蓝牙（可选）", "Bluetooth (необязательно)", "Bluetooth（任意）"),
+"host, ou o nome do aparelho pareado": ("host, or the name of the paired device", "host, o el nombre del dispositivo emparejado", "host，或已配对设备的名称", "host или имя сопряжённого устройства", "host、またはペアリング済み端末の名前"),
+"Sem Wi-Fi nem internet. Pareie os aparelhos antes, nas configurações do Android. ": ("No Wi-Fi or internet needed. Pair the devices first, in Android settings. ", "Sin Wi-Fi ni internet. Empareja los dispositivos antes, en los ajustes de Android. ", "无需 Wi-Fi 或互联网。请先在 Android 设置中配对设备。", "Без Wi-Fi и интернета. Сначала сопрягите устройства в настройках Android. ", "Wi-Fi もインターネットも不要です。先に Android の設定で端末をペアリングしてください。"),
+"No que cria a sessão escreva host; no outro, o nome do aparelho pareado.": ("On the device that creates the session write host; on the other, the paired device's name.", "En el que crea la sesión escribe host; en el otro, el nombre del dispositivo emparejado.", "在创建会话的设备上填 host；在另一台上填已配对设备的名称。", "На устройстве, создающем сессию, введите host; на другом — имя сопряжённого устройства.", "セッションを作る端末には host、もう一方にはペアリング済み端末の名前を入力します。"),
+"Formato: IP ou nome, com porta opcional (192.168.0.10:27040)": ("Format: IP or name, with optional port (192.168.0.10:27040)", "Formato: IP o nombre, con puerto opcional (192.168.0.10:27040)", "格式：IP 或名称，端口可选（192.168.0.10:27040）", "Формат: IP или имя, порт необязателен (192.168.0.10:27040)", "形式：IP または名前、ポートは任意（192.168.0.10:27040）"),
 " e ": (" and ", " y ", "、", " и ", "、"),
 }
 
