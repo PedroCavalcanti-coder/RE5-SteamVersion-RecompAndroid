@@ -1134,6 +1134,7 @@ void re5_user32_handle_event(const SDL_Event *e)
 {
     const SDL_Event ev = *e;
     window *w = NULL;
+    if (re5_lan_menu_pending_event(e)) return;   /* co-op: aceitar/recusar quem pede para entrar (vale no Android) */
     if (re5_touch_ui_event(e)) return;   /* dedos: controles nativos (touch_ui.c) */
 #if !defined(__ANDROID__)
     if (re5_lan_menu_event(e)) return;   /* menu LAN aberto (F12 / três dedos): a entrada é dele */

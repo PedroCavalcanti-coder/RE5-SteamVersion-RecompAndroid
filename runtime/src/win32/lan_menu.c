@@ -735,6 +735,18 @@ static int pending_event(const SDL_Event *e)
     return 1;
 }
 
+/* So o painel "fulano quer entrar" (aceitar/recusar), sem o menu de perfil: no Android o perfil fica no launcher
+ * (nao ha F12 nem gesto de tres dedos), mas o host precisa tocar em aceitar. Roda ANTES dos controles de toque,
+ * senao o dedo vira analogico/botao do jogo. 1 = o toque era do painel. */
+int re5_lan_menu_pending_event(const SDL_Event *e)
+{
+    if (!steam_lan_get_pending(NULL, 0, NULL)) return 0;
+    lock();
+    int used = !g_open && pending_event(e);
+    unlock();
+    return used;
+}
+
 /* HUD em triangulos (D3DFVF_XYZRHW | D3DFVF_DIFFUSE), para o D3D9 do host (DXVK). */
 static uint32_t hud_tris(float w, float h, re5_lan_vtx *out, uint32_t max)
 {

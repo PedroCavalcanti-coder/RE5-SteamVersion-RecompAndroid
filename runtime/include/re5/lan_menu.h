@@ -18,6 +18,8 @@ struct IDirect3DDevice9;
 
 /* Um evento do SDL antes do user32. 1 = o menu ficou com ele. */
 int  re5_lan_menu_event(const union SDL_Event *e);
+/* So o painel de pedido de entrada (aceitar/recusar; F10/F11). Vale no Android, onde o menu de perfil nao existe. */
+int  re5_lan_menu_pending_event(const union SDL_Event *e);
 int  re5_lan_menu_is_open(void);
 void re5_lan_menu_toggle(void);
 /* No Present, com o device do host. Não faz nada com o menu fechado. */
