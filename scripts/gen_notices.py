@@ -23,6 +23,8 @@ COMPONENTS = [
     ("libadrenotools", "", "BSD 2-Clause", "libhook_impl.so, libmain_hook.so, libfile_redirect_hook.so, "
      "libgsl_alloc_hook.so, liblinkernsbypass", ["third_party/libadrenotools/LICENSE",
                                                   "third_party/libadrenotools/lib/linkernsbypass/LICENSE"]),
+    ("AMD FidelityFX FSR 1.0 (EASU/RCAS, shaders adaptados)", "", "MIT", "libre5.so / re5.exe (renderizador vk2, SPIR-V embutido)",
+     ["third_party/FidelityFX-FSR/LICENSE.txt"]),
     ("FFmpeg (libavformat, libavcodec, libavutil)", "", "LGPL 2.1 ou posterior", "libre5.so / re5.exe (estático)",
      ["third_party/FFmpeg/COPYING.LGPLv2.1"]),
 ]

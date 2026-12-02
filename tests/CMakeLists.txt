@@ -156,6 +156,15 @@ add_test(NAME vk2_dxso_nanguard COMMAND test_vk2_dxso)
 set_tests_properties(vk2_dxso_nanguard PROPERTIES ENVIRONMENT "RE5VK2_NANGUARD=1")
 add_test(NAME vk2_dxso_floatemu COMMAND test_vk2_dxso)
 set_tests_properties(vk2_dxso_floatemu PROPERTIES ENVIRONMENT "RE5VK2_FLOATEMU=1")
+# FSR 1.0 do Present: opções, retângulo (letterbox), constantes do EASU e escala -> resolução; SPIR-V embutido.
+add_executable(test_vk2_fsr unit/test_vk2_fsr.c "${RE5_VK2_DIR}/vk2_fsr_math.c")
+if(UNIX)
+    target_link_libraries(test_vk2_fsr PRIVATE m)
+endif()
+add_test(NAME vk2_fsr COMMAND test_vk2_fsr)
+# O vk2_fsr_spv.h confere com shaders/fsr_*.frag (pula com 77 sem glslc: GLSLC=..., PATH ou o NDK).
+add_test(NAME vk2_fsr_spv COMMAND Python3::Interpreter "${CMAKE_SOURCE_DIR}/scripts/gen_vk2_fsr_spv.py" --check)
+set_tests_properties(vk2_fsr_spv PROPERTIES SKIP_RETURN_CODE 77)
 # Recodificação DXT -> ETC2: em paralelo igual byte a byte à de uma thread.
 add_executable(test_vk2_etc2_pool unit/test_vk2_etc2_pool.c)
 target_link_libraries(test_vk2_etc2_pool PRIVATE re5_runtime)

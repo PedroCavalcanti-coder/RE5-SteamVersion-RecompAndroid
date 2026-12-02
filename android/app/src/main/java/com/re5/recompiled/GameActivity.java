@@ -173,6 +173,16 @@ public class GameActivity extends SDLActivity {
         }
         setenvPref(prefs, "gfx_renderer", "RE5_GFX");               // "" = DXVK (padrão); "vk2" = Vulkan 1.1 nativo
         setenvPref(prefs, "gfx_precompile", "RE5VK2_PRECOMPILE");   // "" = segundo plano; "wait" = antes de entrar; "0" = desligada
+        // FSR 1.0 (só no vk2): launcher, aba Gráficos. A escala já foi gravada como Resolution no config.ini;
+        // RE5VK2_FSR_SCALE só deixa o vk2 conferir isso no log.
+        if (prefs.getBoolean("fsr_enabled", false)) {
+            try { nativeSetenv("RE5VK2_FSR", "1"); } catch (Throwable ignored) {}
+            setenvPref(prefs, "fsr_sharp", "RE5VK2_FSR_SHARP");   // "" = padrão (0,6); "0" = sem RCAS
+            setenvPref(prefs, "fsr_scale", "RE5VK2_FSR_SCALE");
+            if (prefs.getBoolean("fsr_fill", true)) {
+                try { nativeSetenv("RE5VK2_FSR_FILL", "1"); } catch (Throwable ignored) {}
+            }
+        }
         // Mods ligados no launcher (pastas de <jogo>/mods/): o runtime os lê por cima do jogo, que fica intacto.
         String mods = ModManager.overlay(this);
         if (!mods.isEmpty()) {

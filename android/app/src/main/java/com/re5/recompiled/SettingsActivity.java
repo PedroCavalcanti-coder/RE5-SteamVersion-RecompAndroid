@@ -145,6 +145,10 @@ public final class SettingsActivity extends Activity {
         section(L.t("Renderização"));
         String res = ini.get("DISPLAY", "Resolution", "1280x720");
         String[] resVals = {"640x360", "854x480", "960x540", "1280x720", "1600x900", "1920x1080"};
+        if (!java.util.Arrays.asList(resVals).contains(res)) {   // ex.: a do FSR (escala x tela)
+            resVals = java.util.Arrays.copyOf(resVals, resVals.length + 1);
+            resVals[resVals.length - 1] = res;
+        }
         choiceIni(L.t("Resolução interna"), L.t("Resolução em que o jogo desenha; a tela estica para caber. Menor = mais FPS."),
                 resVals, resVals, "DISPLAY", "Resolution", res);
         choicePref(L.t("Limite de FPS"), L.t("Segura o jogo num ritmo fixo: menos calor e bateria, quadro mais estável."),
@@ -168,6 +172,8 @@ public final class SettingsActivity extends Activity {
                             + gpuFamily() + L.t(": fica o driver do sistema."));
         }
 
+        buildFsr();
+
         section(L.t("Qualidade do jogo (config.ini)"));
         if (!ini.exists()) note(L.t("O config.ini aparece depois que o jogo abrir uma vez; até lá vale o padrão do jogo."));
         String[] q3 = {L.t("Baixa"), L.t("Média"), L.t("Alta")};
@@ -178,6 +184,64 @@ public final class SettingsActivity extends Activity {
         choiceIni(L.t("Iluminação"), "", q3, q3v, "GRAPHICS", "Lighting", ini.get("GRAPHICS", "Lighting", "LOW"));
         choiceIni(L.t("Desfoque de movimento"), "", new String[]{L.t("Desligado"), L.t("Baixo"), L.t("Alto")}, new String[]{"NONE", "LOW", "HIGH"},
                 "GRAPHICS", "MotionBlurQuality", ini.get("GRAPHICS", "MotionBlurQuality", "NONE"));
+    }
+
+    /** FSR 1.0 (vk2): liga, escala da resolução interna, nitidez e proporção. Vai para o GameActivity (RE5VK2_FSR*). */
+    private void buildFsr() {
+        section(L.t("FSR 1.0 (AMD FidelityFX)"));
+        note(L.t("O jogo desenha numa resolução menor e o FSR reescala para a tela: mais FPS com a imagem nítida. ")
+                + L.t("Só funciona no Vulkan 1.1 nativo (vk2): ao ligar, o renderizador muda para ele."));
+        LinearLayout c = card(L.t("Usar FSR 1.0"), L.t("EASU (reescala) e RCAS (nitidez) no lugar do esticamento comum."));
+        Switch sw = new Switch(this);
+        sw.setChecked(prefs.getBoolean("fsr_enabled", false));
+        sw.setOnCheckedChangeListener((b, on) -> {
+            SharedPreferences.Editor e = prefs.edit().putBoolean("fsr_enabled", on);
+            boolean switched = on && !"vk2".equals(prefs.getString("gfx_renderer", ""));
+            if (switched) e.putString("gfx_renderer", "vk2");
+            e.apply();
+            if (switched) {
+                Toast.makeText(this, L.t("Renderizador: Vulkan 1.1 nativo (vk2), que o FSR usa."), Toast.LENGTH_LONG).show();
+                showTab(tab);
+            }
+        });
+        c.addView(sw);
+        c.setOnClickListener(v -> sw.toggle());
+
+        String[] names = {L.t("Usar a Resolução interna acima"), L.t("50% — Desempenho"), L.t("59% — Equilibrado"),
+                L.t("67% — Qualidade"), L.t("77% — Qualidade máxima"), L.t("100% — sem reduzir")};
+        String[] vals = {"", "0.50", "0.59", "0.67", "0.77", "1.00"};
+        String cur = prefs.getString("fsr_scale", "");
+        String desc = L.t("Fração da altura da tela em que o jogo desenha (grava a resolução no config.ini).");
+        if (!cur.isEmpty()) desc += "  " + fsrResolution(Float.parseFloat(cur));
+        choice(L.t("Escala do FSR"), desc, names, vals, cur, v -> {
+            prefs.edit().putString("fsr_scale", v).apply();
+            if (!v.isEmpty()) {
+                ini.set("DISPLAY", "Resolution", fsrResolution(Float.parseFloat(v)));
+                if (!ini.save()) Toast.makeText(this, L.t("Não consegui gravar o config.ini"), Toast.LENGTH_LONG).show();
+            }
+        });
+        choicePref(L.t("Nitidez (RCAS)"), L.t("Realça os detalhes depois do reescalamento. Desligada economiza um passe de GPU."),
+                new String[]{L.t("Média (padrão)"), L.t("Desligada"), L.t("Suave"), L.t("Forte")},
+                new String[]{"", "0", "0.3", "0.85"}, "fsr_sharp");
+        switchPref(L.t("Esticar para preencher a tela"), L.t("Ligado (padrão): a imagem ocupa a tela toda, como sem o FSR. Desligado: mantém a proporção, com barras pretas ")
+                        + L.t("(o toque direto nos menus e os botões na tela podem ficar deslocados)."),
+                "fsr_fill", true);
+    }
+
+    /** Resolução do jogo para a escala: altura = escala x lado menor da tela, 16:9, pares (vk2_fsr_internal_res, em C). */
+    private String fsrResolution(float scale) {
+        android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+        getWindowManager().getDefaultDisplay().getRealMetrics(dm);
+        int shortSide = Math.min(dm.widthPixels, dm.heightPixels);
+        scale = Math.max(0.25f, Math.min(1f, scale));
+        int h = evenRound(shortSide * (double) scale);
+        int w = evenRound(h * 16.0 / 9.0);
+        return w + "x" + h;
+    }
+
+    private static int evenRound(double v) {
+        long n = (long) Math.floor(v / 2.0 + 0.5) * 2;
+        return n < 2 ? 2 : (int) n;
     }
 
     private void buildControls() {
