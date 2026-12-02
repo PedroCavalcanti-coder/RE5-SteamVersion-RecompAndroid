@@ -836,19 +836,7 @@ T = {
     "所选的 GPU 驱动已不再安装或已失效；游戏将使用系统驱动。",
     "Выбранный драйвер GPU больше не установлен или стал недействительным; игра использует системный драйвер.",
     "選択した GPU ドライバーはインストールされていないか無効になりました。ゲームはシステムのドライバーを使います。"),
-"Só funciona em GPU Adreno (Snapdragon). Em GPU Mali (Exynos, Tensor, MediaTek) o Android não deixa um app trocar o driver sem root: fica o driver do sistema. Este aparelho: ": (
-    "Only works on Adreno GPUs (Snapdragon). On Mali GPUs (Exynos, Tensor, MediaTek) Android does not let an app swap the driver without root: the system driver stays. This device: ",
-    "Solo funciona en GPU Adreno (Snapdragon). En GPU Mali (Exynos, Tensor, MediaTek) Android no deja que una app cambie el driver sin root: se queda el driver del sistema. Este dispositivo: ",
-    "仅适用于 Adreno GPU（骁龙）。在 Mali GPU（Exynos、Tensor、MediaTek）上，未 root 时 Android 不允许应用更换驱动：保持系统驱动。本设备：",
-    "Работает только на GPU Adreno (Snapdragon). На GPU Mali (Exynos, Tensor, MediaTek) Android не позволяет приложению подменять драйвер без root: остаётся системный. Это устройство: ",
-    "Adreno GPU（Snapdragon）でのみ動作します。Mali GPU（Exynos、Tensor、MediaTek）では root なしにアプリがドライバーを差し替えることはできず、システムのドライバーのままです。この端末："),
 " (desativado)": (" (disabled)", " (desactivado)", "（已停用）", " (отключён)", "（無効）"),
-"Turnip ou Qualcomm, num .zip do AdrenoTools que você escolhe. Vale no DXVK e no Vulkan 1.1 nativo; a troca vale na próxima vez que abrir o jogo.": (
-    "Turnip or Qualcomm, in an AdrenoTools .zip that you pick. Works with DXVK and native Vulkan 1.1; the change applies the next time you open the game.",
-    "Turnip o Qualcomm, en un .zip de AdrenoTools que tú eliges. Vale para DXVK y Vulkan 1.1 nativo; el cambio se aplica la próxima vez que abras el juego.",
-    "Turnip 或 Qualcomm，使用你选择的 AdrenoTools .zip。对 DXVK 和原生 Vulkan 1.1 都有效；下次打开游戏时生效。",
-    "Turnip или Qualcomm в .zip формата AdrenoTools на ваш выбор. Работает с DXVK и нативным Vulkan 1.1; изменение вступит в силу при следующем запуске игры.",
-    "Turnip または Qualcomm。選んだ AdrenoTools の .zip を使います。DXVK とネイティブ Vulkan 1.1 の両方で有効で、次にゲームを開いたときに反映されます。"),
 "Ajuda": ("Help", "Ayuda", "帮助", "Справка", "ヘルプ"),
 "Desativado: o jogo fechou nos primeiros segundos com este driver. Toque na linha e escolha-o de novo para tentar outra vez.": (
     "Disabled: the game closed within the first seconds with this driver. Tap the row and pick it again to try once more.",
@@ -856,12 +844,6 @@ T = {
     "已停用：游戏使用此驱动时在最初几秒内关闭。点按此行并重新选择它即可再试一次。",
     "Отключён: с этим драйвером игра закрылась в первые секунды. Нажмите на строку и выберите его снова, чтобы попробовать ещё раз.",
     "無効：このドライバーではゲームが最初の数秒で終了しました。この行をタップして選び直すと、もう一度試せます。"),
-"1. Pegue um driver para Adreno no formato AdrenoTools: um .zip com meta.json e um .so (Turnip/Mesa ou Qualcomm). O app não baixa nada sozinho.\n\n": (
-    "1. Get an Adreno driver in AdrenoTools format: a .zip with meta.json and a .so (Turnip/Mesa or Qualcomm). The app never downloads anything by itself.\n\n",
-    "1. Consigue un driver para Adreno en formato AdrenoTools: un .zip con meta.json y un .so (Turnip/Mesa o Qualcomm). La app no descarga nada por su cuenta.\n\n",
-    "1. 获取 AdrenoTools 格式的 Adreno 驱动：包含 meta.json 和一个 .so 的 .zip（Turnip/Mesa 或 Qualcomm）。应用不会自行下载任何内容。\n\n",
-    "1. Возьмите драйвер для Adreno в формате AdrenoTools: .zip с meta.json и файлом .so (Turnip/Mesa или Qualcomm). Приложение само ничего не скачивает.\n\n",
-    "1. AdrenoTools 形式の Adreno 用ドライバー（meta.json と .so を含む .zip。Turnip/Mesa または Qualcomm）を用意します。アプリが自動でダウンロードすることはありません。\n\n"),
 "2. Toque em Importar .zip: o app confere o pacote (ARM64, módulo HAL do Vulkan, versão do Android) e o copia para a pasta privada dele.\n\n": (
     "2. Tap Import .zip: the app checks the package (ARM64, Vulkan HAL module, Android version) and copies it to its private folder.\n\n",
     "2. Toca Importar .zip: la app comprueba el paquete (ARM64, módulo HAL de Vulkan, versión de Android) y lo copia a su carpeta privada.\n\n",
@@ -934,6 +916,18 @@ T = {
     "Last session: used the system driver, because ", "Última partida: usó el driver del sistema, porque ", "上一局：使用了系统驱动，因为", "Последний запуск: использован системный драйвер, потому что ", "前回：システムのドライバーを使いました。理由："),
 "Última partida: o jogo fechou enquanto carregava o driver.": (
     "Last session: the game closed while loading the driver.", "Última partida: el juego se cerró mientras cargaba el driver.", "上一局：游戏在加载驱动时关闭。", "Последний запуск: игра закрылась во время загрузки драйвера.", "前回：ドライバーの読み込み中にゲームが終了しました。"),
+"Driver de GPU num .zip do AdrenoTools que você escolhe (Turnip/Qualcomm para Adreno, ou um driver para Mali). Vale no DXVK e no Vulkan 1.1 nativo; a troca vale na próxima vez que abrir o jogo.": (
+    "A GPU driver in an AdrenoTools .zip that you pick (Turnip/Qualcomm for Adreno, or a driver for Mali). Works with DXVK and native Vulkan 1.1; the change applies the next time you open the game.",
+    "Un driver de GPU en un .zip de AdrenoTools que tú eliges (Turnip/Qualcomm para Adreno, o un driver para Mali). Vale para DXVK y Vulkan 1.1 nativo; el cambio se aplica la próxima vez que abras el juego.",
+    "你选择的 AdrenoTools .zip 中的 GPU 驱动（Adreno 用 Turnip/Qualcomm，或 Mali 驱动）。对 DXVK 和原生 Vulkan 1.1 都有效；下次打开游戏时生效。",
+    "Драйвер GPU в .zip формата AdrenoTools на ваш выбор (Turnip/Qualcomm для Adreno или драйвер для Mali). Работает с DXVK и нативным Vulkan 1.1; изменение вступит в силу при следующем запуске игры.",
+    "選んだ AdrenoTools の .zip 内の GPU ドライバー（Adreno 用は Turnip/Qualcomm、または Mali 用ドライバー）。DXVK とネイティブ Vulkan 1.1 の両方で有効で、次にゲームを開いたときに反映されます。"),
+"1. Pegue um driver feito para a GPU do seu aparelho (Adreno ou Mali) no formato AdrenoTools: um .zip com meta.json e um .so. Driver de Adreno não serve em Mali e vice-versa. O app não baixa nada sozinho.\n\n": (
+    "1. Get a driver made for your device's GPU (Adreno or Mali) in AdrenoTools format: a .zip with meta.json and a .so. An Adreno driver does not work on Mali and vice versa. The app never downloads anything by itself.\n\n",
+    "1. Consigue un driver hecho para la GPU de tu dispositivo (Adreno o Mali) en formato AdrenoTools: un .zip con meta.json y un .so. Un driver de Adreno no sirve en Mali y viceversa. La app no descarga nada por su cuenta.\n\n",
+    "1. 获取适用于你设备 GPU（Adreno 或 Mali）的 AdrenoTools 格式驱动：包含 meta.json 和一个 .so 的 .zip。Adreno 驱动不能用于 Mali，反之亦然。应用不会自行下载任何内容。\n\n",
+    "1. Возьмите драйвер для GPU вашего устройства (Adreno или Mali) в формате AdrenoTools: .zip с meta.json и файлом .so. Драйвер для Adreno не подходит для Mali и наоборот. Приложение само ничего не скачивает.\n\n",
+    "1. 端末の GPU（Adreno または Mali）向けの AdrenoTools 形式ドライバー（meta.json と .so を含む .zip）を用意します。Adreno 用は Mali では動かず、その逆も同様です。アプリが自動でダウンロードすることはありません。\n\n"),
 }
 
 LANGS = ["en", "es", "zh", "ru", "ja"]

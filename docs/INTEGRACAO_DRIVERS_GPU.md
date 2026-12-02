@@ -3,17 +3,20 @@
 Branch `claude/drivers-gpu-59ddb0`. Escrito em 02/12/2026.
 
 **Estado: implementado, compila e passa nos testes que não precisam de GPU; NÃO foi executado em
-nenhum aparelho Adreno.** Nada aqui prova que um driver de verdade carrega no jogo: isso só o roteiro
-da seção 8, num Snapdragon, mostra. O Galaxy A54 (Exynos 1380, Mali-G68) não serve para testar: nele a
-opção fica desligada de propósito (seção 5).
+nenhum aparelho.** Nada aqui prova que um driver de verdade carrega no jogo: isso só o roteiro da
+seção 8 mostra. **Correção de 02/12:** a primeira versão barrava o recurso fora de Adreno; o usuário
+informou que o A54 (Exynos 1380, Mali-G68) aceita driver trocado (testado por ele num emulador de
+Switch), e o gancho do AdrenoTools não depende do fabricante, então o bloqueio foi removido. Vale em
+Adreno e em Mali; só o Modo Turbo continua exclusivo de Adreno (usa o kgsl).
 
 ## 1. O que o recurso faz
 
-Em GPU **Adreno**, as Configurações → Gráficos ganham a linha "Driver Vulkan customizado": o usuário
-importa um `.zip` no formato AdrenoTools (Turnip/Mesa ou Qualcomm), o app o valida e instala na pasta
-privada, e na próxima partida o jogo abre o Vulkan por esse driver (DXVK **e** vk2). Qualquer falha
-volta ao driver do sistema, com aviso e motivo. Em Mali (Exynos, Tensor, MediaTek) a linha fica
-desabilitada com a explicação; o app não baixa nada da internet.
+Em Configurações → Gráficos há a linha "Driver Vulkan customizado": o usuário importa um `.zip` no
+formato AdrenoTools (Turnip/Qualcomm para Adreno, ou um driver feito para Mali), o app o valida e instala
+na pasta privada, e na próxima partida o jogo abre o Vulkan por esse driver, tanto no vk2 quanto no DXVK.
+Qualquer falha volta ao driver do sistema, com aviso e motivo. O app não baixa nada da internet.
+O pacote tem de ser da família da GPU do aparelho: um driver de Adreno não serve em Mali e vice-versa
+(o carregador não o confirma e cai no do sistema).
 
 ## 2. Auditoria: o que já existia e o que faltava
 
@@ -36,8 +39,8 @@ O que **faltava ou estava errado**:
    Não havia como saber se o driver foi mesmo usado.
 2. **Validação rasa.** Só olhava `meta.json`, `libraryName` e `minApi`. Um `.so` x86, um ICD do Winlator
    ou um arquivo qualquer renomeado entravam, e só falhavam na partida.
-3. **O jogo não checava a GPU.** O gate "só Adreno" existia só na tela; `GameActivity` aplicava o driver
-   em qualquer aparelho que tivesse a preferência gravada.
+3. **Gate "só Adreno" na tela, sem o mesmo critério no jogo, e baseado numa suposição errada.** Existia só na
+   tela de Configurações. O A54 (Mali) aceita driver trocado, então o gate foi removido nos dois lugares.
 4. **Driver que derruba o jogo derrubava sempre.** Sem proteção: se o driver causava SIGSEGV na partida,
    o app travava em toda abertura até o usuário lembrar de remover o driver.
 5. **Sem retorno para o usuário.** Falha de carregamento só ia para o logcat.
@@ -48,7 +51,7 @@ O que **faltava ou estava errado**:
 ## 3. Fluxo completo (como ficou)
 
 ```
-Configurações → Gráficos → "Driver Vulkan customizado"            (só se GpuInfo.isAdreno())
+Configurações → Gráficos → "Driver Vulkan customizado"            (Adreno e Mali)
   ├─ Importar .zip…  ACTION_OPEN_DOCUMENT → GpuDriverManager.importZip
   │      extrai em files/gpu_drivers/.importing_<t>/  (anti zip-slip, ≤128 MB, ≤1024 entradas)
   │      acha o meta.json (raiz ou até 2 pastas dentro; mais de um = ambíguo)
@@ -106,11 +109,11 @@ para validar na importação. A verificação é na carga: a instância de teste
 
 ## 5. Segurança e robustez
 
-* **Só em Adreno.** `GpuInfo.isAdreno()` decide na tela *e* no `GameActivity` (que ignora a preferência
-  em outra GPU). Ordem: `ro.hardware.vulkan` (o nome do `vulkan.<nome>.so` que o Android carrega:
-  `adreno`/`mali`/…), depois `/dev/kgsl-3d0`, depois o nome do SoC. Em Mali/Exynos/Tensor/MediaTek a
-  linha fica "—" com o texto: o Android não deixa um app trocar o driver sem root, fica o do sistema.
-  `GpuInfo.describe()` mostra o que foi detectado (também no Ajuda).
+* **Adreno e Mali.** O hook do AdrenoTools redireciona o `dlopen` do HAL (`vulkan.<gpu>.so`) de qualquer
+  fabricante, então não há bloqueio por família. `GpuInfo` (`ro.hardware.vulkan`, depois kgsl/mali0, depois
+  SoC) só decide o Modo Turbo e o texto de diagnóstico ("GPU detectada" na Ajuda). Se o pacote não é da
+  GPU do aparelho, o carregador não confirma o driver e cai no do sistema (`open_failed`, `probe_failed`
+  ou `not_mapped`).
 * **Fallback seguro.** Toda falha (ganchos ausentes, driver sumido, `open_failed`, instância de teste,
   API 1.0, driver não mapeado…) volta ao `libvulkan.so` do sistema, loga `RE5_WARN("vk", …)` com o
   motivo, grava `state=fallback` e a `GameActivity` mostra um aviso na tela. O jogo nunca fica sem
@@ -129,9 +132,12 @@ para validar na importação. A verificação é na carga: a instância de teste
   (aparece `not_mapped` mas o driver funciona), `RE5VK_DRIVER_TRUST=1` no `re5_env.txt` (Avançado) pula só
   essa conferência (a instância de teste continua). Falha segura: sem confirmação o jogo usa o sistema.
 
-## 6. DXVK e vk2
+## 6. vk2 e DXVK
 
-Os dois pegam o `vkGetInstanceProcAddr` de `re5_vk_get_instance_proc_addr()`. DXVK: `d3d9_host.c` o
+O vk2 (`vk2_ctx.c`, `vk2_dev.c`) não abre o libvulkan por conta própria: os dois pontos de entrada usam
+`re5_vk_get_instance_proc_addr()`, então o driver escolhido já vale no vk2 sem mudança no renderizador.
+Com `RE5_GFX=vk2` a DXVK ainda responde as consultas do adaptador e recebe o mesmo `gipa`, então as duas
+veem o mesmo driver. Os dois pegam o `vkGetInstanceProcAddr` de `re5_vk_get_instance_proc_addr()`. DXVK: `d3d9_host.c` o
 entrega por `dxvkAndroidSetInstanceProcAddr` só se `re5_vk_is_custom_driver()` (agora = confirmado, não
 apenas "dlsym achou"); vk2: `vk2_ctx.c`/`vk2_dev.c` usam o mesmo ponteiro. `RE5_GFX` não muda nada aqui.
 O driver vale para o processo todo (um driver só por partida).
@@ -150,7 +156,10 @@ O driver vale para o processo todo (um driver só por partida).
 **NÃO deu para testar (exige aparelho Adreno):**
 
 * se um Turnip/Qualcomm de verdade carrega, cria o device e roda o jogo (DXVK e vk2);
-* se `getprop ro.hardware.vulkan` e `GpuInfo.describe()` detectam certo nos aparelhos do usuário;
+* se `getprop ro.hardware.vulkan` e `GpuInfo.describe()` detectam certo (agora só afetam o Turbo e o
+  diagnóstico);
+* se o driver de Mali do usuário passa na regra do `HMI` (vem do `hw_get_module`, que vale para qualquer
+  HAL de Vulkan; se um pacote legítimo for recusado, dizer qual é o `.so`);
 * a instância Vulkan de teste antes do DXVK/vk2 criarem a deles (deve ser inofensiva; não medida);
 * a conferência de `/proc/self/maps` com o caminho que o linker do Android realmente mostra
   (supõe que o `.so` aparece como `…/gpu_drivers/<id>/<lib>`; ver `RE5VK_DRIVER_TRUST`);
@@ -170,9 +179,8 @@ formato AdrenoTools (por exemplo, os lançamentos do repositório *K11MCH1/Adren
 a procedência você mesmo; não verifiquei nesta sessão). Antes, no PC:
 `python3 scripts/gpu_driver_check.py turnip.zip` (deve dizer `OK`).
 
-1. **Detecção.** Configurações → Gráficos: deve aparecer "Driver Vulkan customizado" ativo e o "Modo
-   Turbo GPU". Ajuda → "GPU detectada: Adreno (ro.hardware.vulkan=adreno, …)". Se aparecer desabilitado,
-   mande a linha "Este aparelho: …".
+1. **Detecção.** Configurações → Gráficos: deve aparecer "Driver Vulkan customizado" (e, só em Adreno,
+   o "Modo Turbo GPU"). Ajuda → "GPU detectada: Adreno|Mali (ro.hardware.vulkan=…, …)".
 2. **Importar.** Importar .zip → escolher o pacote → toast "Driver instalado: …" e a linha mostra o
    nome. Repita com um `.zip` qualquer e com um pacote de ICD: devem dar a mensagem de erro (seção 4).
 3. **Jogar** (renderizador DXVK, depois vk2). Ao voltar às Configurações a linha de baixo deve dizer
@@ -186,7 +194,10 @@ a procedência você mesmo; não verifiquei nesta sessão). Antes, no PC:
    aviso. Outro teste: um Turnip de outra geração de GPU; deve cair com `open_failed`/`probe_failed`
    e aviso, ou, se derrubar o processo, na abertura seguinte aparecer "(desativado)" e o aviso de queda.
 5. **Remover** o driver e jogar: volta ao sistema sem aviso, `gpu_driver_status.txt` sem entrada nova.
-6. **Mali (A54):** a linha deve estar desabilitada, com o texto do Mali e "Este aparelho: Mali (…)".
+6. **A54 (Mali-G68):** mesmo roteiro com um driver feito para Mali (o do emulador de Switch que você já
+   usou, se vier em `.zip` AdrenoTools com `meta.json`; senão `scripts/gpu_driver_check.py` diz o que
+   falta). Se o status der `not_mapped` mas o driver parecer em uso, tente `RE5VK_DRIVER_TRUST=1` no
+   `re5_env.txt`. Teste nos dois renderizadores: `RE5_GFX=vk2` (o de mais FPS) e o DXVK.
 
 Se algo disso falhar, o `gpu_driver_status.txt` e a linha `vk:` do log dizem em qual etapa.
 

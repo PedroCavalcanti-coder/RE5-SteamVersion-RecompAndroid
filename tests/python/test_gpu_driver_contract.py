@@ -55,12 +55,17 @@ class GpuDriverContract(unittest.TestCase):
         for c in codigos:
             self.assertIn('case "%s"' % c, java, "o app não explica o motivo %s" % c)
 
-    def test_so_adreno_usa_o_driver_customizado(self):
-        # A decisão de ligar o driver customizado passa por GpuInfo.isAdreno() nos dois lugares que a tomam.
+    def test_driver_vale_em_adreno_e_mali_e_so_o_turbo_exige_adreno(self):
+        # O gancho do AdrenoTools troca o HAL do Vulkan em qualquer GPU (o A54, Mali, aceita driver trocado):
+        # nem a tela nem o GameActivity podem barrar por família. O Modo Turbo usa o kgsl: só Adreno.
         game = read("android", "app", "src", "main", "java", "com", "re5", "recompiled", "GameActivity.java")
         settings = read("android", "app", "src", "main", "java", "com", "re5", "recompiled", "SettingsActivity.java")
-        self.assertIn("GpuInfo.isAdreno()", game)
-        self.assertIn("supportedOnThisDevice()", settings)
+        self.assertIn("adreno && prefs.getBoolean(\"gfx_adreno_turbo\"", game)
+        self.assertNotIn("a GPU não é Adreno", game)
+        sec = settings[settings.index("private void buildDriverSection()"):]
+        sec = sec[:sec.index("private void buildVulkanDriverRow()")]
+        self.assertLess(sec.index("buildVulkanDriverRow();"), sec.index("GpuInfo.isAdreno()"))
+        self.assertNotIn("disabledRow", sec)
 
     def test_traducoes_dos_textos_do_driver(self):
         # Todo L.t("...") de GpuDriverManager precisa de tradução em en/zh/ru/ja (o es pode igualar o português).

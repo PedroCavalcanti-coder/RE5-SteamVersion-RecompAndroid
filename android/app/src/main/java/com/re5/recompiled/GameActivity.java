@@ -335,7 +335,7 @@ public class GameActivity extends SDLActivity {
         } catch (Throwable ignored) {}
     }
 
-    // Driver Vulkan customizado (só Adreno). O carregamento é nativo (vk_loader.c); aqui ficam a decisão, a proteção
+    // Driver Vulkan customizado (Adreno e Mali). O carregamento é nativo (vk_loader.c); aqui ficam a decisão, a proteção
     // contra driver que derruba o jogo e o aviso quando ele não foi usado. docs/INTEGRACAO_DRIVERS_GPU.md.
     private int driverStatusPolls;
     private final Runnable driverStableRunnable = () -> GpuDriverManager.endLaunch(GameActivity.this);
@@ -383,10 +383,6 @@ public class GameActivity extends SDLActivity {
             }
             String id = prefs.getString(GpuDriverManager.PREF_ID, "");
             if (id == null || id.isEmpty()) return;
-            if (!adreno) {
-                Log.w(TAG, "driver Vulkan customizado escolhido, mas a GPU não é Adreno: usando o do sistema");
-                return;
-            }
             if (GpuDriverManager.isBlocked(this, id)) {
                 Log.w(TAG, "driver Vulkan customizado '" + id + "' desativado (o jogo caiu na vez anterior)");
                 return;

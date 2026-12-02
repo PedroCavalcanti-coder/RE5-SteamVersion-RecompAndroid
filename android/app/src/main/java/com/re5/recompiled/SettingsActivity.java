@@ -425,17 +425,13 @@ public final class SettingsActivity extends Activity {
 
     // ------------------------------------------------------------------ utilidades
 
-    /** Driver Vulkan customizado e Modo Turbo: só em GPU Adreno; nas outras, a linha fica desligada e diz por quê. */
+    /** Driver Vulkan customizado (Adreno e Mali) e Modo Turbo (só Adreno: usa o kgsl). */
     private void buildDriverSection() {
-        if (GpuDriverManager.supportedOnThisDevice()) {
-            buildVulkanDriverRow();
+        buildVulkanDriverRow();
+        if (GpuInfo.isAdreno()) {
             switchPref(L.t("Modo Turbo GPU (Adreno)"),
                     L.t("Mantém clocks altos da GPU Adreno (pode aumentar aquecimento)."),
                     "gfx_adreno_turbo", false);
-        } else {
-            disabledRow(L.t("Driver Vulkan customizado"),
-                    L.t("Só funciona em GPU Adreno (Snapdragon). Em GPU Mali (Exynos, Tensor, MediaTek) o Android não deixa um app trocar o driver sem root: fica o driver do sistema. Este aparelho: ")
-                            + GpuInfo.describe() + ".");
         }
     }
 
@@ -462,7 +458,7 @@ public final class SettingsActivity extends Activity {
         if (blocked) curLabel = curLabel + L.t(" (desativado)");
 
         LinearLayout c = card(L.t("Driver Vulkan customizado"),
-                L.t("Turnip ou Qualcomm, num .zip do AdrenoTools que você escolhe. Vale no DXVK e no Vulkan 1.1 nativo; a troca vale na próxima vez que abrir o jogo."));
+                L.t("Driver de GPU num .zip do AdrenoTools que você escolhe (Turnip/Qualcomm para Adreno, ou um driver para Mali). Vale no DXVK e no Vulkan 1.1 nativo; a troca vale na próxima vez que abrir o jogo."));
         TextView v = text(curLabel + "  ›", 13, TEXT_DIM, false);
         v.setMaxWidth(dp(150));
         v.setGravity(Gravity.END);
@@ -496,7 +492,7 @@ public final class SettingsActivity extends Activity {
     }
 
     private void showDriverHelp() {
-        String msg = L.t("1. Pegue um driver para Adreno no formato AdrenoTools: um .zip com meta.json e um .so (Turnip/Mesa ou Qualcomm). O app não baixa nada sozinho.\n\n")
+        String msg = L.t("1. Pegue um driver feito para a GPU do seu aparelho (Adreno ou Mali) no formato AdrenoTools: um .zip com meta.json e um .so. Driver de Adreno não serve em Mali e vice-versa. O app não baixa nada sozinho.\n\n")
                 + L.t("2. Toque em Importar .zip: o app confere o pacote (ARM64, módulo HAL do Vulkan, versão do Android) e o copia para a pasta privada dele.\n\n")
                 + L.t("3. Escolha o driver na lista. Vale na próxima vez que abrir o jogo.\n\n")
                 + L.t("Se o driver não carregar, o jogo usa o do sistema e avisa o motivo. Se o jogo fechar nos primeiros segundos com ele, o driver é desativado sozinho.\n\n")

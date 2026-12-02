@@ -20,7 +20,8 @@ import java.util.Set;
 /**
  * Drivers Vulkan customizados (Turnip / Qualcomm, pacotes AdrenoTools) em
  * {@code files/gpu_drivers/<id>/} no armazenamento interno privado do app: o SELinux só deixa o
- * {@code dlopen} do AdrenoTools abrir arquivos dali. Só serve em GPU Adreno ({@link GpuInfo#isAdreno()}).
+ * {@code dlopen} do AdrenoTools abrir arquivos dali. O gancho do AdrenoTools troca o driver pelo HAL do Vulkan, então
+ * vale em Adreno (Turnip/Qualcomm) e também em Mali (drivers próprios para Mali; testado pelo usuário no A54 com emulador).
  *
  * <p>Esta classe guarda o que depende do Android (pastas, Uri, mensagens traduzidas); a leitura e a
  * validação do pacote estão em {@link DriverPackage}. O carregamento em si é nativo
@@ -91,9 +92,13 @@ public final class GpuDriverManager {
         return new File(ctx.getFilesDir(), DIR_NAME);
     }
 
-    /** Só GPU Adreno aceita driver trocado: no Mali (Exynos, Tensor, MediaTek) o Android não deixa, sem root. */
+    /**
+     * O gancho do AdrenoTools redireciona o carregamento do HAL do Vulkan ("vulkan.<gpu>.so") em qualquer GPU, sem root:
+     * funciona em Adreno e em Mali (o A54 aceita driver trocado). O que muda é o pacote: um driver Adreno só serve a
+     * Adreno, um driver Mali só a Mali. Se o driver não servir, o carregador nativo volta ao do sistema.
+     */
     public static boolean supportedOnThisDevice() {
-        return GpuInfo.isAdreno();
+        return true;
     }
 
     // ------------------------------------------------------------------ lista, escolha, remoção
