@@ -17,6 +17,7 @@ import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.InputDevice;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -182,7 +183,11 @@ public class GameActivity extends SDLActivity {
         applyVulkanDriverEnv(prefs);
         java.util.Set<String> flags = envFlags();
         // Opção do launcher "Sistema de controles": "java" = controles clássicos do app; o runtime lê RE5_TOUCH_JAVA.
-        boolean javaTouch = "java".equals(prefs.getString("touch_mode", "")) || flags.contains("RE5_TOUCH_JAVA=1");
+        // O renderizador vk2 não implementa o desenho que o toque nativo usa (SetFVF/DrawPrimitiveUP; ver
+        // runtime/src/win32/touch_ui_draw.c): com ele os controles são os da View, que desenham por conta própria.
+        boolean vk2 = "vk2".equals(prefs.getString("gfx_renderer", "")) || flags.contains("RE5_GFX=vk2");
+        boolean javaTouch = "java".equals(prefs.getString("touch_mode", "")) || flags.contains("RE5_TOUCH_JAVA=1") || vk2;
+        if (vk2) Log.i(TAG, "renderizador vk2: controles em View (o toque nativo ainda não desenha no vk2)");
         if (javaTouch) {
             try { nativeSetenv("RE5_TOUCH_JAVA", "1"); } catch (Throwable ignored) {}
         }
@@ -207,7 +212,6 @@ public class GameActivity extends SDLActivity {
             touch = new TouchControlsView(this);
             touchView = touch;
             ControlsOptions.apply(this, touch);
-            touch.setOnMenuToggleListener(this::toggleOverlay);
         }
         if (!noOverlay) overlay = buildOverlay();
 
@@ -528,6 +532,7 @@ public class GameActivity extends SDLActivity {
     private void notice(String text) {
         Log.i(TAG, text);
         if (touchView != null) touchView.showNotice(text);
+        else runOnUiThread(() -> android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_SHORT).show());
     }
 
     /** HUD de desempenho: FPS, ms por quadro, CPU do processo, GPU (uso e MHz) e RAM, conforme
@@ -699,29 +704,111 @@ public class GameActivity extends SDLActivity {
         overlay.animate().alpha(1f).setDuration(250);
     }
 
-    /** Editor do layout dos controles por cima do jogo (o jogo não recebe toque enquanto isso). */
+    // ------------------------------------------------------------------ painel dos controles (botão voltar)
+    // Voltar (tecla, botão de navegação ou gesto) abre e fecha o painel lateral dos controles, como nos
+    // emuladores. O voltar NÃO chega ao jogo (o SDL o entregaria como "voltar"/pausa) nem fecha a activity.
+    // Voltar de controle físico (gamepad) não é tratado aqui: segue para o SDL como sempre.
+
+    private TouchPanel touchPanel;
+    private TouchControlsView editorView;   // editor de layout aberto agora (null = fechado)
+    private boolean editorTemp;             // a View do editor foi criada só para a edição
+
+    private static boolean isScreenBack(KeyEvent e) {
+        int src = e.getSource();
+        return (src & InputDevice.SOURCE_GAMEPAD) != InputDevice.SOURCE_GAMEPAD
+                && (src & InputDevice.SOURCE_JOYSTICK) != InputDevice.SOURCE_JOYSTICK
+                && (src & InputDevice.SOURCE_MOUSE) != InputDevice.SOURCE_MOUSE;
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent e) {
+        if (e.getKeyCode() == KeyEvent.KEYCODE_BACK && isScreenBack(e)) {
+            // consome o DOWN e o UP: nem o SDL nem o sistema (finish) veem; o painel alterna ao soltar
+            if (e.getAction() == KeyEvent.ACTION_UP && !e.isCanceled() && !isFinishing()) onBackKey();
+            return true;
+        }
+        return super.dispatchKeyEvent(e);
+    }
+
+    /** Gesto de voltar que chega como onBackPressed em vez de tecla: o mesmo efeito, e nunca fecha o jogo. */
+    @Override
+    public void onBackPressed() {
+        if (!isFinishing()) onBackKey();
+    }
+
+    private void onBackKey() {
+        if (editorView != null) {   // editando o layout: voltar descarta e sai do editor
+            editorView.cancelEdit();
+            return;
+        }
+        if (mLayout == null) return;
+        if (touchPanel == null) touchPanel = new TouchPanel(this, mLayout, panelHost);
+        touchPanel.toggle();
+    }
+
+    private void touchOption(String key, float v) {
+        try {
+            SDLActivity.nativeTouchOption(key, v);
+        } catch (Throwable ignored) {   // libre5.so sem o JNI novo: o painel só grava as prefs
+        }
+        if (touchView != null) touchView.setOption(key, v);
+    }
+
+    private final TouchPanel.Host panelHost = new TouchPanel.Host() {
+        @Override public void onOption(String option, float value) { touchOption(option, value); }
+
+        @Override public void onEditLayout() { editControls(); }
+
+        @Override
+        public void onResetLayout() {
+            SharedPreferences.Editor ed = getSharedPreferences("re5_layout", MODE_PRIVATE).edit();
+            ed.clear().apply();
+            TouchConfig.exportAndReload(GameActivity.this, new File(gameDir, "touch_layout.cfg"));
+            if (touchView != null) touchView.resetLayout();
+            notice(L.t("Layout dos controles restaurado"));
+        }
+
+        @Override
+        public void onPanelState(boolean open) {
+            touchOption("panel", open ? 1f : 0f);
+            if (touchView != null) touchView.setPanelOpen(open);
+        }
+
+        @Override public void onQuit() { quitGame(); }
+    };
+
+    /** Editor do layout dos controles por cima do jogo (o jogo não recebe toque enquanto isso). No toque
+     *  nativo não há View de controles: uma é criada só para a edição e retirada ao sair. */
     private void editControls() {
         hideOverlay();
-        if (touchView == null) return;
-        touchView.setEditorListener(new TouchControlsView.EditorListener() {
+        if (mLayout == null || editorView != null) return;
+        editorTemp = touchView == null;
+        final TouchControlsView ed = editorTemp ? new TouchControlsView(this) : touchView;
+        if (editorTemp) {
+            ControlsOptions.apply(this, ed);
+            mLayout.addView(ed, new RelativeLayout.LayoutParams(
+                    RelativeLayout.LayoutParams.MATCH_PARENT, RelativeLayout.LayoutParams.MATCH_PARENT));
+        }
+        editorView = ed;
+        touchOption("panel", 1f);   // o jogo não recebe toque durante a edição
+        ed.setEditorListener(new TouchControlsView.EditorListener() {
             @Override
             public void onEditorOptions() {
-                ControlsOptions.show(GameActivity.this, () -> ControlsOptions.apply(GameActivity.this, touchView));
+                ControlsOptions.show(GameActivity.this, () -> ControlsOptions.apply(GameActivity.this, ed));
             }
 
             @Override
             public void onEditorClose(boolean saved) {
-                touchView.setEditMode(false);
+                ed.setEditMode(false);
+                if (editorTemp) mLayout.removeView(ed);
+                editorView = null;
+                // opções do diálogo e layout salvo valem já: o runtime relê o arquivo
+                TouchConfig.exportAndReload(GameActivity.this, new File(gameDir, "touch_layout.cfg"));
+                touchOption("panel", 0f);
                 if (saved) notice(L.t("Layout dos controles salvo"));
             }
         });
-        touchView.setEditMode(true);
-    }
-
-    private void toggleOverlay() {
-        if (overlay == null) return;
-        if (overlay.getVisibility() == View.VISIBLE) hideOverlay();
-        else showOverlay();
+        ed.setEditMode(true);
     }
 
     private View buildOverlay() {
