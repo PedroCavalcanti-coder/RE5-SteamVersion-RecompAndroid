@@ -428,3 +428,7 @@ static const re5_d3d9_backend k_host = {
 };
 
 const re5_d3d9_backend *re5_d3d9_host_backend(void) { return &k_host; }
+
+/* hibrido-antigo-vk2: o código antigo não congela o relógio nem pausa o áudio em segundo plano. */
+void re5_k32_clock_pause(int on) { (void)on; }
+void re5_dsound_pause(int on) { (void)on; }

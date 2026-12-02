@@ -143,18 +143,22 @@ public final class SettingsActivity extends Activity {
 
     private void buildGraphics() {
         section(L.t("Renderização"));
+        choicePref(L.t("Renderizador"), L.t("Quem traduz o Direct3D 9 do jogo para o Vulkan do aparelho."),
+                new String[]{L.t("DXVK (padrão, mais testado)"), L.t("Vulkan próprio (experimental)")},
+                new String[]{"", "re5vk"}, "gfx_renderer");
         String res = ini.get("DISPLAY", "Resolution", "1280x720");
         String[] resVals = {"640x360", "854x480", "960x540", "1280x720", "1600x900", "1920x1080"};
         choiceIni(L.t("Resolução interna"), L.t("Resolução em que o jogo desenha; a tela estica para caber. Menor = mais FPS."),
                 resVals, resVals, "DISPLAY", "Resolution", res);
         choicePref(L.t("Limite de FPS"), L.t("Segura o jogo num ritmo fixo: menos calor e bateria, quadro mais estável."),
                 new String[]{L.t("Sem limite"), L.t("30 FPS"), L.t("45 FPS"), L.t("60 FPS")}, new String[]{"", "30", "45", "60"}, "gfx_fps_cap");
-        choicePref(L.t("Renderizador"), L.t("DXVK é o padrão e o mais testado. Vulkan 1.1 nativo (vk2) é experimental: pode ficar mais leve ou mais pesado, só medindo."),
-                new String[]{L.t("DXVK (padrão)"), L.t("Vulkan 1.1 nativo (vk2, experimental)")}, new String[]{"", "vk2"}, "gfx_renderer");
-        choicePref(L.t("Compilar shaders (vk2)"), L.t("O vk2 grava os shaders que o jogo usa e, nas próximas vezes, os compila nas threads auxiliares durante o carregamento (menos engasgo). 'Antes de entrar' espera acabar no primeiro quadro. A primeira execução só aprende."),
-                new String[]{L.t("Em segundo plano"), L.t("Antes de entrar no jogo"), L.t("Desligado")}, new String[]{"", "wait", "0"}, "gfx_precompile");
-        action(L.t("Apagar caches de shaders e texturas"), L.t("Apaga o cache de shaders/pipelines (DXVK e vk2), a lista de pré-compilação e o cache de texturas ETC2. Não toca no jogo nem nos saves. O próximo arranque recompila e demora mais."),
-                this::confirmClearCaches);
+        choicePref(L.t("Sincronia vertical (Vulkan próprio)"), L.t("Com vsync a tela não rasga, mas o FPS segue a taxa da tela."),
+                new String[]{L.t("Como o jogo pedir"), L.t("Ligada (FIFO)"), L.t("Desligada (mailbox)"), L.t("Desligada (imediato)")},
+                new String[]{"", "fifo", "mailbox", "immediate"}, "gfx_present");
+        choicePref(L.t("Quadros em voo (Vulkan próprio)"), L.t("Mais quadros = mais FPS e mais atraso de entrada."),
+                new String[]{L.t("Padrão (3)"), L.t("1 (menor atraso)"), "2", "3"}, new String[]{"", "1", "2", "3"}, "gfx_latency");
+        disabledRow(L.t("FSR 1.0 (AMD FidelityFX)"), L.t("Ampliação com nitidez da resolução interna para a tela. Chega na próxima ")
+                + L.t("versão, no Vulkan próprio."));
         disabledRow(L.t("OpenGL ES 3.x (RE5_GFX=gl)"),
                 L.t("Sem tradutor Direct3D 9 para GLES integrado. Para testar, informe RE5_D3D9_LIB em Avançado → re5_env.txt."));
         if (isAdreno()) {
@@ -221,16 +225,14 @@ public final class SettingsActivity extends Activity {
 
     private void buildPerf() {
         section(L.t("Processador"));
-        switchPref(L.t("Modo paralelo"), L.t("As threads do jogo rodam ao mesmo tempo (bem mais FPS). Experimental no ARM: o jogo ")
-                + L.t("foi feito para a memória do x86; se aparecer travamento ou defeito raro, desligue para comparar. ")
-                + L.t("Desligado, o jogo roda uma thread por vez e vê só 2 núcleos."), "parallel_mode", true);
+        switchPref(L.t("Modo paralelo"), L.t("As threads do jogo rodam ao mesmo tempo: alto uso da CPU/GPU, som sem atraso e ")
+                + L.t("FPS máximo em aparelhos multicore."), "parallel_mode", true);
         int nCores = Runtime.getRuntime().availableProcessors();
         String defJt = String.valueOf(nCores >= 8 ? 4 : (nCores >= 4 ? 4 : 2));
         String jt = ini.get("CPU", "JobThread", defJt);
         String[] jobVals = {"1", "2", "3", "4", "5", "6", "7", "8"};
         String[] jobNames = {"1", "2", "3", "4", "5", "6", "7", "8 (" + L.t("todos") + ")"};
-        choiceIni(L.t("Threads de trabalho do jogo"), L.t("Workers do motor (física, animação, efeitos), lidos ao abrir o jogo. ")
-                        + L.t("Ganho pequeno: o limite é a thread principal. Sem o modo paralelo o jogo usa no máximo 2."),
+        choiceIni(L.t("Threads de trabalho do jogo"), L.t("Workers do motor do jogo (física, animação, efeitos)."),
                 jobNames, jobVals, "CPU", "JobThread", jt);
     }
 
@@ -276,31 +278,6 @@ public final class SettingsActivity extends Activity {
     }
 
     // ------------------------------------------------------------------ linhas
-
-    private void confirmClearCaches() {
-        new AlertDialog.Builder(this)
-                .setTitle(L.t("Apagar caches?"))
-                .setMessage(L.t("Shaders, pipelines e texturas convertidas serão refeitos no próximo arranque (a primeira partida fica mais lenta). O jogo e os saves não são tocados."))
-                .setNegativeButton(L.t("Cancelar"), null)
-                .setPositiveButton(L.t("Apagar"), (d, w) -> {
-                    long freed = 0;
-                    for (String n : new String[]{"vk2", "dxvk", "mesa"}) {
-                        File f = new File(getCacheDir(), n);
-                        freed += treeSize(f);
-                        if (f.exists()) GameStorage.deleteTree(f);
-                    }
-                    Toast.makeText(this, L.t("Caches apagados: ") + (freed >> 20) + " MB", Toast.LENGTH_LONG).show();
-                }).show();
-    }
-
-    private static long treeSize(File f) {
-        if (f == null || !f.exists()) return 0;
-        if (f.isFile()) return f.length();
-        long t = 0;
-        File[] kids = f.listFiles();
-        if (kids != null) for (File k : kids) t += treeSize(k);
-        return t;
-    }
 
     private void section(String title) {
         TextView t = text(title.toUpperCase(Locale.ROOT), 12, RED, true);
@@ -556,12 +533,22 @@ public final class SettingsActivity extends Activity {
     }
 
     private boolean isAdreno() {
-        return GpuInfo.isAdreno();
+        String soc = (Build.VERSION.SDK_INT >= 31 && Build.SOC_MANUFACTURER != null)
+                ? Build.SOC_MANUFACTURER.toLowerCase(Locale.ROOT) : "";
+        String model = (Build.VERSION.SDK_INT >= 31 && Build.SOC_MODEL != null)
+                ? Build.SOC_MODEL.toLowerCase(Locale.ROOT) : "";
+        String hw = (Build.HARDWARE != null ? Build.HARDWARE : "").toLowerCase(Locale.ROOT);
+        if (soc.contains("qti") || soc.contains("qualcomm")
+                || hw.contains("qcom") || hw.contains("qualcomm")
+                || model.startsWith("sm") || model.startsWith("sdm") || model.startsWith("qcs")) {
+            return true;
+        }
+        return new File("/dev/kgsl-3d0").exists();
     }
 
     private String gpuFamily() {
         String hw = (Build.HARDWARE + " " + (Build.VERSION.SDK_INT >= 31 ? Build.SOC_MODEL : "")).toLowerCase(Locale.ROOT);
-        if (GpuInfo.isMali()) return "GPU Mali";
+        if (hw.contains("exynos") || hw.startsWith("s5e") || hw.contains("mt") || hw.contains("tensor")) return "GPU Mali";
         return L.t("outra GPU");
     }
 
