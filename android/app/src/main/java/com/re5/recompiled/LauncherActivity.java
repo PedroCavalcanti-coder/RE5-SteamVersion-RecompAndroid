@@ -73,7 +73,7 @@ public final class LauncherActivity extends Activity {
 
     private TextView statusChip;
     private TextView rowState, rowSize, rowWhere, rowDevice;
-    private TextView rowLanProfile, rowLanHosts, rowLanIp;
+    private TextView rowLanProfile, rowLanHosts, rowLanLink, rowLanIp;
     private View migrateCard, installCard, permCard, rarCleanCard, progressCard, filesActions;
     private TextView migrateText, installRarButton, rarCleanText, progressTitle, progressDetail;
     private ProgressBar progressBar;
@@ -626,6 +626,7 @@ public final class LauncherActivity extends Activity {
         mp.addView(cardTitle(L.t("Multiplayer cooperativo (LAN)"), TEXT));
         rowLanProfile = infoRow(mp, L.t("Jogador"));
         rowLanHosts = infoRow(mp, L.t("Procurar em"));
+        rowLanLink = infoRow(mp, L.t("Servidor / Bluetooth"));
         rowLanIp = infoRow(mp, L.t("IP deste aparelho"));
         mp.addView(text(L.t("Os dois aparelhos na mesma rede Wi-Fi (ou um no hotspot do outro). No jogo: Multiplayer > ")
                 + L.t("criar ou entrar na sessão."), 12, TEXT_DIM, false));
@@ -832,6 +833,9 @@ public final class LauncherActivity extends Activity {
         String name = L.t("Jogador");
         String country = "BR";
         String hosts = "";
+        String server = "";      // servidor= : IP:PORTA do re5_server (retransmissão); vazio = só a rede local
+        String bluetooth = "";   // bluetooth= : "host" ou nome/MAC do aparelho pareado; vazio = desligado
+        String maq = "";         // maq= : chave do aparelho que gravou o arquivo (o runtime a confere); preservada
         long id = 0;
     }
 
@@ -854,6 +858,9 @@ public final class LauncherActivity extends Activity {
                     if (key.equalsIgnoreCase("nome") || key.equalsIgnoreCase("name")) cfg.name = val;
                     else if (key.equalsIgnoreCase("pais") || key.equalsIgnoreCase("country")) cfg.country = val;
                     else if (key.equalsIgnoreCase("hosts")) cfg.hosts = val;
+                    else if (key.equalsIgnoreCase("servidor") || key.equalsIgnoreCase("server")) cfg.server = val;
+                    else if (key.equalsIgnoreCase("bluetooth")) cfg.bluetooth = val;
+                    else if (key.equalsIgnoreCase("maq")) cfg.maq = val;
                     else if (key.equalsIgnoreCase("id")) {
                         try { cfg.id = Long.parseLong(val); } catch (NumberFormatException ignored) {}
                     }
@@ -864,7 +871,7 @@ public final class LauncherActivity extends Activity {
     }
 
     /* Mesmo formato que o runtime grava (steam_lan.c, write_identity): ele relê no início do jogo. */
-    private void saveLanConfig(String name, String country, String hosts, long existingId) {
+    private void saveLanConfig(String name, String country, String hosts, String server, String bluetooth, String maq, long existingId) {
         File f = lanConfigFile();
         File parent = f.getParentFile();
         if (parent != null && !parent.exists()) parent.mkdirs();
@@ -875,19 +882,27 @@ public final class LauncherActivity extends Activity {
         if (name.length() > LAN_NAME_MAX) name = name.substring(0, LAN_NAME_MAX);
         country = country != null && country.trim().length() >= 2 ? country.trim().substring(0, 2).toUpperCase(Locale.US) : "BR";
         hosts = hosts != null ? hosts.replace(" ", "").replace(";", ",").trim() : "";
+        server = server != null ? server.replace(" ", "").trim() : "";
+        bluetooth = bluetooth != null ? bluetooth.replace("\n", " ").replace("\r", " ").trim() : "";
+        maq = maq != null ? maq.trim() : "";
 
         try (FileWriter w = new FileWriter(f)) {
             w.write("# Identidade do jogador no multiplayer LAN do RE5.\n"
                     + "# Tambem editavel no launcher do app (Multiplayer).\n"
                     + "# nome:  o que os outros jogadores veem (ate " + LAN_NAME_MAX + " caracteres, sem '#').\n"
                     + "# pais:  codigo de duas letras da bandeira (BR, PT, US...).\n"
+                    + "# bluetooth: \"host\" (espera o outro) ou o nome/MAC do aparelho pareado (conecta); vazio = desligado.\n"
+                    + "# servidor: IP:PORTA de um re5_server (retransmissao; vazio = so a rede local).\n"
                     + "# hosts: IPs de hosts para procurar direto, separados por virgula (rede sem broadcast).\n"
                     + "# id:    seu codigo unico na rede; nao copie este arquivo para outro aparelho.\n"
                     + "#        Apague a linha para gerar um novo.\n");
             w.write("nome=" + name + "\n");
             w.write("pais=" + country + "\n");
             w.write("hosts=" + hosts + "\n");
+            w.write("servidor=" + server + "\n");
+            w.write("bluetooth=" + bluetooth + "\n");
             w.write("id=" + id + "\n");
+            if (!maq.isEmpty()) w.write("maq=" + maq + "\n");   // o runtime só troca o ID se esta chave for de outro aparelho
         } catch (Exception e) {
             Toast.makeText(this, L.t("Erro ao salvar re5_lan.ini: ") + e.getMessage(), Toast.LENGTH_SHORT).show();
         }
@@ -899,6 +914,10 @@ public final class LauncherActivity extends Activity {
         LanConfig lan = loadLanConfig();
         rowLanProfile.setText(lan.name + (lan.id > 0 ? " #" + lan.id : "") + " · " + lan.country);
         rowLanHosts.setText(lan.hosts.isEmpty() ? L.t("rede local (automático)") : lan.hosts);
+        StringBuilder link = new StringBuilder();
+        if (!lan.server.isEmpty()) link.append(L.t("servidor ")).append(lan.server);
+        if (!lan.bluetooth.isEmpty()) link.append(link.length() > 0 ? " · " : "").append("Bluetooth ").append(lan.bluetooth);
+        rowLanLink.setText(link.length() > 0 ? link.toString() : L.t("desligado"));
         String ips = localIpv4();
         rowLanIp.setText(ips.isEmpty() ? L.t("sem rede") : ips);
     }
@@ -920,6 +939,11 @@ public final class LauncherActivity extends Activity {
             }
         } catch (Exception ignored) {}
         return sb.toString();
+    }
+
+    /** servidor=: IP ou nome, com porta opcional (padrão 27040). */
+    private static boolean validServer(String server) {
+        return server.isEmpty() || server.matches("[A-Za-z0-9._-]+(:[0-9]{1,5})?");
     }
 
     private static boolean validHosts(String hosts) {
@@ -961,6 +985,20 @@ public final class LauncherActivity extends Activity {
                 + L.t("o IP do aparelho que cria a sessão. O deste aparelho: ") + (ips.isEmpty() ? L.t("sem rede") : ips) + ".",
                 12, TEXT_DIM, false));
 
+        col.addView(dialogFieldLabel(L.t("Servidor de retransmissão (opcional)")));
+        EditText editServer = dialogEditText(lan.server);
+        editServer.setHint(L.t("Ex.: 203.0.113.5:27040"));
+        col.addView(editServer);
+        col.addView(text(L.t("Para redes diferentes ou Wi-Fi que isola os aparelhos. Rode o servidor_re5.bat num PC; ")
+                + L.t("a porta padrão é 27040 (UDP)."), 12, TEXT_DIM, false));
+
+        col.addView(dialogFieldLabel(L.t("Bluetooth (opcional)")));
+        EditText editBt = dialogEditText(lan.bluetooth);
+        editBt.setHint(L.t("host, ou o nome do aparelho pareado"));
+        col.addView(editBt);
+        col.addView(text(L.t("Sem Wi-Fi nem internet. Pareie os aparelhos antes, nas configurações do Android. ")
+                + L.t("No que cria a sessão escreva host; no outro, o nome do aparelho pareado."), 12, TEXT_DIM, false));
+
         AlertDialog dlg = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(L.t("Multiplayer (LAN)"))
                 .setView(scroll)
@@ -973,7 +1011,13 @@ public final class LauncherActivity extends Activity {
                 editHosts.setError(L.t("IPs no formato 192.168.0.10, separados por vírgula"));
                 return;
             }
-            saveLanConfig(editName.getText().toString(), editCountry.getText().toString(), hosts, lan.id);
+            String server = editServer.getText().toString().replace(" ", "");
+            if (!validServer(server)) {
+                editServer.setError(L.t("Formato: IP ou nome, com porta opcional (192.168.0.10:27040)"));
+                return;
+            }
+            saveLanConfig(editName.getText().toString(), editCountry.getText().toString(), hosts, server,
+                    editBt.getText().toString(), lan.maq, lan.id);
             refreshLan();
             Toast.makeText(this, L.t("Multiplayer salvo"), Toast.LENGTH_SHORT).show();
             dlg.dismiss();
