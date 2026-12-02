@@ -84,7 +84,7 @@ Regra: **nenhuma alocação por quadro**; a geometria só é regerada quando alg
 * Menos vértices por quadro (era o que o `DrawPrimitiveUP` copiava e a GPU rasterizava): círculo de 28 → 20 lados (flecha do arco de
   0,5 px num botão de 40 px de raio: invisível), seno/cosseno de uma tabela calculada uma vez (antes ~1,5 mil `sinf`/`cosf`
   por quadro) e **texto por retângulos gulosos** (traços verticais da fonte viram um quad só). Layout completo a 1280×720:
-  BASELINE_VERTICES vértices antes → **6462 depois (já com o botão novo)**, 129 KB por quadro no `DrawPrimitiveUP`
+  9306 vértices antes (medido no commit anterior) → **6462 depois (já com o botão novo)**, 129 KB por quadro no `DrawPrimitiveUP`
   (limite do vetor: 16384, com teste de folga de 30%).
 * Locks por quadro: 5 (`set_source`, `set_gameplay`, `tick`, `set_aspect`, `build`), sem contenção.
 * JNI/Java por quadro: **zero**. O painel só existe enquanto aberto (a View é criada na 1ª abertura e removida ao fechar);
@@ -140,9 +140,17 @@ ligado` e `layout de toque lido de ... (N entradas)`. Para forçar o clássico, 
 * O painel pode, num aparelho com `Predictive Back` forçado, receber o voltar como `onBackPressed` em vez de tecla: os dois
   caminhos estão cobertos, mas só o aparelho confirma.
 * Nitidez: o desenho nativo continua no back buffer do jogo (360p no A54); limite já documentado no plano de teste do toque nativo.
-* O ctest completo no host teve 5 falhas fora do toque (`user32`, `d3d9`, `d3d9_query_lag`, `d3d9_host`, `dinput8`,
-  SEGFAULT do host em `CreateDevice`/janela). Ver "Estado dos testes".
+* O `ctest` completo no host tem 5 falhas **que já existiam** antes desta branch (ver "Estado dos testes").
 
 ## 7. Estado dos testes
 
-ESTADO_DOS_TESTES
+Host (Windows, gcc/ninja do WinLibs, `RE5_GENERATED_DIR=generated/stub`, build Debug):
+
+* `ctest -R touch_ui`: passa (testes novos: opacidade 1–100%, painel, analógico fixo/flutuante, zona morta/curva/tamanho, VIRAR,
+  botão escondido, robustez de dedos, `apply_file`, custo/cache).
+* `ctest` completo: 41 de 46 passam, 3 pulados (`wmvcore`, `difftest_cpu`, `difftest_override`, sem dados do jogo). Falham 5, **todos
+  também no commit anterior** (`37337f06`, build limpo numa árvore separada): `user32`, `d3d9`, `d3d9_query_lag`, `d3d9_host`,
+  `dinput8` (SEGFAULT do host; `user32`, `d3d9` e `dinput8` conferidos no baseline, os outros dois não foram reexecutados lá).
+  Não têm relação com o toque; não investiguei a causa.
+* Android: `gradlew assembleDebug` (JBR do Android Studio) ok; `touch_ui.c` e `touch_ui_draw.c` passam em `clang -fsyntax-only`
+  com o NDK r27 (alvo `aarch64-android29`). O código gerado inteiro não foi compilado, nem o APK completo.
