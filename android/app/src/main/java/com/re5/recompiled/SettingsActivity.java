@@ -230,9 +230,8 @@ public final class SettingsActivity extends Activity {
 
     private void buildGraphics() {
         section(L.t("Renderização"));
-        choicePref(L.t("Renderizador"), L.t("Quem traduz o Direct3D 9 do jogo para o Vulkan do aparelho."),
-                new String[]{L.t("DXVK (padrão, mais testado)"), L.t("Vulkan próprio (experimental)")},
-                new String[]{"", "re5vk"}, "gfx_renderer");
+        choicePref(L.t("Renderizador"), L.t("DXVK é o padrão e o mais testado. Vulkan 1.1 nativo (vk2) é experimental: pode ficar mais leve ou mais pesado, só medindo."),
+                new String[]{L.t("DXVK (padrão)"), L.t("Vulkan 1.1 nativo (vk2, experimental)")}, new String[]{"", "vk2"}, "gfx_renderer");
         String res = ini.get("DISPLAY", "Resolution", "1280x720");
         String[] resVals = {"640x360", "854x480", "960x540", "1280x720", "1600x900", "1920x1080"};
         choiceIni(L.t("Resolução interna"), L.t("Resolução em que o jogo desenha; a tela estica para caber. Menor = mais FPS."),
