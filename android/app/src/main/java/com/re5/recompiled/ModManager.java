@@ -19,6 +19,8 @@ import java.util.Locale;
 import java.util.Set;
 
 /**
+ * (Agora os mods ligados são COPIADOS para o jogo pelo ModInstaller, com backup dos originais; a camada RE5_MODS
+ * do runtime não é mais usada pelo app.)
  * Mods de dados: cada pasta de <pasta do jogo>/mods/ é um mod, com o nome da pasta, imitando a pasta do jogo
  * (mods/<nome>/nativePC_MT/...). O launcher lista as pastas, cada uma com uma chave; as ligadas vão para o runtime
  * em RE5_MODS (ver runtime/src/core/vfs.c) e o arquivo do mod vence o do jogo, sem tocar no original. Quando duas
@@ -50,7 +52,7 @@ public final class ModManager {
 
     public static List<Mod> list(Context c) {
         List<Mod> out = new ArrayList<>();
-        File[] dirs = modsDir(c).listFiles(File::isDirectory);
+        File[] dirs = modsDir(c).listFiles(f -> f.isDirectory() && !f.getName().startsWith("."));
         if (dirs == null) return out;
         Arrays.sort(dirs, Comparator.comparing(f -> f.getName().toLowerCase(Locale.ROOT)));
         dirs = byPriority(c, dirs);

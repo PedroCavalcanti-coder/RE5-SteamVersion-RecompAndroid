@@ -184,11 +184,7 @@ public class GameActivity extends SDLActivity {
                 try { nativeSetenv("RE5VK2_FSR_FILL", "1"); } catch (Throwable ignored) {}
             }
         }
-        // Mods ligados no launcher (pastas de <jogo>/mods/): o runtime os lê por cima do jogo, que fica intacto.
-        String mods = ModManager.overlay(this);
-        if (!mods.isEmpty()) {
-            try { nativeSetenv("RE5_MODS", mods); } catch (Throwable ignored) {}
-        }
+        // Mods: o launcher já copiou os arquivos dos mods ligados para a pasta do jogo (ModInstaller); nada de RE5_MODS aqui.
         applyCacheDirs();
         applyVulkanDriverEnv(prefs);
         java.util.Set<String> flags = envFlags();
@@ -201,9 +197,15 @@ public class GameActivity extends SDLActivity {
         if (javaTouch) {
             try { nativeSetenv("RE5_TOUCH_JAVA", "1"); } catch (Throwable ignored) {}
         }
+        // Configurações > Controles / Multiplayer: tipo de controle na tela e rede (o runtime lê RE5_NO_TOUCH, RE5_LAN_OFF, RE5_BT_OFF).
+        boolean touchOff = "off".equals(prefs.getString("touch_mode", ""));
+        boolean lanOn = prefs.getBoolean("lan_enabled", true);
+        if (touchOff) { try { nativeSetenv("RE5_NO_TOUCH", "1"); } catch (Throwable ignored) {} }
+        if (!lanOn) { try { nativeSetenv("RE5_LAN_OFF", "1"); } catch (Throwable ignored) {} }
+        if (!lanOn || !prefs.getBoolean("lan_bluetooth", true)) { try { nativeSetenv("RE5_BT_OFF", "1"); } catch (Throwable ignored) {} }
         boolean lean = flags.contains("RE5_LEAN=1");
         // Toque nativo (runtime C, sem View por cima do jogo) é o padrão; RE5_TOUCH_JAVA=1 volta à TouchControlsView.
-        boolean noTouch = lean || !javaTouch || flags.contains("RE5_NO_TOUCH=1");
+        boolean noTouch = lean || touchOff || !javaTouch || flags.contains("RE5_NO_TOUCH=1");
         boolean noHud = lean || flags.contains("RE5_NO_HUD=1");         // monitor de desempenho
         boolean noOverlay = lean || flags.contains("RE5_NO_OVERLAY=1"); // tela de carregamento + leitor de log
         boolean noMisc = lean || flags.contains("RE5_NO_MISC=1");       // vigia de controles + locks de Wi-Fi
@@ -249,7 +251,7 @@ public class GameActivity extends SDLActivity {
         if (!noOverlay) startLogReader();
         if (!noMisc) {
             watchInputDevices();
-            acquireNetworkLocks();
+            if (lanOn) acquireNetworkLocks();
         }
     }
 

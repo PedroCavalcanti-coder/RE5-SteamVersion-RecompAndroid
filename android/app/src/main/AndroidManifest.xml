@@ -41,7 +41,7 @@
             android:showWhenLocked="true"
             android:turnScreenOn="true"
             android:resizeableActivity="true"
-            android:screenOrientation="unspecified"
+            android:screenOrientation="fullUser"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density"
             android:theme="@android:style/Theme.Material.NoActionBar">
             <meta-data android:name="com.samsung.android.activity.showWhenLocked" android:value="true" />
@@ -68,7 +68,8 @@
         <activity
             android:name=".SettingsActivity"
             android:exported="false"
-            android:screenOrientation="portrait"
+            android:screenOrientation="fullUser"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:theme="@android:style/Theme.Material.NoActionBar" />
 
         <!-- Editor do layout dos controles na tela (aberto pelo launcher). -->

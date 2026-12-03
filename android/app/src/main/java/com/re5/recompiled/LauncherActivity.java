@@ -73,12 +73,11 @@ public final class LauncherActivity extends Activity {
 
     private TextView statusChip;
     private TextView rowState, rowSize, rowWhere, rowDevice;
-    private TextView rowLanProfile, rowLanHosts, rowLanLink, rowLanIp;
+    private TextView summaryView;
     private View migrateCard, installCard, permCard, rarCleanCard, progressCard, filesActions;
     private TextView migrateText, installRarButton, rarCleanText, progressTitle, progressDetail;
     private ProgressBar progressBar;
     private TextView progressPercent;
-    private LinearLayout modsList;
     private TextView playButton;
     private GradientDrawable playBackground;
 
@@ -92,6 +91,15 @@ public final class LauncherActivity extends Activity {
         getWindow().setStatusBarColor(Color.TRANSPARENT);
         getWindow().setNavigationBarColor(BG);
         setContentView(buildScreen());
+    }
+
+    /** Girou a tela: refaz o layout (duas colunas na horizontal, uma só na vertical) e reaplica o estado. */
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration cfg) {
+        super.onConfigurationChanged(cfg);
+        setContentView(buildScreen());
+        refresh();
+        watchExtraction();
     }
 
     @Override
@@ -130,11 +138,11 @@ public final class LauncherActivity extends Activity {
         rowState.setTextColor(installed ? GREEN : AMBER);
         rowWhere.setText(L.t("Pasta do app — apagada junto ao desinstalar"));
         rowDevice.setText(Build.MANUFACTURER.substring(0, 1).toUpperCase(Locale.ROOT) + Build.MANUFACTURER.substring(1)
-                + " " + Build.MODEL + L.t(" · Android ") + Build.VERSION.RELEASE + " · " + vulkanVersion());
+                + " " + Build.MODEL + L.t(" · Android ") + Build.VERSION.RELEASE + " · " + vulkanVersion()
+                + (localIpv4().isEmpty() ? "" : "\nIP: " + localIpv4()));
         filesActions.setVisibility(GameStorage.hasData(dir) ? View.VISIBLE : View.GONE);
         updateSize(dir);
-        refreshLan();
-        refreshMods();
+        updateSummary();
 
         migrateCard.setVisibility(legacyData && !busy ? View.VISIBLE : View.GONE);
         if (legacyData) {
@@ -206,6 +214,24 @@ public final class LauncherActivity extends Activity {
     // ------------------------------------------------------------------ ações
 
     private void launchGame() {
+        if (ModInstaller.busy()) {
+            Toast.makeText(this, L.t("Espere: os arquivos dos mods ainda estão sendo passados."), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (ModInstaller.pending(this)) {   // mod ligado que ainda não está no jogo: passa antes de abrir, com a barra
+            ModProgressDialog pd = new ModProgressDialog(this, L.t("Passando os arquivos do mod para o jogo…"));
+            ModInstaller.apply(this, new ModInstaller.Callback() {
+                @Override public void onProgress(String title, int permille, String file) { pd.update(title, permille, file); }
+                @Override public void onDone(String error) {
+                    pd.dismiss();
+                    main.post(() -> {
+                        if (error != null) Toast.makeText(LauncherActivity.this, error, Toast.LENGTH_LONG).show();
+                        else launchGame();
+                    });
+                }
+            });
+            return;
+        }
         File dir = GameStorage.gameDir(this);
         new Thread(() -> {   /* extração opcional do asset de teste + hash de 16 MB fora da thread de UI */
             GameStorage.provisionCleanFromAssets(this, dir);
@@ -534,14 +560,17 @@ public final class LauncherActivity extends Activity {
     // ------------------------------------------------------------------ layout
 
     private View buildScreen() {
+        final boolean land = getResources().getConfiguration().orientation
+                == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(BG);
 
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        scroll.addView(col);
+        // JOGAR: no vertical fica fixo embaixo; na horizontal vai no painel da capa.
+        playButton = button(L.t("JOGAR"), RED, Color.WHITE, v -> launchGame());
+        playButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        playButton.setLetterSpacing(0.2f);
+        playBackground = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[]{RED, RED_DARK});
+        playBackground.setCornerRadius(dp(14));
 
         // Capa
         FrameLayout hero = new FrameLayout(this);
@@ -551,17 +580,17 @@ public final class LauncherActivity extends Activity {
         hero.addView(cover, match());
         View shade = new View(this);
         shade.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0x66000000, 0x00000000, 0x990A0B0D, BG}));
+                new int[]{0x66000000, 0x00000000, 0xB30A0B0D, BG}));
         hero.addView(shade, match());
 
         LinearLayout heroText = new LinearLayout(this);
         heroText.setOrientation(LinearLayout.VERTICAL);
         heroText.setGravity(Gravity.BOTTOM);
-        heroText.setPadding(dp(20), 0, dp(20), dp(6));
+        heroText.setPadding(dp(20), 0, dp(20), land ? dp(16) : dp(6));
         TextView kicker = text(L.t("RECOMPILAÇÃO ESTÁTICA · ARM64"), 11, RED, true);
         kicker.setLetterSpacing(0.12f);
         heroText.addView(kicker);
-        TextView title = text("RESIDENT EVIL 5", 34, TEXT, true);
+        TextView title = text("RESIDENT EVIL 5", land ? 30 : 34, TEXT, true);
         title.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
         title.setLetterSpacing(0.02f);
         heroText.addView(title);
@@ -570,41 +599,24 @@ public final class LauncherActivity extends Activity {
         LinearLayout.LayoutParams chipLp = wrap();
         chipLp.topMargin = dp(8);
         heroText.addView(statusChip, chipLp);
-        TextView btnSettings = new TextView(this);
-        btnSettings.setText("⚙");
-        btnSettings.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
-        btnSettings.setGravity(Gravity.CENTER);
-        btnSettings.setTextColor(TEXT);
-        GradientDrawable setBg = new GradientDrawable();
-        setBg.setShape(GradientDrawable.OVAL);
-        setBg.setColor(0xAA15171B);
-        setBg.setStroke(dp(1), 0x66FFFFFF);
-        btnSettings.setBackground(setBg);
-        FrameLayout.LayoutParams setLp = new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP | Gravity.END);
-        setLp.setMargins(0, dp(38), dp(18), 0);
-        btnSettings.setOnClickListener(v -> openSettings(SettingsActivity.TAB_GRAPHICS));
-        hero.addView(btnSettings, setLp);
-        // Idioma: ao lado do ⚙ (EN, ES, PT, ZH, RU, JA; padrão = o do sistema)
-        TextView btnLang = new TextView(this);
-        btnLang.setText("🌐");
-        btnLang.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
-        btnLang.setGravity(Gravity.CENTER);
-        GradientDrawable langBg = new GradientDrawable();
-        langBg.setShape(GradientDrawable.OVAL);
-        langBg.setColor(0xAA15171B);
-        langBg.setStroke(dp(1), 0x66FFFFFF);
-        btnLang.setBackground(langBg);
-        FrameLayout.LayoutParams langLp = new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP | Gravity.END);
-        langLp.setMargins(0, dp(38), dp(72), 0);
-        btnLang.setOnClickListener(v -> chooseLanguage());
-        hero.addView(btnLang, langLp);
+        // Resumo das escolhas atuais (renderizador, controles, rede): o que muda é no menu da engrenagem.
+        summaryView = text("", 12, TEXT_DIM, false);
+        summaryView.setPadding(0, dp(8), 0, 0);
+        heroText.addView(summaryView);
+        if (land) {
+            LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56));
+            plp.topMargin = dp(16);
+            heroText.addView(playButton, plp);
+        }
         hero.addView(heroText, match());
-        col.addView(hero, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(340)));
+
+        // Engrenagem = menu com todas as configurações; ao lado, idioma.
+        hero.addView(roundButton("⚙", 22, v -> openSettings(SettingsActivity.TAB_MENU)), roundLp(land ? 20 : 38, 18));
+        hero.addView(roundButton("🌐", 20, v -> chooseLanguage()), roundLp(land ? 20 : 38, 72));
 
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(dp(16), dp(10), dp(16), dp(16));
-        col.addView(body);
 
         // Progresso (mover/extrair/apagar)
         LinearLayout prog = card(body);
@@ -652,50 +664,26 @@ public final class LauncherActivity extends Activity {
         inst.addView(installRarButton, buttonLp());
         inst.addView(button(L.t("Escolher arquivo…"), SURFACE_2, TEXT, v -> openArchivePicker()), buttonLp());
 
-        // Multiplayer: toda a configuração da LAN fica aqui (o jogo não tem tela para isso)
-        LinearLayout mp = card(body);
-        mp.addView(cardTitle(L.t("Multiplayer cooperativo (LAN)"), TEXT));
-        rowLanProfile = infoRow(mp, L.t("Jogador"));
-        rowLanHosts = infoRow(mp, L.t("Procurar em"));
-        rowLanLink = infoRow(mp, L.t("Servidor / Bluetooth"));
-        rowLanIp = infoRow(mp, L.t("IP deste aparelho"));
-        mp.addView(text(L.t("Os dois aparelhos na mesma rede Wi-Fi (ou um no hotspot do outro). No jogo: Multiplayer > ")
-                + L.t("criar ou entrar na sessão."), 12, TEXT_DIM, false));
-        mp.addView(button(L.t("Editar multiplayer"), SURFACE_2, TEXT, v -> showLanDialog()), buttonLp());
-
-        // Atalhos, como nos emuladores: cada um abre a aba certa das configurações.
+        // Atalhos, como nos emuladores: cada um abre a categoria certa do menu de configurações.
         LinearLayout tiles = card(body);
         tiles.addView(cardTitle(L.t("Ajustes"), TEXT));
         String[][] t = {
-                {"🎨", L.t("Gráficos")}, {"🕹", L.t("Controles")}, {"✋", L.t("Editar layout")},
-                {"📊", "HUD"}, {"⚡", L.t("Desempenho")}, {"🌐", L.t("Multiplayer")}};
-        Runnable[] act = {
-                () -> openSettings(SettingsActivity.TAB_GRAPHICS),
-                () -> openSettings(SettingsActivity.TAB_CONTROLS),
-                () -> startActivity(new Intent(this, ControlsEditorActivity.class)),
-                () -> openSettings(SettingsActivity.TAB_HUD),
-                () -> openSettings(SettingsActivity.TAB_PERF),
-                this::showLanDialog};
+                {"🎨", L.t("Gráficos")}, {"🕹", L.t("Controles")}, {"🌐", L.t("Multiplayer")},
+                {"🧩", "Mods"}, {"⚡", L.t("Processador")}, {"💾", "Saves"}};
+        int[] tabOf = {SettingsActivity.TAB_GRAPHICS, SettingsActivity.TAB_CONTROLS, SettingsActivity.TAB_NET,
+                SettingsActivity.TAB_MODS, SettingsActivity.TAB_PERF, SettingsActivity.TAB_SAVES};
         for (int r = 0; r < 2; r++) {
             LinearLayout line = new LinearLayout(this);
             line.setOrientation(LinearLayout.HORIZONTAL);
             for (int c = 0; c < 3; c++) {
                 int i = r * 3 + c;
-                line.addView(tile(t[i][0], t[i][1], act[i]), weightLp());
+                line.addView(tile(t[i][0], t[i][1], () -> openSettings(tabOf[i])), weightLp());
             }
             LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(84));
             lLp.topMargin = dp(8);
             tiles.addView(line, lLp);
         }
-
-        // Mods: uma chave por pasta de <jogo>/mods/
-        LinearLayout modsCard = card(body);
-        modsCard.addView(cardTitle(L.t("Mods"), TEXT));
-        modsCard.addView(text(L.t("Cada pasta dentro de mods/, na pasta do jogo, é um mod. Ligue a chave para usar; o jogo ")
-                + L.t("original não é alterado. Se dois mods trazem o mesmo arquivo, vale o que está mais acima: use ▲ e ▼ para mudar a prioridade."), 12, TEXT_DIM, false));
-        modsList = new LinearLayout(this);
-        modsList.setOrientation(LinearLayout.VERTICAL);
-        modsCard.addView(modsList);
+        tiles.addView(button(L.t("Todas as configurações"), SURFACE_2, TEXT, v -> openSettings(SettingsActivity.TAB_MENU)), buttonLp());
 
         // Arquivos do jogo
         LinearLayout info = card(body);
@@ -733,31 +721,85 @@ public final class LauncherActivity extends Activity {
                 + L.t("tornam este app possível."), 13, TEXT_DIM, false));
         thanks.addView(button(L.t("Ver créditos"), SURFACE_2, TEXT, v -> showCredits()), buttonLp());
 
-        root.addView(scroll, match());
+        if (land) {
+            // Horizontal: capa e JOGAR à esquerda, cartões rolando à direita.
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.addView(hero, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.44f));
+            ScrollView scroll = new ScrollView(this);
+            scroll.setFillViewport(true);
+            scroll.addView(body);
+            row.addView(scroll, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.56f));
+            root.addView(row, match());
+            root.setOnApplyWindowInsetsListener((v, insets) -> {
+                android.graphics.Insets b = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                heroText.setPadding(dp(20) + b.left, 0, dp(20), dp(16) + b.bottom);
+                body.setPadding(dp(16), dp(12) + b.top, dp(16) + b.right, dp(16) + b.bottom);
+                return insets;
+            });
+        } else {
+            ScrollView scroll = new ScrollView(this);
+            scroll.setFillViewport(true);
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            scroll.addView(col);
+            col.addView(hero, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(340)));
+            col.addView(body);
+            root.addView(scroll, match());
 
-        // Botão de jogar fixo embaixo
-        LinearLayout bottom = new LinearLayout(this);
-        bottom.setOrientation(LinearLayout.VERTICAL);
-        bottom.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{0x000A0B0D, BG, BG}));
-        bottom.setPadding(dp(16), dp(22), dp(16), dp(16));
-        playButton = button(L.t("JOGAR"), RED, Color.WHITE, v -> launchGame());
-        playButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
-        playButton.setLetterSpacing(0.2f);
-        playBackground = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[]{RED, RED_DARK});
-        playBackground.setCornerRadius(dp(14));
-        bottom.addView(playButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(58)));
-        FrameLayout.LayoutParams bLp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
-        root.addView(bottom, bLp);
+            // Botão de jogar fixo embaixo
+            LinearLayout bottom = new LinearLayout(this);
+            bottom.setOrientation(LinearLayout.VERTICAL);
+            bottom.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{0x000A0B0D, BG, BG}));
+            bottom.setPadding(dp(16), dp(22), dp(16), dp(16));
+            bottom.addView(playButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(58)));
+            FrameLayout.LayoutParams bLp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+            root.addView(bottom, bLp);
 
-        // Borda a borda: a capa passa por baixo da barra de status; o resto respeita as barras.
-        root.setOnApplyWindowInsetsListener((v, insets) -> {
-            int bottomInset = insets.getInsets(WindowInsets.Type.systemBars()).bottom;
-            bottom.setPadding(dp(16), dp(22), dp(16), dp(16) + bottomInset);
-            body.setPadding(dp(16), dp(10), dp(16), dp(110) + bottomInset);
-            return insets;
-        });
+            // Borda a borda: a capa passa por baixo da barra de status; o resto respeita as barras.
+            root.setOnApplyWindowInsetsListener((v, insets) -> {
+                int bottomInset = insets.getInsets(WindowInsets.Type.systemBars()).bottom;
+                bottom.setPadding(dp(16), dp(22), dp(16), dp(16) + bottomInset);
+                body.setPadding(dp(16), dp(10), dp(16), dp(110) + bottomInset);
+                return insets;
+            });
+        }
         return root;
+    }
+
+    /** Botão redondo da capa (engrenagem, idioma). */
+    private TextView roundButton(String glyph, int sp, View.OnClickListener l) {
+        TextView b = new TextView(this);
+        b.setText(glyph);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        b.setGravity(Gravity.CENTER);
+        b.setTextColor(TEXT);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(0xAA15171B);
+        bg.setStroke(dp(1), 0x66FFFFFF);
+        b.setBackground(bg);
+        b.setOnClickListener(l);
+        return b;
+    }
+
+    private FrameLayout.LayoutParams roundLp(int topDp, int endDp) {
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP | Gravity.END);
+        lp.setMargins(0, dp(topDp), dp(endDp), 0);
+        return lp;
+    }
+
+    /** Linha da capa com o que está ligado: renderizador, controles na tela e multiplayer. */
+    private void updateSummary() {
+        if (summaryView == null) return;
+        android.content.SharedPreferences p = getSharedPreferences(ControlsOptions.PREFS, MODE_PRIVATE);
+        boolean vk2 = "vk2".equals(p.getString("gfx_renderer", ""));
+        String tm = p.getString("touch_mode", "");
+        String ctl = "off".equals(tm) ? L.t("sem controles na tela") : L.t("controles na tela");
+        boolean lan = p.getBoolean("lan_enabled", true);
+        String net = !lan ? L.t("LAN desligada") : "LAN" + (p.getBoolean("lan_bluetooth", true) ? " + Bluetooth" : "");
+        summaryView.setText((vk2 ? "Vulkan (vk2)" : "DXVK") + " · " + ctl + " · " + net);
     }
 
     private static final int SURFACE_2 = 0xFF22252B;
@@ -942,15 +984,7 @@ public final class LauncherActivity extends Activity {
     private static final int LAN_NAME_MAX = 24;   // RE5_LAN_MAX_NAME_LEN
 
     private void refreshLan() {
-        LanConfig lan = loadLanConfig();
-        rowLanProfile.setText(lan.name + (lan.id > 0 ? " #" + lan.id : "") + " · " + lan.country);
-        rowLanHosts.setText(lan.hosts.isEmpty() ? L.t("rede local (automático)") : lan.hosts);
-        StringBuilder link = new StringBuilder();
-        if (!lan.server.isEmpty()) link.append(L.t("servidor ")).append(lan.server);
-        if (!lan.bluetooth.isEmpty()) link.append(link.length() > 0 ? " · " : "").append("Bluetooth ").append(lan.bluetooth);
-        rowLanLink.setText(link.length() > 0 ? link.toString() : L.t("desligado"));
-        String ips = localIpv4();
-        rowLanIp.setText(ips.isEmpty() ? L.t("sem rede") : ips);
+        updateSummary();
     }
 
     /** IPv4 das interfaces ativas (Wi-Fi, hotspot): o parceiro digita um destes em "Procurar em". */
@@ -1054,51 +1088,6 @@ public final class LauncherActivity extends Activity {
             dlg.dismiss();
         }));
         dlg.show();
-    }
-
-    private TextView moveButton(String glyph, boolean enabled, Runnable action) {
-        TextView b = text(glyph, 18, enabled ? TEXT : TEXT_DIM, true);
-        b.setPadding(dp(10), dp(6), dp(10), dp(6));
-        b.setAlpha(enabled ? 1f : 0.3f);
-        if (enabled) b.setOnClickListener(v -> action.run());
-        return b;
-    }
-
-    /** Lista as pastas de mods, cada uma com uma chave; o que está ligado vai para o jogo no próximo JOGAR. */
-    private void refreshMods() {
-        modsList.removeAllViews();
-        java.util.List<ModManager.Mod> mods = ModManager.list(this);
-        if (mods.isEmpty()) {
-            modsList.addView(text(L.t("Nenhum mod encontrado. Copie as pastas dos mods para ")
-                    + ModManager.modsDir(this).getAbsolutePath(), 12, AMBER, false));
-            return;
-        }
-        for (ModManager.Mod m : mods) {
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            LinearLayout names = new LinearLayout(this);
-            names.setOrientation(LinearLayout.VERTICAL);
-            names.addView(text(m.folder, 14, TEXT, true));
-            String sub = !m.valid ? L.t("Pasta inválida: falta nativePC_MT/ dentro dela")
-                    : m.description + (m.authors.isEmpty() ? "" : (m.description.isEmpty() ? "" : "\n") + L.t("Créditos: ") + m.authors);
-            if (!sub.isEmpty()) names.addView(text(sub, 12, m.valid ? TEXT_DIM : AMBER, false));
-            row.addView(names, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            if (mods.size() > 1) {   // prioridade: o de cima vence quando dois mods têm o mesmo arquivo
-                int idx = mods.indexOf(m);
-                row.addView(moveButton("▲", idx > 0, () -> { ModManager.move(this, m.folder, -1); refreshMods(); }));
-                row.addView(moveButton("▼", idx < mods.size() - 1, () -> { ModManager.move(this, m.folder, 1); refreshMods(); }));
-            }
-            android.widget.Switch sw = new android.widget.Switch(this);
-            sw.setChecked(m.enabled);
-            sw.setEnabled(m.valid);
-            sw.setOnCheckedChangeListener((b, on) -> ModManager.setEnabled(this, m.folder, on));
-            row.addView(sw);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.topMargin = dp(12);
-            modsList.addView(row, lp);
-        }
     }
 
     /** Créditos: o pacote de tradução e dublagem em português e os projetos abertos usados pelo app. */

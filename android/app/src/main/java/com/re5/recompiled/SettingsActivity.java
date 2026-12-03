@@ -49,8 +49,20 @@ public final class SettingsActivity extends Activity {
     public static final String RESULT_OPEN_LAN = "open_lan";
     private static final int REQ_IMPORT_DRIVER = 4101;
 
-    static final int TAB_GRAPHICS = 0, TAB_CONTROLS = 1, TAB_HUD = 2, TAB_PERF = 3, TAB_NET = 4, TAB_ADV = 5;
-    private static final String[] TABS = {L.t("Gráficos"), L.t("Controles"), "HUD", L.t("Desempenho"), L.t("Rede"), L.t("Avançado")};
+    static final int TAB_GRAPHICS = 0, TAB_CONTROLS = 1, TAB_HUD = 2, TAB_PERF = 3, TAB_NET = 4, TAB_ADV = 5,
+            TAB_MODS = 6, TAB_SAVES = 7, TAB_LANG = 8;
+    /** Nome (em português; L.t na hora de mostrar) e ícone de cada aba, indexados pelo TAB_*. */
+    private static final String[] TAB_NAME = {"Gráficos", "Controles", "HUD", "Processador", "Multiplayer", "Avançado", "Mods", "Saves", "Idioma"};
+    private static final String[] TAB_ICON = {"🎨", "🕹", "📊", "⚡", "🌐", "🛠", "🧩", "💾", "🔤"};
+    /** Ordem no menu. */
+    /** Página inicial do menu (só na vertical): a lista de todas as categorias. */
+    static final int TAB_MENU = -1;
+    private static final String[] TAB_DESC = {
+            "Renderizador, resolução, qualidade, FSR e drivers", "Tipo de controle na tela, opacidade, analógico e layout",
+            "Monitor de desempenho na tela", "Modo paralelo e threads de trabalho", "LAN, Bluetooth, nome e bandeira",
+            "Variáveis do runtime (re5_env.txt) e caches", "Ligar, desligar e ordenar mods", "Backup, restaurar e apagar saves",
+            "Idioma do app"};
+    private static final int[] TAB_ORDER = {TAB_GRAPHICS, TAB_CONTROLS, TAB_NET, TAB_MODS, TAB_PERF, TAB_HUD, TAB_SAVES, TAB_LANG, TAB_ADV};
 
     private static final int BG = 0xFF0A0B0D, SURFACE = 0xFF15171B, SURFACE_2 = 0xFF22252B, STROKE = 0xFF25282E;
     private static final int TEXT = 0xFFF1F1F1, TEXT_DIM = 0xFF9BA1A8, RED = 0xFFC8102E;
@@ -58,7 +70,9 @@ public final class SettingsActivity extends Activity {
     private SharedPreferences prefs;
     private GameConfigIni ini;
     private LinearLayout tabBar, content;
+    private boolean landscape, fromMenu;
     private int tab;
+    private View tabScroller;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -68,42 +82,81 @@ public final class SettingsActivity extends Activity {
         getWindow().setNavigationBarColor(BG);
         prefs = getSharedPreferences(ControlsOptions.PREFS, MODE_PRIVATE);
         ini = new GameConfigIni(GameStorage.gameDir(this));
-        tab = getIntent().getIntExtra(EXTRA_TAB, TAB_GRAPHICS);
+        tab = getIntent().getIntExtra(EXTRA_TAB, TAB_MENU);
+        fromMenu = tab == TAB_MENU;   // veio da engrenagem: na vertical, voltar leva ao menu
+        buildUi();
+    }
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(BG);
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration cfg) {
+        super.onConfigurationChanged(cfg);
+        buildUi();   // girou a tela: refaz o layout (lista à esquerda na horizontal, abas no alto na vertical)
+    }
 
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(8), dp(10), dp(16), dp(6));
-        TextView back = text("←", 24, TEXT, true);
-        back.setPadding(dp(12), dp(4), dp(16), dp(4));
-        back.setOnClickListener(v -> finish());
-        header.addView(back);
-        header.addView(text(L.t("Configurações"), 22, TEXT, true));
-        root.addView(header);
+    /** Horizontal: lista de categorias à esquerda e opções à direita (como nos emuladores). Vertical: abas no alto. */
+    private void buildUi() {
+        landscape = getResources().getConfiguration().orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
+        tabScroller = null;
 
-        HorizontalScrollView hs = new HorizontalScrollView(this);
-        hs.setHorizontalScrollBarEnabled(false);
-        tabBar = new LinearLayout(this);
-        tabBar.setOrientation(LinearLayout.HORIZONTAL);
-        tabBar.setPadding(dp(12), dp(4), dp(12), dp(10));
-        hs.addView(tabBar);
-        root.addView(hs);
-
-        ScrollView scroll = new ScrollView(this);
         content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(16), dp(4), dp(16), dp(32));
+        ScrollView scroll = new ScrollView(this);
         scroll.addView(content);
-        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        LinearLayout root = new LinearLayout(this);
+        root.setBackgroundColor(BG);
+        if (landscape) {
+            content.setPadding(dp(20), dp(8), dp(28), dp(32));
+            root.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout side = new LinearLayout(this);
+            side.setOrientation(LinearLayout.VERTICAL);
+            side.setBackgroundColor(SURFACE);
+            LinearLayout header = new LinearLayout(this);
+            header.setGravity(Gravity.CENTER_VERTICAL);
+            header.setPadding(dp(8), dp(12), dp(12), dp(8));
+            TextView back = text("←", 24, TEXT, true);
+            back.setPadding(dp(12), dp(4), dp(12), dp(4));
+            back.setOnClickListener(v -> onBackPressed());
+            header.addView(back);
+            header.addView(text(L.t("Configurações"), 19, TEXT, true));
+            side.addView(header);
+            tabBar = new LinearLayout(this);
+            tabBar.setOrientation(LinearLayout.VERTICAL);
+            tabBar.setPadding(dp(10), dp(4), dp(10), dp(16));
+            ScrollView nav = new ScrollView(this);
+            nav.setVerticalScrollBarEnabled(false);
+            nav.addView(tabBar);
+            side.addView(nav, new LinearLayout.LayoutParams(-1, 0, 1f));
+            root.addView(side, new LinearLayout.LayoutParams(dp(250), -1));
+            root.addView(scroll, new LinearLayout.LayoutParams(0, -1, 1f));
+        } else {
+            content.setPadding(dp(16), dp(4), dp(16), dp(32));
+            root.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout header = new LinearLayout(this);
+            header.setOrientation(LinearLayout.HORIZONTAL);
+            header.setGravity(Gravity.CENTER_VERTICAL);
+            header.setPadding(dp(8), dp(10), dp(16), dp(6));
+            TextView back = text("←", 24, TEXT, true);
+            back.setPadding(dp(12), dp(4), dp(16), dp(4));
+            back.setOnClickListener(v -> onBackPressed());
+            header.addView(back);
+            header.addView(text(L.t("Configurações"), 22, TEXT, true));
+            root.addView(header);
+            HorizontalScrollView hs = new HorizontalScrollView(this);
+            hs.setHorizontalScrollBarEnabled(false);
+            tabBar = new LinearLayout(this);
+            tabBar.setOrientation(LinearLayout.HORIZONTAL);
+            tabBar.setPadding(dp(12), dp(4), dp(12), dp(10));
+            hs.addView(tabBar);
+            tabScroller = hs;
+            root.addView(hs);
+            root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1f));
+        }
 
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             if (Build.VERSION.SDK_INT >= 30) {
-                android.graphics.Insets b = insets.getInsets(WindowInsets.Type.systemBars());
-                v.setPadding(0, b.top, 0, b.bottom);
+                android.graphics.Insets b = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                v.setPadding(b.left, b.top, b.right, b.bottom);
             }
             return insets;
         });
@@ -111,35 +164,73 @@ public final class SettingsActivity extends Activity {
         showTab(tab);
     }
 
+    @Override
+    public void onBackPressed() {
+        if (!landscape && fromMenu && tab != TAB_MENU) showTab(TAB_MENU);
+        else super.onBackPressed();
+    }
+
     private void showTab(int t) {
+        if (landscape && t == TAB_MENU) t = TAB_GRAPHICS;   // na horizontal a lista fica sempre à esquerda
         tab = t;
+        if (tabScroller != null) tabScroller.setVisibility(!landscape && t == TAB_MENU ? View.GONE : View.VISIBLE);
         tabBar.removeAllViews();
-        for (int i = 0; i < TABS.length; i++) {
-            final int idx = i;
-            TextView chip = text(TABS[i], 14, i == t ? Color.WHITE : TEXT_DIM, true);
-            chip.setPadding(dp(16), dp(8), dp(16), dp(8));
+        for (int id : TAB_ORDER) {
+            final int idx = id;
+            boolean sel = id == t;
+            TextView chip;
+            LinearLayout.LayoutParams lp;
             GradientDrawable d = new GradientDrawable();
-            d.setCornerRadius(dp(20));
-            d.setColor(i == t ? RED : SURFACE);
-            d.setStroke(dp(1), i == t ? RED : STROKE);
+            if (landscape) {
+                chip = text(TAB_ICON[id] + "   " + L.t(TAB_NAME[id]), 15, sel ? Color.WHITE : TEXT_DIM, sel);
+                chip.setPadding(dp(14), dp(12), dp(14), dp(12));
+                d.setCornerRadius(dp(12));
+                d.setColor(sel ? RED : 0x00000000);
+                lp = new LinearLayout.LayoutParams(-1, -2);
+                lp.bottomMargin = dp(4);
+            } else {
+                chip = text(L.t(TAB_NAME[id]), 14, sel ? Color.WHITE : TEXT_DIM, true);
+                chip.setPadding(dp(16), dp(8), dp(16), dp(8));
+                d.setCornerRadius(dp(20));
+                d.setColor(sel ? RED : SURFACE);
+                d.setStroke(dp(1), sel ? RED : STROKE);
+                lp = new LinearLayout.LayoutParams(-2, -2);
+                lp.rightMargin = dp(8);
+            }
             chip.setBackground(d);
             chip.setOnClickListener(v -> showTab(idx));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-            lp.rightMargin = dp(8);
             tabBar.addView(chip, lp);
         }
         content.removeAllViews();
+        if (t == TAB_MENU) {
+            buildMenu();
+            return;
+        }
         switch (t) {
             case TAB_GRAPHICS: buildGraphics(); break;
             case TAB_CONTROLS: buildControls(); break;
             case TAB_HUD: buildHud(); break;
             case TAB_PERF: buildPerf(); break;
             case TAB_NET: buildNet(); break;
+            case TAB_MODS: buildMods(); break;
+            case TAB_SAVES: buildSaves(); break;
+            case TAB_LANG: buildLanguage(); break;
             default: buildAdvanced(); break;
         }
     }
 
     // ------------------------------------------------------------------ abas
+
+    /** Menu da vertical: uma linha por categoria. */
+    private void buildMenu() {
+        section(L.t("Configurações"));
+        for (int id : TAB_ORDER) {
+            LinearLayout c = card(TAB_ICON[id] + "   " + L.t(TAB_NAME[id]), L.t(TAB_DESC[id]));
+            c.addView(text("›", 22, TEXT_DIM, false));
+            final int idx = id;
+            c.setOnClickListener(v -> showTab(idx));
+        }
+    }
 
     private void buildGraphics() {
         section(L.t("Renderização"));
@@ -237,8 +328,15 @@ public final class SettingsActivity extends Activity {
 
     private void buildControls() {
         section(L.t("Controles na tela"));
-        choicePref(L.t("Sistema de controles"), L.t("Nativo: desenhado dentro do jogo, sem camada do Android por cima (mais fps). Clássico: os controles do app, por cima do jogo. Com o renderizador vk2 os controles clássicos são usados automaticamente. A troca vale na próxima vez que abrir o jogo."),
-                new String[]{L.t("Nativo (dentro do jogo)"), L.t("Clássico (do app)")}, new String[]{"", "java"}, "touch_mode");
+        choicePref(L.t("Tipo de controle na tela"), L.t("Nenhum: sem botões na tela, para quem joga com controle físico ou teclado. ")
+                        + L.t("Na tela: botões do app por cima do jogo (funciona em qualquer renderizador). ")
+                        + L.t("Nativo: desenhado dentro do jogo, sem camada do Android (só na DXVK; no vk2 vale o da tela)."),
+                new String[]{L.t("Nenhum (só controle físico)"), L.t("Na tela (clássico)"), L.t("Nativo (dentro do jogo)")},
+                new String[]{"off", "java", ""}, "touch_mode");
+        if ("off".equals(prefs.getString("touch_mode", ""))) {
+            note(L.t("Controles na tela desligados. O controle físico e o teclado continuam funcionando."));
+            return;
+        }
         action(L.t("Editar layout"), L.t("Arraste os botões e pince para mudar o tamanho de cada um."),
                 () -> startActivity(new Intent(this, ControlsEditorActivity.class)));
         switchPref(L.t("Mostrar os controles na tela"), "", "touch_enabled", true);
@@ -300,13 +398,223 @@ public final class SettingsActivity extends Activity {
         section(L.t("Multiplayer cooperativo (LAN)"));
         note(L.t("Os dois aparelhos na mesma rede Wi-Fi (ou um no hotspot do outro). No jogo: Multiplayer > criar ou entrar ")
                 + L.t("na sessão. Durante o jogo, o app mantém o Wi-Fi em baixa latência e recebendo a busca de sessões."));
-        action(L.t("Nome, bandeira e IPs"), L.t("Sua identidade na sessão e IPs para procurar direto."), () -> {
+        switchPrefReload(L.t("Multiplayer LAN"), L.t("Desligado: o jogo não procura nem anuncia sessões na rede e o app não segura o Wi-Fi. ")
+                + L.t("Vale na próxima vez que você abrir o jogo."), "lan_enabled", true);
+        if (!prefs.getBoolean("lan_enabled", true)) return;
+        switchPref(L.t("Permitir conexão por Bluetooth"), L.t("Liga o enlace Bluetooth entre dois aparelhos pareados (o nome ou o MAC do outro ")
+                + L.t("aparelho vai em 'Nome, bandeira, IPs e Bluetooth'). Desligado, só Wi-Fi ou hotspot."), "lan_bluetooth", true);
+        action(L.t("Nome, bandeira, IPs e Bluetooth"), L.t("Sua identidade na sessão, IPs para procurar direto e o aparelho do Bluetooth."), () -> {
             setResult(RESULT_OK, new Intent().putExtra(RESULT_OPEN_LAN, true));
             finish();
         });
     }
 
-    private void buildAdvanced() {
+    // ------------------------------------------------------------------ mods, saves, idioma
+
+    private static final int REQ_ADD_MOD = 4102;
+
+    private void buildMods() {
+        section(L.t("Mods"));
+        note(L.t("Um mod é um arquivo .zip ou .rar com a pasta nativePC_MT. Toque em Adicionar mod, escolha o arquivo e o ")
+                + L.t("launcher faz o resto. Ao ligar um mod, os arquivos dele são copiados para o jogo; ao desligar, os originais voltam. ")
+                + L.t("Os originais que um mod troca ficam sempre guardados em backup."));
+        action(L.t("Adicionar mod"), L.t("Escolha um arquivo .zip ou .rar."), this::pickMod);
+        java.util.List<ModManager.Mod> mods = ModManager.list(this);
+        if (mods.isEmpty()) {
+            note(L.t("Nenhum mod ainda. Use Adicionar mod, ou copie a pasta do mod para ") + ModManager.modsDir(this).getAbsolutePath());
+        } else {
+            section(L.t("Seus mods"));
+            note(L.t("Se dois mods trazem o mesmo arquivo, vale o que está mais acima: use ▲ e ▼ para mudar a prioridade."));
+        }
+        for (ModManager.Mod m : mods) {
+            String sub = !m.valid ? L.t("Pasta inválida: falta nativePC_MT/ dentro dela")
+                    : m.description + (m.authors.isEmpty() ? "" : (m.description.isEmpty() ? "" : "\n") + L.t("Créditos: ") + m.authors);
+            LinearLayout c = card(m.folder, sub);
+            int idx = mods.indexOf(m);
+            if (mods.size() > 1) {   // o de cima vence quando dois mods têm o mesmo arquivo
+                c.addView(moveButton("▲", idx > 0, () -> { ModManager.move(this, m.folder, -1); runMods(null, null); }));
+                c.addView(moveButton("▼", idx < mods.size() - 1, () -> { ModManager.move(this, m.folder, 1); runMods(null, null); }));
+            }
+            c.addView(moveButton("✕", true, () -> confirmRemoveMod(m)));
+            Switch sw = new Switch(this);
+            sw.setChecked(m.enabled);
+            sw.setEnabled(m.valid);
+            sw.setOnCheckedChangeListener((b, on) -> {
+                ModManager.setEnabled(this, m.folder, on);
+                runMods(() -> ModManager.setEnabled(this, m.folder, !on), null);
+            });
+            c.addView(sw);
+        }
+        long bk = ModInstaller.backupSize(this);
+        note(L.t("Pasta dos mods: ") + ModManager.modsDir(this).getAbsolutePath()
+                + "\n" + L.t("Backup dos originais: ") + ModInstaller.backupDir(this).getAbsolutePath()
+                + (bk > 0 ? " (" + GameStorage.formatSize(bk) + ")" : ""));
+    }
+
+    private void pickMod() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"application/zip", "application/x-zip-compressed",
+                "application/vnd.rar", "application/x-rar-compressed", "application/x-rar", "application/octet-stream"});
+        try {
+            startActivityForResult(i, REQ_ADD_MOD);
+        } catch (RuntimeException e) {
+            Toast.makeText(this, L.t("Não achei um seletor de arquivos."), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** Põe o jogo de acordo com os mods ligados, com a barra de progresso. {@code onFail}/{@code onOk} rodam na tela. */
+    private void runMods(Runnable onFail, Runnable onOk) {
+        if (ModInstaller.busy()) {
+            Toast.makeText(this, L.t("Já há uma troca de arquivos em andamento."), Toast.LENGTH_SHORT).show();
+            showTab(tab);
+            return;
+        }
+        if (!ModInstaller.pending(this)) {
+            if (onOk != null) onOk.run();
+            showTab(tab);
+            return;
+        }
+        ModProgressDialog pd = new ModProgressDialog(this, L.t("Passando os arquivos do mod para o jogo…"));
+        ModInstaller.apply(this, new ModInstaller.Callback() {
+            @Override public void onProgress(String title, int permille, String file) { pd.update(title, permille, file); }
+            @Override public void onDone(String error) {
+                pd.dismiss();
+                runOnUiThread(() -> {
+                    if (error != null) {
+                        Toast.makeText(SettingsActivity.this, error, Toast.LENGTH_LONG).show();
+                        if (onFail != null) onFail.run();
+                    } else if (onOk != null) onOk.run();
+                    if (!isFinishing() && !isDestroyed()) showTab(tab);
+                });
+            }
+        });
+    }
+
+    private void confirmRemoveMod(ModManager.Mod m) {
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(L.t("Remover mod"))
+                .setMessage(L.t("Remover este mod: ") + m.folder + "\n" + L.t("Os arquivos originais que ele trocou voltam para o jogo."))
+                .setPositiveButton(L.t("Remover"), (d, w) -> {
+                    ModManager.setEnabled(this, m.folder, false);
+                    runMods(null, () -> new Thread(() -> {
+                        ModInstaller.removeMod(this, m.folder);
+                        runOnUiThread(() -> { if (!isFinishing() && !isDestroyed()) showTab(tab); });
+                    }, "re5-mod-remove").start());
+                })
+                .setNegativeButton(L.t("Cancelar"), null).show();
+    }
+
+    private void addModFrom(Uri uri) {
+        ModProgressDialog pd = new ModProgressDialog(this, L.t("Extraindo o mod…"));
+        ModInstaller.importArchive(this, uri, new ModInstaller.Callback() {
+            @Override public void onProgress(String title, int permille, String file) { pd.update(title, permille, file); }
+            @Override public void onDone(String error) {
+                pd.dismiss();
+                runOnUiThread(() -> {
+                    Toast.makeText(SettingsActivity.this, error != null ? error : L.t("Mod adicionado. Ligue a chave para usar."),
+                            Toast.LENGTH_LONG).show();
+                    if (!isFinishing() && !isDestroyed()) showTab(tab);
+                });
+            }
+        });
+    }
+
+    private TextView moveButton(String glyph, boolean enabled, Runnable r) {
+        TextView b = text(glyph, 18, enabled ? TEXT : TEXT_DIM, true);
+        b.setPadding(dp(10), dp(6), dp(10), dp(6));
+        b.setAlpha(enabled ? 1f : 0.3f);
+        if (enabled) b.setOnClickListener(v -> r.run());
+        return b;
+    }
+
+    /** Onde o jogo guarda os saves (SteamCloud/21690, no prefixo do Windows emulado). */
+    private File saveDir() {
+        return new File(GameStorage.gameDir(this), "user/drive_c/Users/Player/SteamCloud/21690");
+    }
+
+    private File backupRoot() {
+        File base = getExternalFilesDir(null);
+        return new File(base != null ? base : getFilesDir(), "backups");
+    }
+
+    private void buildSaves() {
+        section(L.t("Saves"));
+        File sd = saveDir();
+        long size = sd.isDirectory() ? treeSize(sd) : 0;
+        card(L.t("Situação"), size > 0 ? String.format(Locale.US, "%.1f MB", size / 1048576.0) : L.t("Nenhum save ainda"));
+        note(L.t("Pasta: ") + sd.getAbsolutePath());
+        section(L.t("Backup"));
+        action(L.t("Fazer backup agora"), L.t("Copia os saves para uma pasta de backups ao lado do jogo."), this::backupSaves);
+        action(L.t("Restaurar um backup"), L.t("Escolha uma cópia anterior; os saves atuais com o mesmo nome são substituídos."), this::chooseBackup);
+        section(L.t("Apagar"));
+        action(L.t("Apagar todos os saves"), L.t("Não dá para desfazer. Faça um backup antes."), this::confirmDeleteSaves);
+    }
+
+    private void backupSaves() {
+        File sd = saveDir();
+        if (!sd.isDirectory() || treeSize(sd) == 0) {
+            Toast.makeText(this, L.t("Nenhum save para copiar"), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        File dest = new File(backupRoot(), "saves-" + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new java.util.Date()));
+        Toast.makeText(this, copyTree(sd, dest) ? L.t("Backup feito: ") + dest.getName() : L.t("Não consegui copiar os saves"), Toast.LENGTH_LONG).show();
+    }
+
+    private void chooseBackup() {
+        File[] all = backupRoot().listFiles(File::isDirectory);
+        if (all == null || all.length == 0) {
+            Toast.makeText(this, L.t("Nenhum backup encontrado"), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        java.util.Arrays.sort(all, (a, b) -> b.getName().compareTo(a.getName()));
+        String[] names = new String[all.length];
+        for (int i = 0; i < all.length; i++) names[i] = all[i].getName();
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(L.t("Restaurar um backup"))
+                .setItems(names, (d, w) -> new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                        .setTitle(L.t("Restaurar um backup"))
+                        .setMessage(L.t("Os saves com o mesmo nome serão substituídos por: ") + names[w])
+                        .setPositiveButton(L.t("Restaurar"), (d2, w2) -> Toast.makeText(this,
+                                copyTree(all[w], saveDir()) ? L.t("Backup restaurado") : L.t("Não consegui restaurar"), Toast.LENGTH_LONG).show())
+                        .setNegativeButton(L.t("Cancelar"), null).show())
+                .show();
+    }
+
+    private void confirmDeleteSaves() {
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(L.t("Apagar todos os saves"))
+                .setMessage(L.t("Isso apaga os saves do jogo e não dá para desfazer."))
+                .setPositiveButton(L.t("Apagar"), (d, w) -> {
+                    GameStorage.deleteTree(saveDir());
+                    showTab(tab);
+                })
+                .setNegativeButton(L.t("Cancelar"), null).show();
+    }
+
+    private static boolean copyTree(File from, File to) {
+        try {
+            if (from.isDirectory()) {
+                if (!to.isDirectory() && !to.mkdirs()) return false;
+                File[] kids = from.listFiles();
+                if (kids != null) for (File k : kids) if (!copyTree(k, new File(to, k.getName()))) return false;
+                return true;
+            }
+            File parent = to.getParentFile();
+            if (parent != null && !parent.isDirectory() && !parent.mkdirs()) return false;
+            try (java.io.InputStream in = new java.io.FileInputStream(from); java.io.OutputStream out = new java.io.FileOutputStream(to)) {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            }
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private void buildLanguage() {
         section(L.t("Idioma"));
         String[] langs = new String[L.NAMES.length];
         for (int i = 0; i < langs.length; i++) langs[i] = i < 2 ? L.t(L.NAMES[i]) : L.NAMES[i];
@@ -317,6 +625,9 @@ public final class SettingsActivity extends Activity {
                     d.dismiss();
                     recreate();
                 }).show());
+    }
+
+    private void buildAdvanced() {
         section(L.t("Variáveis do runtime"));
         note(L.t("Uma por linha, ex.: RE5_FPS_LOG=1 ou RE5_CPUS=4. Vai para re5_env.txt na pasta do jogo. Deixe vazio no uso ")
                 + L.t("normal; as opções das outras abas vencem estas."));
@@ -420,6 +731,19 @@ public final class SettingsActivity extends Activity {
         Switch s = new Switch(this);
         s.setChecked(prefs.getBoolean(key, def));
         s.setOnCheckedChangeListener((b, on) -> prefs.edit().putBoolean(key, on).apply());
+        c.addView(s);
+        c.setOnClickListener(v -> s.toggle());
+    }
+
+    /** Como switchPref, mas refaz a aba (opções que dependem desta). */
+    private void switchPrefReload(String title, String desc, String key, boolean def) {
+        LinearLayout c = card(title, desc);
+        Switch s = new Switch(this);
+        s.setChecked(prefs.getBoolean(key, def));
+        s.setOnCheckedChangeListener((b, on) -> {
+            prefs.edit().putBoolean(key, on).apply();
+            showTab(tab);
+        });
         c.addView(s);
         c.setOnClickListener(v -> s.toggle());
     }
@@ -615,6 +939,10 @@ public final class SettingsActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_ADD_MOD && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            addModFrom(data.getData());
+            return;
+        }
         if (requestCode != REQ_IMPORT_DRIVER || resultCode != RESULT_OK || data == null || data.getData() == null) {
             return;
         }

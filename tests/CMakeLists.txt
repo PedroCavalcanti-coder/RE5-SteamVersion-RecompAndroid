@@ -93,6 +93,7 @@ set_tests_properties(lan_menu PROPERTIES ENVIRONMENT "RE5_LAN_CONFIG=${RE5_LAN_I
 add_test(NAME lan_coop COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_lan_coop.py" "$<TARGET_FILE:test_steam_lan>")
 add_test(NAME lan_relay COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_lan_relay.py" "$<TARGET_FILE:test_steam_lan>" "$<TARGET_FILE:re5_server>")
 add_test(NAME lan_bt COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_lan_bt.py" "$<TARGET_FILE:test_steam_lan>")
+add_test(NAME lan_off COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_lan_off.py" "$<TARGET_FILE:test_steam_lan>")
 
 if(NOT WIN32)
     add_executable(test_vfs unit/test_vfs.c)

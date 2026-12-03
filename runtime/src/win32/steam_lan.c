@@ -234,6 +234,7 @@ static int g_auto_accept;
 static re5_mutex g_mu;
 static volatile int g_mu_state;   /* 0 = sem mutex, 1 = alguem o inicializando, 2 = pronto */
 static int       g_initialized;
+static int       g_lan_off;   /* launcher > Configurações > Multiplayer desligado (RE5_LAN_OFF=1): nada sai pela rede, o jogador não aparece para ninguém */
 
 /* O mutex nasce na primeira chamada, não só em steam_lan_init: o menu LAN, o HUD e o limitador de quadros chamam
  * steam_lan_get_pending/coop_active/get_status... antes do jogo inicializar a Steam, e um CRITICAL_SECTION zerado
@@ -540,6 +541,7 @@ static void addr_set_port(struct sockaddr_in *a, uint16_t port)
 
 static void send_relay(hsock_t sock, uint64_t dest_id, const void *data, size_t len)
 {
+    if (g_lan_off) return;
     uint8_t buf[RE5_LAN_MAX_PACKET_SIZE + 64];
     if (!g_have_srv || len > RE5_LAN_MAX_PACKET_SIZE) return;
     fill_hdr((lan_hdr *)buf, PKT_RELAY);
@@ -550,6 +552,7 @@ static void send_relay(hsock_t sock, uint64_t dest_id, const void *data, size_t 
 
 static void send_raw_udp(hsock_t sock, const struct sockaddr_in *dest, const void *data, size_t len)
 {
+    if (g_lan_off) return;
     if (g_have_bt && dest->sin_addr.s_addr == g_link.sin_addr.s_addr && dest->sin_port == g_link.sin_port) {
         re5_bt_send(data, len);
         return;
@@ -564,6 +567,7 @@ static void send_raw_udp(hsock_t sock, const struct sockaddr_in *dest, const voi
 
 static void send_broadcast(const void *data, size_t len)
 {
+    if (g_lan_off) return;
     if (g_have_srv) send_relay(g_p2p_sock, 0, data, len);   /* beacon/PING para o servidor guardar e responder */
     if (g_have_bt) re5_bt_send(data, len);                  /* e para o outro aparelho, pelo Bluetooth */
     if (g_relay_only) return;
@@ -1588,7 +1592,7 @@ static void lan_worker(void *arg)
         if (now - last_beacon_ms >= KEEPALIVE_MS) {
             broadcast_beacon();
             send_keepalives(now);
-            if (g_have_srv) {
+            if (g_have_srv && !g_lan_off) {
                 lan_hdr hello;
                 fill_hdr(&hello, PKT_SRV_HELLO);
                 sendto(g_p2p_sock, (const char *)&hello, (int)sizeof hello, 0, (const struct sockaddr *)&g_srv, sizeof g_srv);
@@ -1897,6 +1901,7 @@ static void load_identity(uint16_t base_p2p)
             g_link.sin_family = AF_INET;
             g_link.sin_addr.s_addr = inet_addr("127.255.255.254");
             g_link.sin_port = htons(1);
+            { const char *bto = getenv("RE5_BT_OFF"); if (bto && *bto && *bto != '0') g_bt_text[0] = 0; }   /* launcher: Bluetooth desligado */
             if (g_bt_text[0] && re5_bt_start(g_bt_text) == 0) {
                 g_have_bt = 1;
                 RE5_INFO("steam_lan", "Enlace Bluetooth: %s", g_bt_text);
@@ -1941,6 +1946,7 @@ static void load_identity(uint16_t base_p2p)
 int steam_lan_init(void)
 {
     if (g_initialized) return 0;
+    {   const char *off = getenv("RE5_LAN_OFF"); g_lan_off = off && *off && *off != '0'; if (g_lan_off) RE5_INFO("steam_lan", "Multiplayer LAN desligado nas configurações (RE5_LAN_OFF): sem tráfego de saída"); }
     lan_mu_ready();
 
 #if defined(_WIN32)
