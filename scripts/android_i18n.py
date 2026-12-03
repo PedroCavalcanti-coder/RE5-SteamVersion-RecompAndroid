@@ -1129,6 +1129,11 @@ T = {
 "Remover este mod: ": ("Remove this mod: ", "Quitar este mod: ", "移除此模组：", "Удалить этот мод: ", "このMODを削除："),
 "Os arquivos originais que ele trocou voltam para o jogo.": ("The original files it replaced go back into the game.", "Los archivos originales que cambió vuelven al juego.", "它替换的原始文件将还原到游戏中。", "Оригинальные файлы, которые он заменил, вернутся в игру.", "置き換えた元のファイルはゲームに戻ります。"),
 "Mod adicionado. Ligue a chave para usar.": ("Mod added. Turn the switch on to use it.", "Mod añadido. Activa el interruptor para usarlo.", "模组已添加。打开开关即可使用。", "Мод добавлен. Включите переключатель, чтобы использовать.", "MODを追加しました。スイッチをオンにすると使えます。"),
+"CONFIGURAÇÕES": ("SETTINGS", "AJUSTES", "设置", "НАСТРОЙКИ", "設定"),
+"Créditos": ("Credits", "Créditos", "致谢", "Авторы", "クレジット"),
+"Projeto": ("Project", "Proyecto", "项目", "Проект", "プロジェクト"),
+"Abrir o GitHub": ("Open GitHub", "Abrir GitHub", "打开 GitHub", "Открыть GitHub", "GitHubを開く"),
+"Licenças": ("Licenses", "Licencias", "许可证", "Лицензии", "ライセンス"),
 }
 
 LANGS = ["en", "es", "zh", "ru", "ja"]

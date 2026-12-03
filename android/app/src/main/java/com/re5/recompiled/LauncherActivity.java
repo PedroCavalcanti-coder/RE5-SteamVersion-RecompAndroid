@@ -611,8 +611,7 @@ public final class LauncherActivity extends Activity {
         hero.addView(heroText, match());
 
         // Engrenagem = menu com todas as configurações; ao lado, idioma.
-        hero.addView(roundButton("⚙", 22, v -> openSettings(SettingsActivity.TAB_MENU)), roundLp(land ? 20 : 38, 18));
-        hero.addView(roundButton("🌐", 20, v -> chooseLanguage()), roundLp(land ? 20 : 38, 72));
+        hero.addView(settingsButton(), settingsLp(land ? 20 : 38));
 
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
@@ -663,27 +662,6 @@ public final class LauncherActivity extends Activity {
         installRarButton = button("", RED, TEXT, v -> startExtraction(null, GameStorage.downloadedRar().getAbsolutePath()));
         inst.addView(installRarButton, buttonLp());
         inst.addView(button(L.t("Escolher arquivo…"), SURFACE_2, TEXT, v -> openArchivePicker()), buttonLp());
-
-        // Atalhos, como nos emuladores: cada um abre a categoria certa do menu de configurações.
-        LinearLayout tiles = card(body);
-        tiles.addView(cardTitle(L.t("Ajustes"), TEXT));
-        String[][] t = {
-                {"🎨", L.t("Gráficos")}, {"🕹", L.t("Controles")}, {"🌐", L.t("Multiplayer")},
-                {"🧩", "Mods"}, {"⚡", L.t("Processador")}, {"💾", "Saves"}};
-        int[] tabOf = {SettingsActivity.TAB_GRAPHICS, SettingsActivity.TAB_CONTROLS, SettingsActivity.TAB_NET,
-                SettingsActivity.TAB_MODS, SettingsActivity.TAB_PERF, SettingsActivity.TAB_SAVES};
-        for (int r = 0; r < 2; r++) {
-            LinearLayout line = new LinearLayout(this);
-            line.setOrientation(LinearLayout.HORIZONTAL);
-            for (int c = 0; c < 3; c++) {
-                int i = r * 3 + c;
-                line.addView(tile(t[i][0], t[i][1], () -> openSettings(tabOf[i])), weightLp());
-            }
-            LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(84));
-            lLp.topMargin = dp(8);
-            tiles.addView(line, lLp);
-        }
-        tiles.addView(button(L.t("Todas as configurações"), SURFACE_2, TEXT, v -> openSettings(SettingsActivity.TAB_MENU)), buttonLp());
 
         // Arquivos do jogo
         LinearLayout info = card(body);
@@ -782,6 +760,28 @@ public final class LauncherActivity extends Activity {
         b.setBackground(bg);
         b.setOnClickListener(l);
         return b;
+    }
+
+    /** Botão "CONFIGURAÇÕES" da capa: um rótulo claro em vez de um ícone solto. */
+    private TextView settingsButton() {
+        TextView b = text(L.t("CONFIGURAÇÕES"), 12, Color.WHITE, true);
+        b.setLetterSpacing(0.1f);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(dp(16), dp(10), dp(16), dp(10));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xCC15171B);
+        bg.setCornerRadius(dp(22));
+        bg.setStroke(dp(1), RED);
+        b.setBackground(bg);
+        b.setClickable(true);
+        b.setOnClickListener(v -> openSettings(SettingsActivity.TAB_MENU));
+        return b;
+    }
+
+    private FrameLayout.LayoutParams settingsLp(int topDp) {
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
+        lp.setMargins(0, dp(topDp), dp(18), 0);
+        return lp;
     }
 
     private FrameLayout.LayoutParams roundLp(int topDp, int endDp) {
@@ -1091,30 +1091,22 @@ public final class LauncherActivity extends Activity {
     }
 
     /** Créditos: o pacote de tradução e dublagem em português e os projetos abertos usados pelo app. */
+    private static final String GITHUB = "https://github.com/PedroCavalcanti-coder/RE5-SteamVersion-RecompAndroid";
+
     private void showCredits() {
-        String msg = L.t("Tradução e dublagem em português do Brasil") + "\n"
-                + L.t("Pacote \"Tradução e Dublagem do Resident Evil 5 Gold Edition\". Obrigado a toda a equipe que traduziu os ")
-                + L.t("textos e dublou as vozes: sem esse trabalho de fãs o jogo não estaria em português aqui.") + "\n\n"
-                + L.t("Créditos Central de Traduções") + "\n"
-                + "• " + L.t("Administração") + ": MJay" + L.t(" e ") + "WannaNowProductions\n"
-                + "• " + L.t("Tradução e revisão") + ": MJay\n"
-                + "• " + L.t("Dublagem") + ": " + L.t("vozes originais dubladas por IA") + "\n"
-                + "• " + L.t("Edição gráfica") + ": MJay" + L.t(" e ") + "TyAgO-ExTrEmE\n"
-                + "• " + L.t("Testes no jogo") + ": MJay, TyAgO-ExTrEmE" + L.t(" e ") + "WannaNowProductions\n"
-                + "• " + L.t("Ferramentas") + ": MJay, ElevenLabs" + L.t(" e ") + "Rask\n"
-                + "• " + L.t("Instalador") + ": Brtraducoes (RevolutionJTG)" + L.t(" e ") + "TyAgO-ExTrEmE\n\n"
-                + L.t("Como usar") + "\n"
-                + L.t("Cada pasta em mods/ aparece no card Mods, com uma chave. ptbr-texto traz textos, menus e vídeos; ")
-                + L.t("ptbr-dublagem traz as vozes. Ligue as duas para ter tudo em português. Os outros idiomas não são alterados.")
-                + "\n\n"
+        String msg = L.t("Projeto") + "\n" + GITHUB + "\n\n"
                 + L.t("Projetos abertos") + "\n"
                 + "DXVK, SDL2, FAudio, FFmpeg, Dear ImGui, sse2neon, libadrenotools.\n\n"
                 + L.t("Resident Evil 5 é obra e marca da Capcom. Este app é um projeto de fãs, sem ligação com a Capcom, e não ")
                 + L.t("traz arquivos do jogo.");
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle(L.t("Agradecimentos"))
+                .setTitle(L.t("Créditos"))
                 .setMessage(msg)
-                .setPositiveButton("OK", null)
+                .setPositiveButton(L.t("Abrir o GitHub"), (d, w) -> {
+                    try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(GITHUB))); }
+                    catch (RuntimeException e) { Toast.makeText(this, GITHUB, Toast.LENGTH_LONG).show(); }
+                })
+                .setNegativeButton("OK", null)
                 .setNeutralButton(L.t("Licenças"), (d, w) -> showLicenses())
                 .show();
     }

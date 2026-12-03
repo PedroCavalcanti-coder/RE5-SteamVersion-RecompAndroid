@@ -53,7 +53,6 @@ public final class SettingsActivity extends Activity {
             TAB_MODS = 6, TAB_SAVES = 7, TAB_LANG = 8;
     /** Nome (em português; L.t na hora de mostrar) e ícone de cada aba, indexados pelo TAB_*. */
     private static final String[] TAB_NAME = {"Gráficos", "Controles", "HUD", "Processador", "Multiplayer", "Avançado", "Mods", "Saves", "Idioma"};
-    private static final String[] TAB_ICON = {"🎨", "🕹", "📊", "⚡", "🌐", "🛠", "🧩", "💾", "🔤"};
     /** Ordem no menu. */
     /** Página inicial do menu (só na vertical): a lista de todas as categorias. */
     static final int TAB_MENU = -1;
@@ -173,7 +172,7 @@ public final class SettingsActivity extends Activity {
     private void showTab(int t) {
         if (landscape && t == TAB_MENU) t = TAB_GRAPHICS;   // na horizontal a lista fica sempre à esquerda
         tab = t;
-        if (tabScroller != null) tabScroller.setVisibility(!landscape && t == TAB_MENU ? View.GONE : View.VISIBLE);
+        if (tabScroller != null) tabScroller.setVisibility(View.GONE)   /* na vertical o menu já é a navegação */;
         tabBar.removeAllViews();
         for (int id : TAB_ORDER) {
             final int idx = id;
@@ -182,7 +181,7 @@ public final class SettingsActivity extends Activity {
             LinearLayout.LayoutParams lp;
             GradientDrawable d = new GradientDrawable();
             if (landscape) {
-                chip = text(TAB_ICON[id] + "   " + L.t(TAB_NAME[id]), 15, sel ? Color.WHITE : TEXT_DIM, sel);
+                chip = text(L.t(TAB_NAME[id]), 15, sel ? Color.WHITE : TEXT_DIM, sel);
                 chip.setPadding(dp(14), dp(12), dp(14), dp(12));
                 d.setCornerRadius(dp(12));
                 d.setColor(sel ? RED : 0x00000000);
@@ -225,7 +224,7 @@ public final class SettingsActivity extends Activity {
     private void buildMenu() {
         section(L.t("Configurações"));
         for (int id : TAB_ORDER) {
-            LinearLayout c = card(TAB_ICON[id] + "   " + L.t(TAB_NAME[id]), L.t(TAB_DESC[id]));
+            LinearLayout c = card(L.t(TAB_NAME[id]), L.t(TAB_DESC[id]));
             c.addView(text("›", 22, TEXT_DIM, false));
             final int idx = id;
             c.setOnClickListener(v -> showTab(idx));
