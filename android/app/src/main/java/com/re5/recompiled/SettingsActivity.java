@@ -783,6 +783,8 @@ public final class SettingsActivity extends Activity {
         LinearLayout c = card(title, desc);
         c.setOrientation(LinearLayout.VERTICAL);
         c.setGravity(Gravity.START);
+        // O bloco do título nasceu com largura 0 e peso 1 (cartão horizontal); no vertical isso escondia o texto e esticava o cartão.
+        c.getChildAt(0).setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         TextView value = text("", 13, TEXT, true);
         SeekBar sb = new SeekBar(this);
         sb.setMax(max - min);
