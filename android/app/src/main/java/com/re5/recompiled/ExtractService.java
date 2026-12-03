@@ -12,8 +12,10 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.os.SystemClock;
 
 import java.io.File;
+import java.util.Locale;
 
 /**
  * Extração do jogo num serviço em primeiro plano: antes rodava numa thread solta do launcher e o
@@ -26,12 +28,16 @@ public class ExtractService extends Service {
     private static final int NOTIF_ID = 5;
     private static final String EXTRA_URI = "uri", EXTRA_PATH = "path";
 
-    /** Estado lido pelo launcher (thread de UI) a cada 500 ms. */
+    /**
+     * Estado lido pelo launcher (thread de UI) a cada 500 ms. Vive no processo, então reabrir o app
+     * durante a extração mostra o progresso de onde está (o serviço não depende da activity).
+     */
     public static final class State {
         public volatile boolean running, finished, reported;
-        public volatile String detail = "", error;
+        public volatile String detail = "", error, title = "";
         public volatile long files;
-        public volatile int permille = -1;   // -1 = indeterminado
+        /** Bytes, porcentagem, velocidade e tempo restante (um retrato só, lido sem trava). */
+        public volatile ExtractProgress.Snap snap = ExtractProgress.Snap.NONE;
         public volatile Uri uri;
     }
 
@@ -39,6 +45,8 @@ public class ExtractService extends Service {
 
     private PowerManager.WakeLock wake;
     private long lastNotify;
+    private final ExtractProgress.Rate rate = new ExtractProgress.Rate();
+    private volatile boolean bytesInPhase;   // a fase informa bytes (senão cai na porcentagem do onProgress)
 
     public static boolean start(Context ctx, Uri uri, String directPath) {
         if (state.running) return false;
@@ -47,13 +55,20 @@ public class ExtractService extends Service {
         state.reported = false;
         state.error = null;
         state.detail = "";
+        state.title = "";
         state.files = 0;
-        state.permille = -1;
+        state.snap = ExtractProgress.Snap.NONE;
         state.uri = uri;
         Intent i = new Intent(ctx, ExtractService.class);
         if (uri != null) i.putExtra(EXTRA_URI, uri.toString());
         if (directPath != null) i.putExtra(EXTRA_PATH, directPath);
-        ctx.startForegroundService(i);
+        try {
+            ctx.startForegroundService(i);
+        } catch (RuntimeException e) {   // ex.: sistema nega serviço em primeiro plano com o app em segundo plano
+            state.running = false;
+            state.error = e.getMessage();
+            return false;
+        }
         return true;
     }
 
@@ -68,7 +83,7 @@ public class ExtractService extends Service {
         if (nm != null && nm.getNotificationChannel(CHANNEL) == null)
             nm.createNotificationChannel(new NotificationChannel(CHANNEL, L.t("Extração do jogo"),
                     NotificationManager.IMPORTANCE_LOW));
-        Notification n = notification(L.t("Preparando…"), -1);
+        Notification n = notification(null, L.t("Preparando…"), ExtractProgress.Snap.NONE);
         if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         else startForeground(NOTIF_ID, n);
 
@@ -90,12 +105,26 @@ public class ExtractService extends Service {
             public void onProgress(String currentFile, long processedCount, int permille) {
                 state.files = processedCount;
                 state.detail = currentFile;
-                if (permille >= 0) state.permille = permille;
-                long now = System.currentTimeMillis();
-                if (now - lastNotify > 1000) {
-                    lastNotify = now;
-                    if (nm != null) nm.notify(NOTIF_ID, notification(currentFile, state.permille));
+                if (!bytesInPhase && permille >= 0) {   // fase sem bytes: só a porcentagem
+                    ExtractProgress.Snap s = state.snap;
+                    state.snap = new ExtractProgress.Snap(s.done, s.total, permille, 0, -1);
                 }
+                notifyThrottled(nm, currentFile);
+            }
+
+            @Override
+            public void onBytes(long done, long total) {
+                bytesInPhase = true;
+                state.snap = rate.update(SystemClock.elapsedRealtime(), done, total);
+                notifyThrottled(nm, state.detail);
+            }
+
+            @Override
+            public void onPhase(String title) {
+                state.title = title;
+                bytesInPhase = false;
+                rate.reset();
+                state.snap = ExtractProgress.Snap.NONE;
             }
 
             @Override
@@ -109,6 +138,14 @@ public class ExtractService extends Service {
             }
         });
         return START_NOT_STICKY;
+    }
+
+    /** Notificação no máximo 1x/s (cada notify() é uma chamada ao sistema), com a mesma linha da tela. */
+    private void notifyThrottled(NotificationManager nm, String file) {
+        long now = SystemClock.elapsedRealtime();
+        if (nm == null || now - lastNotify < 1000) return;
+        lastNotify = now;
+        nm.notify(NOTIF_ID, notification(state.title, file, state.snap));
     }
 
     private void finish(String error) {
@@ -135,15 +172,19 @@ public class ExtractService extends Service {
         return PendingIntent.getActivity(this, 0, i, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
     }
 
-    private Notification notification(String text, int permille) {
+    private Notification notification(String phase, String file, ExtractProgress.Snap snap) {
+        String line = ExtractProgress.summary(snap, Locale.getDefault(), L.t("restantes"));
+        String title = phase != null && !phase.isEmpty() ? phase : L.t("Extraindo arquivos do jogo…");
         Notification.Builder b = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(android.R.drawable.stat_sys_download)
-                .setContentTitle(L.t("Extraindo arquivos do jogo…"))
-                .setContentText(text)
+                .setContentTitle(snap.determinate() ? title + " " + ExtractProgress.percent(snap.permille, Locale.getDefault()) : title)
+                .setContentText(line.isEmpty() ? file : line)
+                .setStyle(new Notification.BigTextStyle().bigText(line.isEmpty() ? file : line + (file == null || file.isEmpty() ? "" : "\n" + file)))
                 .setOnlyAlertOnce(true)
                 .setOngoing(true)
+                .setShowWhen(false)
                 .setContentIntent(openLauncher());
-        if (permille >= 0) b.setProgress(1000, permille, false);
+        if (snap.determinate()) b.setProgress(1000, snap.permille, false);
         else b.setProgress(0, 0, true);
         return b.build();
     }

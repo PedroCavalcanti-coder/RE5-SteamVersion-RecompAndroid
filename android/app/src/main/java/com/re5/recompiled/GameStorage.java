@@ -104,6 +104,8 @@ public final class GameStorage {
     /** O APK não leva nenhum arquivo do jogo: o re5dx9.clean.exe vem da pasta do jogo do usuário,
      *  preparado por ele. null se está lá e é a build certa; senão, a mensagem para o usuário. */
     public static String checkCleanExe(File dir) {
+        PackManager.Pack pack = PackManager.read(dir);
+        if (pack != null) return PackManager.check(dir, pack);   // pacote do PC: vale o exe de que ele foi gerado
         File exe = new File(dir, CLEAN_EXE_NAME);
         if (!exe.isFile())
             return L.t("Falta o re5dx9.clean.exe na pasta do jogo. Este app não traz arquivos do jogo: coloque o seu ")

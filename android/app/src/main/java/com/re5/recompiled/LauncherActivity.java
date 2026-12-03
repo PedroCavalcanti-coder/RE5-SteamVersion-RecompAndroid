@@ -57,6 +57,7 @@ import java.util.Locale;
 public final class LauncherActivity extends Activity {
     private static final int REQUEST_ARCHIVE_PICK = 1001;
     private static final int REQUEST_STORAGE_PERMISSION = 1002;
+    private static final int REQUEST_NOTIFICATIONS = 1003;
 
     private static final int BG = 0xFF0A0B0D;
     private static final int SURFACE = 0xFF15171B;
@@ -72,10 +73,11 @@ public final class LauncherActivity extends Activity {
 
     private TextView statusChip;
     private TextView rowState, rowSize, rowWhere, rowDevice;
-    private TextView rowLanProfile, rowLanHosts, rowLanIp;
+    private TextView summaryView;
     private View migrateCard, installCard, permCard, rarCleanCard, progressCard, filesActions;
     private TextView migrateText, installRarButton, rarCleanText, progressTitle, progressDetail;
     private ProgressBar progressBar;
+    private TextView progressPercent;
     private TextView playButton;
     private GradientDrawable playBackground;
 
@@ -91,10 +93,27 @@ public final class LauncherActivity extends Activity {
         setContentView(buildScreen());
     }
 
+    /** Girou a tela: refaz o layout (duas colunas na horizontal, uma só na vertical) e reaplica o estado. */
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration cfg) {
+        super.onConfigurationChanged(cfg);
+        setContentView(buildScreen());
+        refresh();
+        watchExtraction();
+    }
+
+    @Override
+    protected void onPause() {
+        main.removeCallbacks(extractPoll);   // tela fora de vista: sem timer; o serviço segue e o onResume religa
+        super.onPause();
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
         refresh();
+        watchExtraction();
+        if (SaveSync.externalDir(this) != null) new Thread(() -> SaveSync.push(this), "re5-save-push").start();   // o jogo pode ter gravado
         String launchedAt = GameSession.consumeLaunch(this);
         if (launchedAt != null) reportLastRun(launchedAt);
     }
@@ -123,7 +142,7 @@ public final class LauncherActivity extends Activity {
                 + " " + Build.MODEL + L.t(" · Android ") + Build.VERSION.RELEASE + " · " + vulkanVersion());
         filesActions.setVisibility(GameStorage.hasData(dir) ? View.VISIBLE : View.GONE);
         updateSize(dir);
-        refreshLan();
+        updateSummary();
 
         migrateCard.setVisibility(legacyData && !busy ? View.VISIBLE : View.GONE);
         if (legacyData) {
@@ -183,6 +202,7 @@ public final class LauncherActivity extends Activity {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             progressTitle.setText(title);
             progressDetail.setText("");
+            progressPercent.setText("");
             progressBar.setIndeterminate(true);
         } else {
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -194,15 +214,36 @@ public final class LauncherActivity extends Activity {
     // ------------------------------------------------------------------ ações
 
     private void launchGame() {
+        if (ModInstaller.busy()) {
+            Toast.makeText(this, L.t("Espere: os arquivos dos mods ainda estão sendo passados."), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (ModInstaller.pending(this)) {   // mod ligado que ainda não está no jogo: passa antes de abrir, com a barra
+            ModProgressDialog pd = new ModProgressDialog(this, L.t("Passando os arquivos do mod para o jogo…"));
+            ModInstaller.apply(this, new ModInstaller.Callback() {
+                @Override public void onProgress(String title, int permille, String file) { pd.update(title, permille, file); }
+                @Override public void onDone(String error) {
+                    pd.dismiss();
+                    main.post(() -> {
+                        if (error != null) Toast.makeText(LauncherActivity.this, error, Toast.LENGTH_LONG).show();
+                        else launchGame();
+                    });
+                }
+            });
+            return;
+        }
         File dir = GameStorage.gameDir(this);
         new Thread(() -> {   /* extração opcional do asset de teste + hash de 16 MB fora da thread de UI */
+            SaveSync.pull(this);   // pasta externa de saves (se escolhida): traz o que for mais novo antes de jogar
             GameStorage.provisionCleanFromAssets(this, dir);
             String err = GameStorage.checkCleanExe(dir);
+            if (err == null) err = PackManager.prepare(this, dir);   // copia o libre5.so do pacote do PC para a área interna
+            final String fErr = err;
             main.post(() -> {
-                if (err == null) startGame(dir);
+                if (fErr == null) startGame(dir);
                 else new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                         .setTitle(L.t("Executável do jogo"))
-                        .setMessage(err)
+                        .setMessage(fErr)
                         .setPositiveButton(L.t("Fechar"), null)
                         .show();
             });
@@ -284,10 +325,47 @@ public final class LauncherActivity extends Activity {
     }
 
     private void showProgress(String file, long done, long total) {
+        int pm = total > 0 ? (int) Math.min(1000, done * 1000 / total) : 0;
         progressBar.setIndeterminate(false);
         progressBar.setMax(1000);
-        progressBar.setProgress(total > 0 ? (int) (done * 1000 / total) : 0);
-        progressDetail.setText(GameStorage.formatSize(done) + L.t(" de ") + GameStorage.formatSize(total) + "\n" + file);
+        progressBar.setProgress(pm, true);
+        setIfChanged(progressPercent, total > 0 ? ExtractProgress.percent(pm, Locale.getDefault()) : "");
+        setIfChanged(progressDetail, GameStorage.formatSize(done) + L.t(" de ") + GameStorage.formatSize(total) + "\n" + file);
+    }
+
+    private static void setIfChanged(TextView v, CharSequence t) {
+        if (!t.toString().contentEquals(v.getText())) v.setText(t);   // evita relayout à toa a cada tique
+    }
+
+    /** Mostra o retrato do serviço: barra, %, "1,2 / 14,5 GB", velocidade, tempo restante e arquivo atual. */
+    private void showExtraction(ExtractService.State st) {
+        ExtractProgress.Snap sn = st.snap;
+        Locale loc = Locale.getDefault();
+        if (sn.determinate()) {
+            if (progressBar.isIndeterminate()) progressBar.setIndeterminate(false);
+            progressBar.setMax(1000);
+            progressBar.setProgress(sn.permille, true);
+        } else if (!progressBar.isIndeterminate()) {
+            progressBar.setIndeterminate(true);
+        }
+        setIfChanged(progressPercent, ExtractProgress.percent(sn.permille, loc));
+        if (st.title != null && !st.title.isEmpty()) setIfChanged(progressTitle, st.title);
+
+        StringBuilder d = new StringBuilder();
+        if (sn.done >= 0) d.append(ExtractProgress.sizes(sn.done, sn.total, loc));
+        if (sn.total > 0) {
+            String sp = ExtractProgress.speed(sn.bytesPerSec, loc), eta = ExtractProgress.eta(sn.etaSec);
+            d.append('\n');
+            if (sp.isEmpty() || eta.isEmpty()) d.append(L.t("calculando velocidade…"));
+            else d.append(sp).append(" · ").append(eta).append(' ').append(L.t("restantes"));
+        }
+        String file = st.detail == null ? "" : st.detail;
+        if (st.files > 0 || !file.isEmpty()) {
+            d.append('\n');
+            if (st.files > 0) d.append(st.files).append(' ').append(L.t("arquivos")).append(file.isEmpty() ? "" : " · ");
+            d.append(file);
+        }
+        setIfChanged(progressDetail, d);
     }
 
     private void openArchivePicker() {
@@ -301,47 +379,68 @@ public final class LauncherActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQUEST_ARCHIVE_PICK && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            try {   // o serviço lê o arquivo mesmo depois que esta activity some
+                getContentResolver().takePersistableUriPermission(data.getData(), Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (SecurityException ignored) {
+            }
             startExtraction(data.getData(), null);
-        }
-        if (requestCode == REQUEST_SETTINGS && resultCode == RESULT_OK && data != null
-                && data.getBooleanExtra(SettingsActivity.RESULT_OPEN_LAN, false)) {
-            showLanDialog();
         }
     }
 
     private void startExtraction(Uri uri, String directPath) {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFICATIONS);
+        if (!ExtractService.start(this, uri, directPath)) {
+            String err = ExtractService.state.error;
+            if (ExtractService.state.running || err == null)
+                Toast.makeText(this, L.t("A extração já está em andamento."), Toast.LENGTH_SHORT).show();
+            else
+                alert(L.t("Erro na extração"), err);
+        }
+        watchExtraction();
+    }
+
+    /** Mostra o progresso do ExtractService (que segue com o app fora da tela) e o resultado uma vez. */
+    private final Runnable extractPoll = new Runnable() {
+        @Override
+        public void run() {
+            ExtractService.State st = ExtractService.state;
+            if (st.running) {
+                if (!busy) setBusy(true, L.t("Extraindo arquivos do jogo…"));
+                showExtraction(st);
+                main.postDelayed(this, 400);
+                return;
+            }
+            if (st.finished && !st.reported) {
+                st.reported = true;
+                onExtractionDone(st.uri, st.error);
+            } else if (busy && !st.running) {
+                setBusy(false, null);
+            }
+        }
+    };
+
+    private void watchExtraction() {
+        main.removeCallbacks(extractPoll);
+        ExtractService.State st = ExtractService.state;
+        if (st.running || (st.finished && !st.reported)) main.post(extractPoll);
+    }
+
+    private void onExtractionDone(Uri uri, String error) {
+        gameSize = -1;
+        setBusy(false, null);
         File target = GameStorage.gameDir(this);
-        setBusy(true, L.t("Extraindo arquivos do jogo…"));
-        new ArchiveExtractor().extractArchive(this, uri, directPath, target, new ArchiveExtractor.Callback() {
-            @Override
-            public void onProgress(String currentFile, long processedCount, int percent) {
-                main.post(() -> progressDetail.setText(processedCount + L.t(" arquivos\n") + currentFile));
-            }
-
-            @Override
-            public void onSuccess(int totalFiles, long totalBytes) {
-                main.post(() -> {
-                    gameSize = -1;
-                    setBusy(false, null);
-                    if (GameStorage.isInstalled(target)) {
-                        Toast.makeText(LauncherActivity.this, L.t("Jogo instalado."), Toast.LENGTH_LONG).show();
-                        if (uri != null) offerDeleteArchive(uri);
-                    } else {
-                        alert(L.t("Arquivo incompleto"), L.t("A extração terminou, mas não encontrei ")
-                                + GameStorage.DATA_DIR_NAME + "/ e " + GameStorage.EXE_NAME
-                                + L.t(" na pasta do jogo. O arquivo tem a pasta do jogo completa?"));
-                    }
-                });
-            }
-
-            @Override
-            public void onError(String error) {
-                main.post(() -> {
-                    setBusy(false, null);
-                    alert(L.t("Erro na extração"), error);
-                });
-            }
-        });
+        if (error != null) {
+            alert(L.t("Erro na extração"), error + L.t("\n\nToque em extrair de novo: o que já foi extraído é aproveitado."));
+        } else if (GameStorage.isInstalled(target)) {
+            Toast.makeText(this, L.t("Jogo instalado."), Toast.LENGTH_LONG).show();
+            if (uri != null) offerDeleteArchive(uri);
+        } else {
+            alert(L.t("Arquivo incompleto"), L.t("A extração terminou, mas não encontrei ")
+                    + GameStorage.DATA_DIR_NAME + "/ e " + GameStorage.EXE_NAME
+                    + L.t(" na pasta do jogo. O arquivo tem a pasta do jogo completa?"));
+        }
     }
 
     private void offerDeleteArchive(Uri uri) {
@@ -458,14 +557,17 @@ public final class LauncherActivity extends Activity {
     // ------------------------------------------------------------------ layout
 
     private View buildScreen() {
+        final boolean land = getResources().getConfiguration().orientation
+                == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(BG);
 
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        scroll.addView(col);
+        // JOGAR: no vertical fica fixo embaixo; na horizontal vai no painel da capa.
+        playButton = button(L.t("JOGAR"), RED, Color.WHITE, v -> launchGame());
+        playButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        playButton.setLetterSpacing(0.2f);
+        playBackground = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[]{RED, RED_DARK});
+        playBackground.setCornerRadius(dp(14));
 
         // Capa
         FrameLayout hero = new FrameLayout(this);
@@ -475,17 +577,17 @@ public final class LauncherActivity extends Activity {
         hero.addView(cover, match());
         View shade = new View(this);
         shade.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0x66000000, 0x00000000, 0x990A0B0D, BG}));
+                new int[]{0x66000000, 0x00000000, 0xB30A0B0D, BG}));
         hero.addView(shade, match());
 
         LinearLayout heroText = new LinearLayout(this);
         heroText.setOrientation(LinearLayout.VERTICAL);
         heroText.setGravity(Gravity.BOTTOM);
-        heroText.setPadding(dp(20), 0, dp(20), dp(6));
+        heroText.setPadding(dp(20), 0, dp(20), land ? dp(16) : dp(6));
         TextView kicker = text(L.t("RECOMPILAÇÃO ESTÁTICA · ARM64"), 11, RED, true);
         kicker.setLetterSpacing(0.12f);
         heroText.addView(kicker);
-        TextView title = text("RESIDENT EVIL 5", 34, TEXT, true);
+        TextView title = text("RESIDENT EVIL 5", land ? 30 : 34, TEXT, true);
         title.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
         title.setLetterSpacing(0.02f);
         heroText.addView(title);
@@ -494,54 +596,42 @@ public final class LauncherActivity extends Activity {
         LinearLayout.LayoutParams chipLp = wrap();
         chipLp.topMargin = dp(8);
         heroText.addView(statusChip, chipLp);
-        TextView btnSettings = new TextView(this);
-        btnSettings.setText("⚙");
-        btnSettings.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
-        btnSettings.setGravity(Gravity.CENTER);
-        btnSettings.setTextColor(TEXT);
-        GradientDrawable setBg = new GradientDrawable();
-        setBg.setShape(GradientDrawable.OVAL);
-        setBg.setColor(0xAA15171B);
-        setBg.setStroke(dp(1), 0x66FFFFFF);
-        btnSettings.setBackground(setBg);
-        FrameLayout.LayoutParams setLp = new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP | Gravity.END);
-        setLp.setMargins(0, dp(38), dp(18), 0);
-        btnSettings.setOnClickListener(v -> openSettings(SettingsActivity.TAB_GRAPHICS));
-        hero.addView(btnSettings, setLp);
-        // Idioma: ao lado do ⚙ (EN, ES, PT, ZH, RU, JA; padrão = o do sistema)
-        TextView btnLang = new TextView(this);
-        btnLang.setText("🌐");
-        btnLang.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
-        btnLang.setGravity(Gravity.CENTER);
-        GradientDrawable langBg = new GradientDrawable();
-        langBg.setShape(GradientDrawable.OVAL);
-        langBg.setColor(0xAA15171B);
-        langBg.setStroke(dp(1), 0x66FFFFFF);
-        btnLang.setBackground(langBg);
-        FrameLayout.LayoutParams langLp = new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP | Gravity.END);
-        langLp.setMargins(0, dp(38), dp(72), 0);
-        btnLang.setOnClickListener(v -> chooseLanguage());
-        hero.addView(btnLang, langLp);
+        // Resumo das escolhas atuais (renderizador, controles, rede): o que muda é no menu da engrenagem.
+        summaryView = text("", 12, TEXT_DIM, false);
+        summaryView.setPadding(0, dp(8), 0, 0);
+        heroText.addView(summaryView);
+        if (land) {
+            LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56));
+            plp.topMargin = dp(16);
+            heroText.addView(playButton, plp);
+        }
         hero.addView(heroText, match());
-        col.addView(hero, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(340)));
+
+        // Engrenagem = menu com todas as configurações; ao lado, idioma.
+        hero.addView(settingsButton(), settingsLp(land ? 20 : 38));
 
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(dp(16), dp(10), dp(16), dp(16));
-        col.addView(body);
 
         // Progresso (mover/extrair/apagar)
         LinearLayout prog = card(body);
         progressCard = prog;
         progressTitle = text("", 14, TEXT, true);
         prog.addView(progressTitle);
+        progressPercent = text("", 30, TEXT, true);
+        progressPercent.setPadding(0, dp(6), 0, 0);
+        prog.addView(progressPercent);
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(1000);
         progressBar.setProgressTintList(android.content.res.ColorStateList.valueOf(RED));
+        progressBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(0xFF3A3E46));   // trilho: antes cinza do tema, igual a "parada"
+        progressBar.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(RED));
         LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8));
         pbLp.setMargins(0, dp(10), 0, dp(8));
         prog.addView(progressBar, pbLp);
         progressDetail = text("", 12, TEXT_DIM, false);
-        progressDetail.setMaxLines(2);
+        progressDetail.setMaxLines(4);
         prog.addView(progressDetail);
         prog.setVisibility(View.GONE);
 
@@ -569,41 +659,6 @@ public final class LauncherActivity extends Activity {
         installRarButton = button("", RED, TEXT, v -> startExtraction(null, GameStorage.downloadedRar().getAbsolutePath()));
         inst.addView(installRarButton, buttonLp());
         inst.addView(button(L.t("Escolher arquivo…"), SURFACE_2, TEXT, v -> openArchivePicker()), buttonLp());
-
-        // Multiplayer: toda a configuração da LAN fica aqui (o jogo não tem tela para isso)
-        LinearLayout mp = card(body);
-        mp.addView(cardTitle(L.t("Multiplayer cooperativo (LAN)"), TEXT));
-        rowLanProfile = infoRow(mp, L.t("Jogador"));
-        rowLanHosts = infoRow(mp, L.t("Procurar em"));
-        rowLanIp = infoRow(mp, L.t("IP deste aparelho"));
-        mp.addView(text(L.t("Os dois aparelhos na mesma rede Wi-Fi (ou um no hotspot do outro). No jogo: Multiplayer > ")
-                + L.t("criar ou entrar na sessão."), 12, TEXT_DIM, false));
-        mp.addView(button(L.t("Editar multiplayer"), SURFACE_2, TEXT, v -> showLanDialog()), buttonLp());
-
-        // Atalhos, como nos emuladores: cada um abre a aba certa das configurações.
-        LinearLayout tiles = card(body);
-        tiles.addView(cardTitle(L.t("Ajustes"), TEXT));
-        String[][] t = {
-                {"🎨", L.t("Gráficos")}, {"🕹", L.t("Controles")}, {"✋", L.t("Editar layout")},
-                {"📊", "HUD"}, {"⚡", L.t("Desempenho")}, {"🌐", L.t("Multiplayer")}};
-        Runnable[] act = {
-                () -> openSettings(SettingsActivity.TAB_GRAPHICS),
-                () -> openSettings(SettingsActivity.TAB_CONTROLS),
-                () -> startActivity(new Intent(this, ControlsEditorActivity.class)),
-                () -> openSettings(SettingsActivity.TAB_HUD),
-                () -> openSettings(SettingsActivity.TAB_PERF),
-                this::showLanDialog};
-        for (int r = 0; r < 2; r++) {
-            LinearLayout line = new LinearLayout(this);
-            line.setOrientation(LinearLayout.HORIZONTAL);
-            for (int c = 0; c < 3; c++) {
-                int i = r * 3 + c;
-                line.addView(tile(t[i][0], t[i][1], act[i]), weightLp());
-            }
-            LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(84));
-            lLp.topMargin = dp(8);
-            tiles.addView(line, lLp);
-        }
 
         // Arquivos do jogo
         LinearLayout info = card(body);
@@ -634,31 +689,112 @@ public final class LauncherActivity extends Activity {
         rowDevice = text("", 13, TEXT_DIM, false);
         dev.addView(rowDevice);
 
-        root.addView(scroll, match());
+        // Agradecimentos e créditos
+        LinearLayout thanks = card(body);
+        thanks.addView(cardTitle(L.t("Agradecimentos"), TEXT));
+        thanks.addView(text(L.t("Obrigado a quem fez a tradução e a dublagem em português e aos projetos abertos que ")
+                + L.t("tornam este app possível."), 13, TEXT_DIM, false));
+        thanks.addView(button(L.t("Ver créditos"), SURFACE_2, TEXT, v -> showCredits()), buttonLp());
 
-        // Botão de jogar fixo embaixo
-        LinearLayout bottom = new LinearLayout(this);
-        bottom.setOrientation(LinearLayout.VERTICAL);
-        bottom.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{0x000A0B0D, BG, BG}));
-        bottom.setPadding(dp(16), dp(22), dp(16), dp(16));
-        playButton = button(L.t("JOGAR"), RED, Color.WHITE, v -> launchGame());
-        playButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
-        playButton.setLetterSpacing(0.2f);
-        playBackground = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[]{RED, RED_DARK});
-        playBackground.setCornerRadius(dp(14));
-        bottom.addView(playButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(58)));
-        FrameLayout.LayoutParams bLp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
-        root.addView(bottom, bLp);
+        if (land) {
+            // Horizontal: capa e JOGAR à esquerda, cartões rolando à direita.
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.addView(hero, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.44f));
+            ScrollView scroll = new ScrollView(this);
+            scroll.setFillViewport(true);
+            scroll.addView(body);
+            row.addView(scroll, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.56f));
+            root.addView(row, match());
+            root.setOnApplyWindowInsetsListener((v, insets) -> {
+                android.graphics.Insets b = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                heroText.setPadding(dp(20) + b.left, 0, dp(20), dp(16) + b.bottom);
+                body.setPadding(dp(16), dp(12) + b.top, dp(16) + b.right, dp(16) + b.bottom);
+                return insets;
+            });
+        } else {
+            ScrollView scroll = new ScrollView(this);
+            scroll.setFillViewport(true);
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            scroll.addView(col);
+            col.addView(hero, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(340)));
+            col.addView(body);
+            root.addView(scroll, match());
 
-        // Borda a borda: a capa passa por baixo da barra de status; o resto respeita as barras.
-        root.setOnApplyWindowInsetsListener((v, insets) -> {
-            int bottomInset = insets.getInsets(WindowInsets.Type.systemBars()).bottom;
-            bottom.setPadding(dp(16), dp(22), dp(16), dp(16) + bottomInset);
-            body.setPadding(dp(16), dp(10), dp(16), dp(110) + bottomInset);
-            return insets;
-        });
+            // Botão de jogar fixo embaixo
+            LinearLayout bottom = new LinearLayout(this);
+            bottom.setOrientation(LinearLayout.VERTICAL);
+            bottom.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{0x000A0B0D, BG, BG}));
+            bottom.setPadding(dp(16), dp(22), dp(16), dp(16));
+            bottom.addView(playButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(58)));
+            FrameLayout.LayoutParams bLp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+            root.addView(bottom, bLp);
+
+            // Borda a borda: a capa passa por baixo da barra de status; o resto respeita as barras.
+            root.setOnApplyWindowInsetsListener((v, insets) -> {
+                int bottomInset = insets.getInsets(WindowInsets.Type.systemBars()).bottom;
+                bottom.setPadding(dp(16), dp(22), dp(16), dp(16) + bottomInset);
+                body.setPadding(dp(16), dp(10), dp(16), dp(110) + bottomInset);
+                return insets;
+            });
+        }
         return root;
+    }
+
+    /** Botão redondo da capa (engrenagem, idioma). */
+    private TextView roundButton(String glyph, int sp, View.OnClickListener l) {
+        TextView b = new TextView(this);
+        b.setText(glyph);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        b.setGravity(Gravity.CENTER);
+        b.setTextColor(TEXT);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(0xAA15171B);
+        bg.setStroke(dp(1), 0x66FFFFFF);
+        b.setBackground(bg);
+        b.setOnClickListener(l);
+        return b;
+    }
+
+    /** Botão "CONFIGURAÇÕES" da capa: um rótulo claro em vez de um ícone solto. */
+    private TextView settingsButton() {
+        TextView b = text(L.t("CONFIGURAÇÕES"), 12, Color.WHITE, true);
+        b.setLetterSpacing(0.1f);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(dp(16), dp(10), dp(16), dp(10));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xCC15171B);
+        bg.setCornerRadius(dp(22));
+        bg.setStroke(dp(1), RED);
+        b.setBackground(bg);
+        b.setClickable(true);
+        b.setOnClickListener(v -> openSettings(SettingsActivity.TAB_MENU));
+        return b;
+    }
+
+    private FrameLayout.LayoutParams settingsLp(int topDp) {
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
+        lp.setMargins(0, dp(topDp), dp(18), 0);
+        return lp;
+    }
+
+    private FrameLayout.LayoutParams roundLp(int topDp, int endDp) {
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP | Gravity.END);
+        lp.setMargins(0, dp(topDp), dp(endDp), 0);
+        return lp;
+    }
+
+    /** Linha da capa com o que está ligado: renderizador, controles na tela e multiplayer. */
+    private void updateSummary() {
+        if (summaryView == null) return;
+        android.content.SharedPreferences p = getSharedPreferences(ControlsOptions.PREFS, MODE_PRIVATE);
+        boolean vk2 = "vk2".equals(p.getString("gfx_renderer", ""));
+        String tm = p.getString("touch_mode", "");
+        String ctl = "off".equals(tm) ? L.t("sem controles na tela") : L.t("controles na tela");
+        summaryView.setText((vk2 ? "Vulkan (vk2)" : "DXVK") + " · " + ctl);
     }
 
     private static final int SURFACE_2 = 0xFF22252B;
@@ -761,157 +897,51 @@ public final class LauncherActivity extends Activity {
         return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
     }
 
-    private static class LanConfig {
-        String name = L.t("Jogador");
-        String country = "BR";
-        String hosts = "";
-        long id = 0;
+    /** Créditos: o pacote de tradução e dublagem em português e os projetos abertos usados pelo app. */
+    private static final String GITHUB = "https://github.com/PedroCavalcanti-coder/RE5-SteamVersion-RecompAndroid";
+
+    private void showCredits() {
+        String msg = L.t("Projeto") + "\n" + GITHUB + "\n\n"
+                + L.t("Projetos abertos") + "\n"
+                + "DXVK, SDL2, FAudio, FFmpeg, Dear ImGui, sse2neon, libadrenotools.\n\n"
+                + L.t("Resident Evil 5 é obra e marca da Capcom. Este app é um projeto de fãs, sem ligação com a Capcom, e não ")
+                + L.t("traz arquivos do jogo.");
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(L.t("Créditos"))
+                .setMessage(msg)
+                .setPositiveButton(L.t("Abrir o GitHub"), (d, w) -> {
+                    try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(GITHUB))); }
+                    catch (RuntimeException e) { Toast.makeText(this, GITHUB, Toast.LENGTH_LONG).show(); }
+                })
+                .setNegativeButton("OK", null)
+                .setNeutralButton(L.t("Licenças"), (d, w) -> showLicenses())
+                .show();
     }
 
-    private File lanConfigFile() {
-        return new File(GameStorage.gameDir(this), "user/drive_c/Users/Player/re5_lan.ini");
-    }
-
-    private LanConfig loadLanConfig() {
-        LanConfig cfg = new LanConfig();
-        File f = lanConfigFile();
-        if (f.isFile()) {
-            try (BufferedReader r = new BufferedReader(new FileReader(f))) {
-                String line;
-                while ((line = r.readLine()) != null) {
-                    line = line.trim();
-                    if (line.startsWith("#") || line.startsWith(";") || !line.contains("=")) continue;
-                    int eq = line.indexOf('=');
-                    String key = line.substring(0, eq).trim();
-                    String val = line.substring(eq + 1).trim();
-                    if (key.equalsIgnoreCase("nome") || key.equalsIgnoreCase("name")) cfg.name = val;
-                    else if (key.equalsIgnoreCase("pais") || key.equalsIgnoreCase("country")) cfg.country = val;
-                    else if (key.equalsIgnoreCase("hosts")) cfg.hosts = val;
-                    else if (key.equalsIgnoreCase("id")) {
-                        try { cfg.id = Long.parseLong(val); } catch (NumberFormatException ignored) {}
-                    }
-                }
-            } catch (Exception ignored) {}
+    /** Avisos e textos das licenças dos componentes de terceiros (assets/THIRD_PARTY_NOTICES.txt, gerado por scripts/gen_notices.py). */
+    private void showLicenses() {
+        String text;
+        try (java.io.InputStream in = getAssets().open("THIRD_PARTY_NOTICES.txt")) {
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int r;
+            while ((r = in.read(buf)) != -1) bo.write(buf, 0, r);
+            text = bo.toString("UTF-8");
+        } catch (java.io.IOException e) {
+            text = L.t("Não foi possível abrir os avisos de licença.");
         }
-        return cfg;
-    }
-
-    /* Mesmo formato que o runtime grava (steam_lan.c, write_identity): ele relê no início do jogo. */
-    private void saveLanConfig(String name, String country, String hosts, long existingId) {
-        File f = lanConfigFile();
-        File parent = f.getParentFile();
-        if (parent != null && !parent.exists()) parent.mkdirs();
-
-        long id = existingId >= 100000 && existingId < 1000000 ? existingId : (100000 + (long) (Math.random() * 900000));
-        name = name != null ? name.replace("#", "").trim() : "";
-        if (name.isEmpty()) name = L.t("Jogador");
-        if (name.length() > LAN_NAME_MAX) name = name.substring(0, LAN_NAME_MAX);
-        country = country != null && country.trim().length() >= 2 ? country.trim().substring(0, 2).toUpperCase(Locale.US) : "BR";
-        hosts = hosts != null ? hosts.replace(" ", "").replace(";", ",").trim() : "";
-
-        try (FileWriter w = new FileWriter(f)) {
-            w.write("# Identidade do jogador no multiplayer LAN do RE5.\n"
-                    + "# Tambem editavel no launcher do app (Multiplayer).\n"
-                    + "# nome:  o que os outros jogadores veem (ate " + LAN_NAME_MAX + " caracteres, sem '#').\n"
-                    + "# pais:  codigo de duas letras da bandeira (BR, PT, US...).\n"
-                    + "# hosts: IPs de hosts para procurar direto, separados por virgula (rede sem broadcast).\n"
-                    + "# id:    seu codigo unico na rede; nao copie este arquivo para outro aparelho.\n"
-                    + "#        Apague a linha para gerar um novo.\n");
-            w.write("nome=" + name + "\n");
-            w.write("pais=" + country + "\n");
-            w.write("hosts=" + hosts + "\n");
-            w.write("id=" + id + "\n");
-        } catch (Exception e) {
-            Toast.makeText(this, L.t("Erro ao salvar re5_lan.ini: ") + e.getMessage(), Toast.LENGTH_SHORT).show();
-        }
-    }
-
-    private static final int LAN_NAME_MAX = 24;   // RE5_LAN_MAX_NAME_LEN
-
-    private void refreshLan() {
-        LanConfig lan = loadLanConfig();
-        rowLanProfile.setText(lan.name + (lan.id > 0 ? " #" + lan.id : "") + " · " + lan.country);
-        rowLanHosts.setText(lan.hosts.isEmpty() ? L.t("rede local (automático)") : lan.hosts);
-        String ips = localIpv4();
-        rowLanIp.setText(ips.isEmpty() ? L.t("sem rede") : ips);
-    }
-
-    /** IPv4 das interfaces ativas (Wi-Fi, hotspot): o parceiro digita um destes em "Procurar em". */
-    private static String localIpv4() {
-        StringBuilder sb = new StringBuilder();
-        try {
-            for (java.net.NetworkInterface ni : java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces())) {
-                if (!ni.isUp() || ni.isLoopback()) continue;
-                String n = ni.getName();
-                if (n.startsWith("rmnet") || n.startsWith("ccmni") || n.startsWith("dummy")) continue;   // dados móveis
-                for (java.net.InetAddress a : java.util.Collections.list(ni.getInetAddresses())) {
-                    if (a instanceof java.net.Inet4Address && !a.isLoopbackAddress()) {
-                        if (sb.length() > 0) sb.append(", ");
-                        sb.append(a.getHostAddress());
-                    }
-                }
-            }
-        } catch (Exception ignored) {}
-        return sb.toString();
-    }
-
-    private static boolean validHosts(String hosts) {
-        if (hosts.isEmpty()) return true;
-        for (String h : hosts.split(",")) {
-            if (!h.matches("\\d{1,3}(\\.\\d{1,3}){3}")) return false;
-            for (String p : h.split("\\.")) if (Integer.parseInt(p) > 255) return false;
-        }
-        return true;
-    }
-
-    private void showLanDialog() {
-        LanConfig lan = loadLanConfig();
-        ScrollView scroll = new ScrollView(this);
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(dp(20), dp(16), dp(20), dp(16));
-        scroll.addView(col);
-
-        col.addView(text(L.t("Sua identidade no cooperativo em rede local. Vale na próxima vez que o jogo abrir."), 12, TEXT_DIM, false));
-
-        col.addView(dialogFieldLabel(L.t("Nome do jogador (até ") + LAN_NAME_MAX + L.t(" letras)")));
-        EditText editName = dialogEditText(lan.name);
-        editName.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(LAN_NAME_MAX)});
-        col.addView(editName);
-
-        col.addView(dialogFieldLabel(L.t("País da bandeira (duas letras: BR, PT, US...)")));
-        EditText editCountry = dialogEditText(lan.country);
-        editCountry.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(2),
-                new android.text.InputFilter.AllCaps()});
-        col.addView(editCountry);
-
-        col.addView(dialogFieldLabel(L.t("Procurar sessão nestes IPs (opcional)")));
-        EditText editHosts = dialogEditText(lan.hosts);
-        editHosts.setHint(L.t("Ex.: 192.168.1.100, 192.168.43.1"));
-        col.addView(editHosts);
-        String ips = localIpv4();
-        col.addView(text(L.t("Deixe vazio para achar a sessão sozinho na rede. Use só se a rede bloqueia a busca: ")
-                + L.t("o IP do aparelho que cria a sessão. O deste aparelho: ") + (ips.isEmpty() ? L.t("sem rede") : ips) + ".",
-                12, TEXT_DIM, false));
-
-        AlertDialog dlg = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle(L.t("Multiplayer (LAN)"))
-                .setView(scroll)
-                .setPositiveButton(L.t("Salvar"), null)
-                .setNegativeButton(L.t("Cancelar"), null)
-                .create();
-        dlg.setOnShowListener(d -> dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-            String hosts = editHosts.getText().toString().replace(" ", "").replace(";", ",");
-            if (!validHosts(hosts)) {
-                editHosts.setError(L.t("IPs no formato 192.168.0.10, separados por vírgula"));
-                return;
-            }
-            saveLanConfig(editName.getText().toString(), editCountry.getText().toString(), hosts, lan.id);
-            refreshLan();
-            Toast.makeText(this, L.t("Multiplayer salvo"), Toast.LENGTH_SHORT).show();
-            dlg.dismiss();
-        }));
-        dlg.show();
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(11);
+        tv.setTextIsSelectable(true);
+        tv.setPadding(dp(16), dp(8), dp(16), dp(8));
+        android.widget.ScrollView sv = new android.widget.ScrollView(this);
+        sv.addView(tv);
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(L.t("Licenças"))
+                .setView(sv)
+                .setPositiveButton("OK", null)
+                .show();
     }
 
     private static final int REQUEST_SETTINGS = 1003;

@@ -46,11 +46,20 @@ import java.util.Locale;
 public final class SettingsActivity extends Activity {
 
     public static final String EXTRA_TAB = "tab";
-    public static final String RESULT_OPEN_LAN = "open_lan";
-    private static final int REQ_IMPORT_DRIVER = 4101;
 
-    static final int TAB_GRAPHICS = 0, TAB_CONTROLS = 1, TAB_HUD = 2, TAB_PERF = 3, TAB_NET = 4, TAB_ADV = 5;
-    private static final String[] TABS = {L.t("Gráficos"), L.t("Controles"), "HUD", L.t("Desempenho"), L.t("Rede"), L.t("Avançado")};
+    static final int TAB_GRAPHICS = 0, TAB_CONTROLS = 1, TAB_HUD = 2, TAB_PERF = 3, TAB_NET = 4, TAB_ADV = 5,
+            TAB_MODS = 6, TAB_SAVES = 7, TAB_LANG = 8;
+    /** Nome (em português; L.t na hora de mostrar) e ícone de cada aba, indexados pelo TAB_*. */
+    private static final String[] TAB_NAME = {"Gráficos", "Controles", "HUD", "Processador", "Multiplayer", "Avançado", "Mods", "Saves", "Idioma"};
+    /** Ordem no menu. */
+    /** Página inicial do menu (só na vertical): a lista de todas as categorias. */
+    static final int TAB_MENU = -1;
+    private static final String[] TAB_DESC = {
+            "Renderizador, resolução, qualidade e limite de FPS", "Tipo de controle na tela, opacidade, analógico e layout",
+            "Monitor de desempenho na tela", "Modo paralelo e threads de trabalho", "LAN, Bluetooth, nome e bandeira",
+            "Variáveis do runtime (re5_env.txt) e caches", "Ligar, desligar e ordenar mods", "Pasta externa, exportar, importar e apagar saves",
+            "Idioma do app"};
+    private static final int[] TAB_ORDER = {TAB_GRAPHICS, TAB_CONTROLS, TAB_MODS, TAB_PERF, TAB_HUD, TAB_SAVES, TAB_LANG, TAB_ADV};
 
     private static final int BG = 0xFF0A0B0D, SURFACE = 0xFF15171B, SURFACE_2 = 0xFF22252B, STROKE = 0xFF25282E;
     private static final int TEXT = 0xFFF1F1F1, TEXT_DIM = 0xFF9BA1A8, RED = 0xFFC8102E;
@@ -58,7 +67,9 @@ public final class SettingsActivity extends Activity {
     private SharedPreferences prefs;
     private GameConfigIni ini;
     private LinearLayout tabBar, content;
+    private boolean landscape, fromMenu;
     private int tab;
+    private View tabScroller;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -68,42 +79,81 @@ public final class SettingsActivity extends Activity {
         getWindow().setNavigationBarColor(BG);
         prefs = getSharedPreferences(ControlsOptions.PREFS, MODE_PRIVATE);
         ini = new GameConfigIni(GameStorage.gameDir(this));
-        tab = getIntent().getIntExtra(EXTRA_TAB, TAB_GRAPHICS);
+        tab = getIntent().getIntExtra(EXTRA_TAB, TAB_MENU);
+        fromMenu = tab == TAB_MENU;   // veio da engrenagem: na vertical, voltar leva ao menu
+        buildUi();
+    }
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(BG);
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration cfg) {
+        super.onConfigurationChanged(cfg);
+        buildUi();   // girou a tela: refaz o layout (lista à esquerda na horizontal, abas no alto na vertical)
+    }
 
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(8), dp(10), dp(16), dp(6));
-        TextView back = text("←", 24, TEXT, true);
-        back.setPadding(dp(12), dp(4), dp(16), dp(4));
-        back.setOnClickListener(v -> finish());
-        header.addView(back);
-        header.addView(text(L.t("Configurações"), 22, TEXT, true));
-        root.addView(header);
+    /** Horizontal: lista de categorias à esquerda e opções à direita (como nos emuladores). Vertical: abas no alto. */
+    private void buildUi() {
+        landscape = getResources().getConfiguration().orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
+        tabScroller = null;
 
-        HorizontalScrollView hs = new HorizontalScrollView(this);
-        hs.setHorizontalScrollBarEnabled(false);
-        tabBar = new LinearLayout(this);
-        tabBar.setOrientation(LinearLayout.HORIZONTAL);
-        tabBar.setPadding(dp(12), dp(4), dp(12), dp(10));
-        hs.addView(tabBar);
-        root.addView(hs);
-
-        ScrollView scroll = new ScrollView(this);
         content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(16), dp(4), dp(16), dp(32));
+        ScrollView scroll = new ScrollView(this);
         scroll.addView(content);
-        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        LinearLayout root = new LinearLayout(this);
+        root.setBackgroundColor(BG);
+        if (landscape) {
+            content.setPadding(dp(20), dp(8), dp(28), dp(32));
+            root.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout side = new LinearLayout(this);
+            side.setOrientation(LinearLayout.VERTICAL);
+            side.setBackgroundColor(SURFACE);
+            LinearLayout header = new LinearLayout(this);
+            header.setGravity(Gravity.CENTER_VERTICAL);
+            header.setPadding(dp(8), dp(12), dp(12), dp(8));
+            TextView back = text("←", 24, TEXT, true);
+            back.setPadding(dp(12), dp(4), dp(12), dp(4));
+            back.setOnClickListener(v -> onBackPressed());
+            header.addView(back);
+            header.addView(text(L.t("Configurações"), 19, TEXT, true));
+            side.addView(header);
+            tabBar = new LinearLayout(this);
+            tabBar.setOrientation(LinearLayout.VERTICAL);
+            tabBar.setPadding(dp(10), dp(4), dp(10), dp(16));
+            ScrollView nav = new ScrollView(this);
+            nav.setVerticalScrollBarEnabled(false);
+            nav.addView(tabBar);
+            side.addView(nav, new LinearLayout.LayoutParams(-1, 0, 1f));
+            root.addView(side, new LinearLayout.LayoutParams(dp(250), -1));
+            root.addView(scroll, new LinearLayout.LayoutParams(0, -1, 1f));
+        } else {
+            content.setPadding(dp(16), dp(4), dp(16), dp(32));
+            root.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout header = new LinearLayout(this);
+            header.setOrientation(LinearLayout.HORIZONTAL);
+            header.setGravity(Gravity.CENTER_VERTICAL);
+            header.setPadding(dp(8), dp(10), dp(16), dp(6));
+            TextView back = text("←", 24, TEXT, true);
+            back.setPadding(dp(12), dp(4), dp(16), dp(4));
+            back.setOnClickListener(v -> onBackPressed());
+            header.addView(back);
+            header.addView(text(L.t("Configurações"), 22, TEXT, true));
+            root.addView(header);
+            HorizontalScrollView hs = new HorizontalScrollView(this);
+            hs.setHorizontalScrollBarEnabled(false);
+            tabBar = new LinearLayout(this);
+            tabBar.setOrientation(LinearLayout.HORIZONTAL);
+            tabBar.setPadding(dp(12), dp(4), dp(12), dp(10));
+            hs.addView(tabBar);
+            tabScroller = hs;
+            root.addView(hs);
+            root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1f));
+        }
 
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             if (Build.VERSION.SDK_INT >= 30) {
-                android.graphics.Insets b = insets.getInsets(WindowInsets.Type.systemBars());
-                v.setPadding(0, b.top, 0, b.bottom);
+                android.graphics.Insets b = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                v.setPadding(b.left, b.top, b.right, b.bottom);
             }
             return insets;
         });
@@ -111,35 +161,72 @@ public final class SettingsActivity extends Activity {
         showTab(tab);
     }
 
+    @Override
+    public void onBackPressed() {
+        if (!landscape && fromMenu && tab != TAB_MENU) showTab(TAB_MENU);
+        else super.onBackPressed();
+    }
+
     private void showTab(int t) {
+        if (landscape && t == TAB_MENU) t = TAB_GRAPHICS;   // na horizontal a lista fica sempre à esquerda
         tab = t;
+        if (tabScroller != null) tabScroller.setVisibility(View.GONE)   /* na vertical o menu já é a navegação */;
         tabBar.removeAllViews();
-        for (int i = 0; i < TABS.length; i++) {
-            final int idx = i;
-            TextView chip = text(TABS[i], 14, i == t ? Color.WHITE : TEXT_DIM, true);
-            chip.setPadding(dp(16), dp(8), dp(16), dp(8));
+        for (int id : TAB_ORDER) {
+            final int idx = id;
+            boolean sel = id == t;
+            TextView chip;
+            LinearLayout.LayoutParams lp;
             GradientDrawable d = new GradientDrawable();
-            d.setCornerRadius(dp(20));
-            d.setColor(i == t ? RED : SURFACE);
-            d.setStroke(dp(1), i == t ? RED : STROKE);
+            if (landscape) {
+                chip = text(L.t(TAB_NAME[id]), 15, sel ? Color.WHITE : TEXT_DIM, sel);
+                chip.setPadding(dp(14), dp(12), dp(14), dp(12));
+                d.setCornerRadius(dp(12));
+                d.setColor(sel ? RED : 0x00000000);
+                lp = new LinearLayout.LayoutParams(-1, -2);
+                lp.bottomMargin = dp(4);
+            } else {
+                chip = text(L.t(TAB_NAME[id]), 14, sel ? Color.WHITE : TEXT_DIM, true);
+                chip.setPadding(dp(16), dp(8), dp(16), dp(8));
+                d.setCornerRadius(dp(20));
+                d.setColor(sel ? RED : SURFACE);
+                d.setStroke(dp(1), sel ? RED : STROKE);
+                lp = new LinearLayout.LayoutParams(-2, -2);
+                lp.rightMargin = dp(8);
+            }
             chip.setBackground(d);
             chip.setOnClickListener(v -> showTab(idx));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-            lp.rightMargin = dp(8);
             tabBar.addView(chip, lp);
         }
         content.removeAllViews();
+        if (t == TAB_MENU) {
+            buildMenu();
+            return;
+        }
         switch (t) {
             case TAB_GRAPHICS: buildGraphics(); break;
             case TAB_CONTROLS: buildControls(); break;
             case TAB_HUD: buildHud(); break;
             case TAB_PERF: buildPerf(); break;
-            case TAB_NET: buildNet(); break;
+            case TAB_MODS: buildMods(); break;
+            case TAB_SAVES: buildSaves(); break;
+            case TAB_LANG: buildLanguage(); break;
             default: buildAdvanced(); break;
         }
     }
 
     // ------------------------------------------------------------------ abas
+
+    /** Menu da vertical: uma linha por categoria. */
+    private void buildMenu() {
+        section(L.t("Configurações"));
+        for (int id : TAB_ORDER) {
+            LinearLayout c = card(L.t(TAB_NAME[id]), L.t(TAB_DESC[id]));
+            c.addView(text("›", 22, TEXT_DIM, false));
+            final int idx = id;
+            c.setOnClickListener(v -> showTab(idx));
+        }
+    }
 
     private void buildGraphics() {
         section(L.t("Renderização"));
@@ -157,20 +244,8 @@ public final class SettingsActivity extends Activity {
                 new String[]{"", "fifo", "mailbox", "immediate"}, "gfx_present");
         choicePref(L.t("Quadros em voo (Vulkan próprio)"), L.t("Mais quadros = mais FPS e mais atraso de entrada."),
                 new String[]{L.t("Padrão (3)"), L.t("1 (menor atraso)"), "2", "3"}, new String[]{"", "1", "2", "3"}, "gfx_latency");
-        disabledRow(L.t("FSR 1.0 (AMD FidelityFX)"), L.t("Ampliação com nitidez da resolução interna para a tela. Chega na próxima ")
-                + L.t("versão, no Vulkan próprio."));
         disabledRow(L.t("OpenGL ES 3.x (RE5_GFX=gl)"),
                 L.t("Sem tradutor Direct3D 9 para GLES integrado. Para testar, informe RE5_D3D9_LIB em Avançado → re5_env.txt."));
-        if (isAdreno()) {
-            buildVulkanDriverRow();
-            switchPref(L.t("Modo Turbo GPU (Adreno)"),
-                    L.t("Mantém clocks altos da GPU Adreno (pode aumentar aquecimento)."),
-                    "gfx_adreno_turbo", false);
-        } else {
-            disabledRow(L.t("Driver Vulkan customizado"),
-                    L.t("Drivers AdrenoTools (Turnip) só funcionam em GPU Adreno (Snapdragon). Este aparelho usa ")
-                            + gpuFamily() + L.t(": fica o driver do sistema."));
-        }
 
         section(L.t("Qualidade do jogo (config.ini)"));
         if (!ini.exists()) note(L.t("O config.ini aparece depois que o jogo abrir uma vez; até lá vale o padrão do jogo."));
@@ -197,10 +272,48 @@ public final class SettingsActivity extends Activity {
         switchPref(L.t("Menus por botões"), L.t("Desligado: toque direto no item do menu. Ligado: setas ou analógico + OK/Voltar."),
                 "touch_menu_buttons", false);
         switchPref(L.t("Esconder com controle físico"), L.t("Os botões voltam no primeiro toque na tela."), "touch_hide_with_pad", true);
+        buildVibration();
         section(L.t("Como os botões agem"));
         note(L.t("Correr, Mirar e Faca alternam: um toque liga, outro desliga. A arma atira mirando ou dá a facada com a faca ")
                 + L.t("pronta; sem nenhum dos dois, segurar a arma mira e atira. Recarregar funciona mirando ou não. O ")
                 + L.t("inventário abre com o toque ligado para escolher os itens; toque no ícone de novo para fechar."));
+    }
+
+    private void buildVibration() {
+        section(L.t("Vibração"));
+        switchPrefReload(L.t("Vibração"), L.t("O jogo vibra o controle em tiros, explosões e dano."), "vib_enabled", true);
+        if (!prefs.getBoolean("vib_enabled", true)) return;
+        switchPref(L.t("Vibrar o celular quando não houver controle"), L.t("Sem controle físico conectado, o celular vibra no lugar."), "vib_phone", false);
+        sliderPref(L.t("Potência máxima da vibração"), L.t("Limita a força, no controle e no celular. 100% é o que o jogo pede."), "vib_power", 10, 100, 100f, 1f, "%");
+        action(L.t("Testar vibração"), L.t("Vibra o controle conectado e o celular, na potência escolhida."), this::testVibration);
+    }
+
+    /** Vibra o celular e todo controle conectado que tenha motor, na potência escolhida. */
+    private void testVibration() {
+        float power = Math.max(0.1f, Math.min(1f, prefs.getFloat("vib_power", 1f)));
+        int amp = Math.max(1, Math.round(255 * power));
+        int pads = 0;
+        try {
+            for (int id : android.view.InputDevice.getDeviceIds()) {
+                android.view.InputDevice d = android.view.InputDevice.getDevice(id);
+                if (d == null || (d.getSources() & (android.view.InputDevice.SOURCE_GAMEPAD | android.view.InputDevice.SOURCE_JOYSTICK)) == 0) continue;
+                android.os.Vibrator v = d.getVibrator();
+                if (v != null && v.hasVibrator()) {
+                    Rumble.play(v, amp, 700);
+                    pads++;
+                }
+            }
+        } catch (RuntimeException ignored) {}
+        boolean phone = false;
+        try {
+            android.os.Vibrator v = (android.os.Vibrator) getSystemService(VIBRATOR_SERVICE);
+            if (v != null && v.hasVibrator()) {
+                Rumble.play(v, amp, 700);
+                phone = true;
+            }
+        } catch (RuntimeException ignored) {}
+        Toast.makeText(this, (phone ? L.t("Celular: vibrou") : L.t("Celular: sem vibração")) + " · "
+                + (pads > 0 ? L.t("Controle: vibrou") : L.t("Controle: nenhum com vibração")), Toast.LENGTH_LONG).show();
     }
 
     private void buildHud() {
@@ -236,17 +349,191 @@ public final class SettingsActivity extends Activity {
                 jobNames, jobVals, "CPU", "JobThread", jt);
     }
 
-    private void buildNet() {
-        section(L.t("Multiplayer cooperativo (LAN)"));
-        note(L.t("Os dois aparelhos na mesma rede Wi-Fi (ou um no hotspot do outro). No jogo: Multiplayer > criar ou entrar ")
-                + L.t("na sessão. Durante o jogo, o app mantém o Wi-Fi em baixa latência e recebendo a busca de sessões."));
-        action(L.t("Nome, bandeira e IPs"), L.t("Sua identidade na sessão e IPs para procurar direto."), () -> {
-            setResult(RESULT_OK, new Intent().putExtra(RESULT_OPEN_LAN, true));
-            finish();
+    // ------------------------------------------------------------------ mods, saves, idioma
+
+    private static final int REQ_ADD_MOD = 4102;
+
+    private void buildMods() {
+        section(L.t("Mods"));
+        note(L.t("Um mod é um arquivo .zip ou .rar com a pasta nativePC_MT. Toque em Adicionar mod, escolha o arquivo e o ")
+                + L.t("launcher faz o resto. Ao ligar um mod, os arquivos dele são copiados para o jogo; ao desligar, os originais voltam. ")
+                + L.t("Os originais que um mod troca ficam sempre guardados em backup."));
+        action(L.t("Adicionar mod"), L.t("Escolha um arquivo .zip ou .rar."), this::pickMod);
+        java.util.List<ModManager.Mod> mods = ModManager.list(this);
+        if (mods.isEmpty()) {
+            note(L.t("Nenhum mod ainda. Use Adicionar mod, ou copie a pasta do mod para ") + ModManager.modsDir(this).getAbsolutePath());
+        } else {
+            section(L.t("Seus mods"));
+            note(L.t("Se dois mods trazem o mesmo arquivo, vale o que está mais acima: use ▲ e ▼ para mudar a prioridade."));
+        }
+        for (ModManager.Mod m : mods) {
+            String sub = !m.valid ? L.t("Pasta inválida: falta nativePC_MT/ dentro dela")
+                    : m.description + (m.authors.isEmpty() ? "" : (m.description.isEmpty() ? "" : "\n") + L.t("Créditos: ") + m.authors);
+            LinearLayout c = card(m.folder, sub);
+            int idx = mods.indexOf(m);
+            if (mods.size() > 1) {   // o de cima vence quando dois mods têm o mesmo arquivo
+                c.addView(moveButton("▲", idx > 0, () -> { ModManager.move(this, m.folder, -1); runMods(null, null); }));
+                c.addView(moveButton("▼", idx < mods.size() - 1, () -> { ModManager.move(this, m.folder, 1); runMods(null, null); }));
+            }
+            c.addView(moveButton("✕", true, () -> confirmRemoveMod(m)));
+            Switch sw = new Switch(this);
+            sw.setChecked(m.enabled);
+            sw.setEnabled(m.valid);
+            sw.setOnCheckedChangeListener((b, on) -> {
+                ModManager.setEnabled(this, m.folder, on);
+                runMods(() -> ModManager.setEnabled(this, m.folder, !on), null);
+            });
+            c.addView(sw);
+        }
+        long bk = ModInstaller.backupSize(this);
+        note(L.t("Pasta dos mods: ") + ModManager.modsDir(this).getAbsolutePath()
+                + "\n" + L.t("Backup dos originais: ") + ModInstaller.backupDir(this).getAbsolutePath()
+                + (bk > 0 ? " (" + GameStorage.formatSize(bk) + ")" : ""));
+    }
+
+    private void pickMod() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"application/zip", "application/x-zip-compressed",
+                "application/vnd.rar", "application/x-rar-compressed", "application/x-rar", "application/octet-stream"});
+        try {
+            startActivityForResult(i, REQ_ADD_MOD);
+        } catch (RuntimeException e) {
+            Toast.makeText(this, L.t("Não achei um seletor de arquivos."), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** Põe o jogo de acordo com os mods ligados, com a barra de progresso. {@code onFail}/{@code onOk} rodam na tela. */
+    private void runMods(Runnable onFail, Runnable onOk) {
+        if (ModInstaller.busy()) {
+            Toast.makeText(this, L.t("Já há uma troca de arquivos em andamento."), Toast.LENGTH_SHORT).show();
+            showTab(tab);
+            return;
+        }
+        if (!ModInstaller.pending(this)) {
+            if (onOk != null) onOk.run();
+            showTab(tab);
+            return;
+        }
+        ModProgressDialog pd = new ModProgressDialog(this, L.t("Passando os arquivos do mod para o jogo…"));
+        ModInstaller.apply(this, new ModInstaller.Callback() {
+            @Override public void onProgress(String title, int permille, String file) { pd.update(title, permille, file); }
+            @Override public void onDone(String error) {
+                pd.dismiss();
+                runOnUiThread(() -> {
+                    if (error != null) {
+                        Toast.makeText(SettingsActivity.this, error, Toast.LENGTH_LONG).show();
+                        if (onFail != null) onFail.run();
+                    } else if (onOk != null) onOk.run();
+                    if (!isFinishing() && !isDestroyed()) showTab(tab);
+                });
+            }
         });
     }
 
-    private void buildAdvanced() {
+    private void confirmRemoveMod(ModManager.Mod m) {
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(L.t("Remover mod"))
+                .setMessage(L.t("Remover este mod: ") + m.folder + "\n" + L.t("Os arquivos originais que ele trocou voltam para o jogo."))
+                .setPositiveButton(L.t("Remover"), (d, w) -> {
+                    ModManager.setEnabled(this, m.folder, false);
+                    runMods(null, () -> new Thread(() -> {
+                        ModInstaller.removeMod(this, m.folder);
+                        runOnUiThread(() -> { if (!isFinishing() && !isDestroyed()) showTab(tab); });
+                    }, "re5-mod-remove").start());
+                })
+                .setNegativeButton(L.t("Cancelar"), null).show();
+    }
+
+    private void addModFrom(Uri uri) {
+        ModProgressDialog pd = new ModProgressDialog(this, L.t("Extraindo o mod…"));
+        ModInstaller.importArchive(this, uri, new ModInstaller.Callback() {
+            @Override public void onProgress(String title, int permille, String file) { pd.update(title, permille, file); }
+            @Override public void onDone(String error) {
+                pd.dismiss();
+                runOnUiThread(() -> {
+                    Toast.makeText(SettingsActivity.this, error != null ? error : L.t("Mod adicionado. Ligue a chave para usar."),
+                            Toast.LENGTH_LONG).show();
+                    if (!isFinishing() && !isDestroyed()) showTab(tab);
+                });
+            }
+        });
+    }
+
+    private TextView moveButton(String glyph, boolean enabled, Runnable r) {
+        TextView b = text(glyph, 18, enabled ? TEXT : TEXT_DIM, true);
+        b.setPadding(dp(10), dp(6), dp(10), dp(6));
+        b.setAlpha(enabled ? 1f : 0.3f);
+        if (enabled) b.setOnClickListener(v -> r.run());
+        return b;
+    }
+
+    private static final int REQ_SAVE_DIR = 4103;
+
+    private void buildSaves() {
+        section(L.t("Saves"));
+        long[] st = SaveSync.stats(this);
+        card(L.t("No jogo agora"), st[0] > 0 ? st[0] + " " + L.t("arquivos") + " · " + String.format(Locale.US, "%.2f MB", st[1] / 1048576.0)
+                : L.t("Nenhum save ainda"));
+        section(L.t("Pasta externa"));
+        File ext = SaveSync.externalDir(this);
+        note(L.t("Escolha uma pasta fora do app: os saves são copiados para lá quando você sai do jogo e voltam ao abrir. ")
+                + L.t("Ela não é apagada com o jogo nem ao desinstalar; também serve para exportar e importar os saves."));
+        action(L.t("Escolher a pasta dos saves"), ext != null ? ext.getAbsolutePath() : L.t("Nenhuma pasta escolhida"), this::pickSaveDir);
+        if (ext != null) {
+            action(L.t("Exportar agora"), L.t("Copia os saves do jogo para a pasta."), () -> syncNow(false));
+            action(L.t("Importar agora"), L.t("Copia da pasta para o jogo o que for mais novo."), () -> syncNow(true));
+            action(L.t("Parar de usar a pasta"), L.t("Os arquivos que já estão nela ficam como estão."), () -> {
+                SaveSync.setExternalDir(this, null);
+                showTab(tab);
+            });
+        }
+        section(L.t("Apagar"));
+        action(L.t("Apagar os saves do jogo"), L.t("Não apaga a pasta externa. Não dá para desfazer sem ela."), this::confirmDeleteSaves);
+    }
+
+    private void pickSaveDir() {
+        if (!SaveSync.hasAccess()) {
+            Toast.makeText(this, L.t("Permita o acesso a todos os arquivos para usar uma pasta externa."), Toast.LENGTH_LONG).show();
+            try {
+                startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + getPackageName())));
+            } catch (RuntimeException e) {
+                startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+            }
+            return;
+        }
+        try {
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_SAVE_DIR);
+        } catch (RuntimeException e) {
+            Toast.makeText(this, L.t("Não achei um seletor de arquivos."), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** Exporta (jogo -> pasta) ou importa (pasta -> jogo). */
+    private void syncNow(boolean toGame) {
+        new Thread(() -> {
+            int n = toGame ? SaveSync.pull(this) : SaveSync.push(this);
+            runOnUiThread(() -> {
+                Toast.makeText(this, n < 0 ? L.t("Não consegui copiar os saves")
+                        : n + " " + L.t("arquivos copiados"), Toast.LENGTH_LONG).show();
+                if (!isFinishing() && !isDestroyed()) showTab(tab);
+            });
+        }, "re5-save-sync").start();
+    }
+
+    private void confirmDeleteSaves() {
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(L.t("Apagar os saves do jogo"))
+                .setMessage(L.t("Isso apaga os saves que estão no jogo e não dá para desfazer. A pasta externa não é apagada."))
+                .setPositiveButton(L.t("Apagar"), (d, w) -> {
+                    for (File r : SaveSync.roots(this)) GameStorage.deleteTree(r);
+                    showTab(tab);
+                })
+                .setNegativeButton(L.t("Cancelar"), null).show();
+    }
+
+    private void buildLanguage() {
         section(L.t("Idioma"));
         String[] langs = new String[L.NAMES.length];
         for (int i = 0; i < langs.length; i++) langs[i] = i < 2 ? L.t(L.NAMES[i]) : L.NAMES[i];
@@ -257,6 +544,9 @@ public final class SettingsActivity extends Activity {
                     d.dismiss();
                     recreate();
                 }).show());
+    }
+
+    private void buildAdvanced() {
         section(L.t("Variáveis do runtime"));
         note(L.t("Uma por linha, ex.: RE5_FPS_LOG=1 ou RE5_CPUS=4. Vai para re5_env.txt na pasta do jogo. Deixe vazio no uso ")
                 + L.t("normal; as opções das outras abas vencem estas."));
@@ -278,6 +568,31 @@ public final class SettingsActivity extends Activity {
     }
 
     // ------------------------------------------------------------------ linhas
+
+    private void confirmClearCaches() {
+        new AlertDialog.Builder(this)
+                .setTitle(L.t("Apagar caches?"))
+                .setMessage(L.t("Shaders, pipelines e texturas convertidas serão refeitos no próximo arranque (a primeira partida fica mais lenta). O jogo e os saves não são tocados."))
+                .setNegativeButton(L.t("Cancelar"), null)
+                .setPositiveButton(L.t("Apagar"), (d, w) -> {
+                    long freed = 0;
+                    for (String n : new String[]{"vk2", "dxvk", "mesa"}) {
+                        File f = new File(getCacheDir(), n);
+                        freed += treeSize(f);
+                        if (f.exists()) GameStorage.deleteTree(f);
+                    }
+                    Toast.makeText(this, L.t("Caches apagados: ") + (freed >> 20) + " MB", Toast.LENGTH_LONG).show();
+                }).show();
+    }
+
+    private static long treeSize(File f) {
+        if (f == null || !f.exists()) return 0;
+        if (f.isFile()) return f.length();
+        long t = 0;
+        File[] kids = f.listFiles();
+        if (kids != null) for (File k : kids) t += treeSize(k);
+        return t;
+    }
 
     private void section(String title) {
         TextView t = text(title.toUpperCase(Locale.ROOT), 12, RED, true);
@@ -339,6 +654,19 @@ public final class SettingsActivity extends Activity {
         c.setOnClickListener(v -> s.toggle());
     }
 
+    /** Como switchPref, mas refaz a aba (opções que dependem desta). */
+    private void switchPrefReload(String title, String desc, String key, boolean def) {
+        LinearLayout c = card(title, desc);
+        Switch s = new Switch(this);
+        s.setChecked(prefs.getBoolean(key, def));
+        s.setOnCheckedChangeListener((b, on) -> {
+            prefs.edit().putBoolean(key, on).apply();
+            showTab(tab);
+        });
+        c.addView(s);
+        c.setOnClickListener(v -> s.toggle());
+    }
+
     private void hudItem(String title, int bit, int items) {
         LinearLayout c = card(title, "");
         Switch s = new Switch(this);
@@ -356,6 +684,8 @@ public final class SettingsActivity extends Activity {
         LinearLayout c = card(title, desc);
         c.setOrientation(LinearLayout.VERTICAL);
         c.setGravity(Gravity.START);
+        // O bloco do título nasceu com largura 0 e peso 1 (cartão horizontal); no vertical isso escondia o texto e esticava o cartão.
+        c.getChildAt(0).setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         TextView value = text("", 13, TEXT, true);
         SeekBar sb = new SeekBar(this);
         sb.setMax(max - min);
@@ -409,147 +739,29 @@ public final class SettingsActivity extends Activity {
 
     // ------------------------------------------------------------------ utilidades
 
-    private void buildVulkanDriverRow() {
-        List<GpuDriverManager.DriverInfo> installed = GpuDriverManager.list(this);
-        String curId = prefs.getString("gfx_driver_id", "");
-        String curLabel = L.t("Sistema (padrão)");
-
-        String[] names = new String[installed.size() + 1];
-        String[] ids = new String[installed.size() + 1];
-        names[0] = L.t("Sistema (padrão)");
-        ids[0] = "";
-        int sel = 0;
-        for (int i = 0; i < installed.size(); i++) {
-            GpuDriverManager.DriverInfo d = installed.get(i);
-            names[i + 1] = d.displayLabel();
-            ids[i + 1] = d.id;
-            if (d.id.equals(curId)) {
-                sel = i + 1;
-                curLabel = d.displayLabel();
-            }
-        }
-
-        LinearLayout c = card(L.t("Driver Vulkan customizado"),
-                L.t("Turnip/Adreno (.zip) via AdrenoTools. Vale no DXVK e no Vulkan próprio."));
-        TextView v = text(curLabel + "  ›", 13, TEXT_DIM, false);
-        v.setMaxWidth(dp(150));
-        v.setGravity(Gravity.END);
-        c.addView(v);
-        final int selected = sel;
-        c.setOnClickListener(x -> {
-            AlertDialog.Builder b = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                    .setTitle(L.t("Driver Vulkan customizado"))
-                    .setSingleChoiceItems(names, selected, (d, w) -> {
-                        prefs.edit().putString("gfx_driver_id", ids[w]).apply();
-                        d.dismiss();
-                        showTab(tab);
-                    })
-                    .setNeutralButton(L.t("Importar .zip…"), (d, w) -> launchDriverPicker());
-            if (!installed.isEmpty()) {
-                b.setNegativeButton(L.t("Remover…"), (d, w) -> showRemoveDriverDialog(installed));
-            }
-            b.show();
-        });
-    }
-
-    private void launchDriverPicker() {
-        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        i.addCategory(Intent.CATEGORY_OPENABLE);
-        i.setType("application/zip");
-        i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
-                "application/zip", "application/x-zip-compressed", "application/octet-stream"});
-        try {
-            startActivityForResult(i, REQ_IMPORT_DRIVER);
-        } catch (Exception e) {
-            Toast.makeText(this, L.t("Nenhum seletor de arquivos disponível."), Toast.LENGTH_LONG).show();
-        }
-    }
-
-    private void showRemoveDriverDialog(List<GpuDriverManager.DriverInfo> installed) {
-        String[] labels = new String[installed.size()];
-        for (int i = 0; i < installed.size(); i++) labels[i] = installed.get(i).displayLabel();
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle(L.t("Remover driver instalado"))
-                .setItems(labels, (d, w) -> confirmDeleteDriver(installed.get(w)))
-                .setNegativeButton(L.t("Cancelar"), null)
-                .show();
-    }
-
-    private void confirmDeleteDriver(GpuDriverManager.DriverInfo info) {
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle(L.t("Remover driver"))
-                .setMessage(info.displayLabel())
-                .setPositiveButton(L.t("Remover"), (d, w) -> {
-                    boolean ok = GpuDriverManager.delete(this, info.id);
-                    if (info.id.equals(prefs.getString("gfx_driver_id", ""))) {
-                        prefs.edit().putString("gfx_driver_id", "").apply();
-                    }
-                    Toast.makeText(this, ok ? L.t("Driver removido.") : L.t("Não foi possível remover o driver."), Toast.LENGTH_SHORT).show();
-                    showTab(tab);
-                })
-                .setNegativeButton(L.t("Cancelar"), null)
-                .show();
-    }
-
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != REQ_IMPORT_DRIVER || resultCode != RESULT_OK || data == null || data.getData() == null) {
+        if (requestCode == REQ_SAVE_DIR && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            File dir = SaveSync.pathFromTree(data.getData());
+            if (dir == null) {
+                Toast.makeText(this, L.t("Não consegui usar essa pasta."), Toast.LENGTH_LONG).show();
+                return;
+            }
+            SaveSync.setExternalDir(this, dir);
+            new Thread(() -> {   // junta os dois lados: o que for mais novo vence em cada arquivo
+                int a = SaveSync.pull(this), b = SaveSync.push(this);
+                runOnUiThread(() -> {
+                    Toast.makeText(this, a < 0 || b < 0 ? L.t("Não consegui copiar os saves") : L.t("Pasta escolhida: ") + dir.getAbsolutePath(), Toast.LENGTH_LONG).show();
+                    if (!isFinishing() && !isDestroyed()) showTab(tab);
+                });
+            }, "re5-save-sync").start();
             return;
         }
-        final Uri uri = data.getData();
-        final AlertDialog waitDlg = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle(L.t("Driver Vulkan customizado"))
-                .setMessage(L.t("Importando e validando driver…"))
-                .setCancelable(false)
-                .create();
-        waitDlg.show();
-
-        new Thread(() -> {
-            try {
-                final GpuDriverManager.DriverInfo info = GpuDriverManager.importZip(SettingsActivity.this, uri);
-                runOnUiThread(() -> {
-                    if (!isFinishing() && !isDestroyed()) {
-                        waitDlg.dismiss();
-                        prefs.edit().putString("gfx_driver_id", info.id).apply();
-                        Toast.makeText(SettingsActivity.this,
-                                L.t("Driver instalado: ") + info.displayLabel(), Toast.LENGTH_LONG).show();
-                        showTab(tab);
-                    }
-                });
-            } catch (final IOException e) {
-                runOnUiThread(() -> {
-                    if (!isFinishing() && !isDestroyed()) {
-                        waitDlg.dismiss();
-                        new AlertDialog.Builder(SettingsActivity.this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                                .setTitle(L.t("Falha ao importar driver"))
-                                .setMessage(e.getMessage())
-                                .setPositiveButton("OK", null)
-                                .show();
-                    }
-                });
-            }
-        }, "re5-driver-import").start();
-    }
-
-    private boolean isAdreno() {
-        String soc = (Build.VERSION.SDK_INT >= 31 && Build.SOC_MANUFACTURER != null)
-                ? Build.SOC_MANUFACTURER.toLowerCase(Locale.ROOT) : "";
-        String model = (Build.VERSION.SDK_INT >= 31 && Build.SOC_MODEL != null)
-                ? Build.SOC_MODEL.toLowerCase(Locale.ROOT) : "";
-        String hw = (Build.HARDWARE != null ? Build.HARDWARE : "").toLowerCase(Locale.ROOT);
-        if (soc.contains("qti") || soc.contains("qualcomm")
-                || hw.contains("qcom") || hw.contains("qualcomm")
-                || model.startsWith("sm") || model.startsWith("sdm") || model.startsWith("qcs")) {
-            return true;
+        if (requestCode == REQ_ADD_MOD && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            addModFrom(data.getData());
+            return;
         }
-        return new File("/dev/kgsl-3d0").exists();
-    }
-
-    private String gpuFamily() {
-        String hw = (Build.HARDWARE + " " + (Build.VERSION.SDK_INT >= 31 ? Build.SOC_MODEL : "")).toLowerCase(Locale.ROOT);
-        if (hw.contains("exynos") || hw.startsWith("s5e") || hw.contains("mt") || hw.contains("tensor")) return "GPU Mali";
-        return L.t("outra GPU");
     }
 
     private static String[] trAll(String[] a) {

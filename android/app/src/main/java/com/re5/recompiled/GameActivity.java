@@ -130,6 +130,15 @@ public class GameActivity extends SDLActivity {
         } catch (Throwable ignored) {}
 
         SharedPreferences prefs = getSharedPreferences("re5_settings", MODE_PRIVATE);
+        // Vibração (Configurações > Controles): o runtime lê RE5_RUMBLE (0 = desligada), RE5_RUMBLE_POWER (% máxima) e
+        // RE5_RUMBLE_PHONE (celular vibra quando só há o controle de toque).
+        try {
+            float vp = Math.max(0.1f, Math.min(1f, prefs.getFloat("vib_power", 1f)));
+            boolean vib = prefs.getBoolean("vib_enabled", true);
+            nativeSetenv("RE5_RUMBLE", vib ? "1" : "0");
+            nativeSetenv("RE5_RUMBLE_POWER", String.valueOf(Math.round(vp * 100)));
+            if (vib && prefs.getBoolean("vib_phone", false)) nativeSetenv("RE5_RUMBLE_PHONE", "1");
+        } catch (Throwable ignored) {}
         // Modo paralelo: as threads do jogo rodam em paralelo, com lock apenas no HLE.
         // Garante uso pleno dos núcleos da CPU (Cortex-A78) e alimenta a GPU com alta taxa de quadros.
         if (prefs.getBoolean("parallel_mode", true)) {
@@ -177,6 +186,21 @@ public class GameActivity extends SDLActivity {
         startLogReader();
         watchInputDevices();
         acquireNetworkLocks();
+    }
+
+    private android.os.Vibrator phoneVibrator;
+
+    /** Chamado pelo runtime quando o jogo pede vibração e não há controle físico (Vibração do celular nas configurações). */
+    @SuppressWarnings("unused")
+    public void vibratePhone(int amplitude, int ms) {
+        try {
+            if (phoneVibrator == null) phoneVibrator = (android.os.Vibrator) getSystemService(VIBRATOR_SERVICE);
+            if (phoneVibrator == null || !phoneVibrator.hasVibrator()) return;
+            if (amplitude <= 0) { phoneVibrator.cancel(); return; }
+            if (Build.VERSION.SDK_INT >= 26) Rumble.play(phoneVibrator, amplitude, ms);
+            else phoneVibrator.vibrate(Math.max(20, ms));
+        } catch (Exception ignored) {
+        }
     }
 
     private void setenvPref(SharedPreferences prefs, String key, String env) {
