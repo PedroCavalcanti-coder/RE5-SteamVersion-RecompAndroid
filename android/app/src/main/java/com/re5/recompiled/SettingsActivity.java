@@ -59,7 +59,7 @@ public final class SettingsActivity extends Activity {
     private static final String[] TAB_DESC = {
             "Renderizador, resolução, qualidade, FSR e drivers", "Tipo de controle na tela, opacidade, analógico e layout",
             "Monitor de desempenho na tela", "Modo paralelo e threads de trabalho", "LAN, Bluetooth, nome e bandeira",
-            "Variáveis do runtime (re5_env.txt) e caches", "Ligar, desligar e ordenar mods", "Backup, restaurar e apagar saves",
+            "Variáveis do runtime (re5_env.txt) e caches", "Ligar, desligar e ordenar mods", "Pasta externa, exportar, importar e apagar saves",
             "Idioma do app"};
     private static final int[] TAB_ORDER = {TAB_GRAPHICS, TAB_CONTROLS, TAB_NET, TAB_MODS, TAB_PERF, TAB_HUD, TAB_SAVES, TAB_LANG, TAB_ADV};
 
@@ -327,11 +327,13 @@ public final class SettingsActivity extends Activity {
 
     private void buildControls() {
         section(L.t("Controles na tela"));
-        choicePref(L.t("Tipo de controle na tela"), L.t("Nenhum: sem botões na tela, para quem joga com controle físico ou teclado. ")
-                        + L.t("Na tela: botões do app por cima do jogo (funciona em qualquer renderizador). ")
-                        + L.t("Nativo: desenhado dentro do jogo, sem camada do Android (só na DXVK; no vk2 vale o da tela)."),
-                new String[]{L.t("Nenhum (só controle físico)"), L.t("Na tela (clássico)"), L.t("Nativo (dentro do jogo)")},
-                new String[]{"off", "java", ""}, "touch_mode");
+        String tm = prefs.getString("touch_mode", "");
+        if (tm.isEmpty()) tm = "java";   // padrão: controles na tela (os do app); o nativo é experimental
+        choice(L.t("Tipo de controle na tela"), L.t("Na tela: botões do app por cima do jogo (o padrão; funciona em qualquer renderizador). ")
+                        + L.t("Nativo (experimental): desenhado dentro do jogo, sem camada do Android (só na DXVK; no vk2 vale o da tela). ")
+                        + L.t("Nenhum: sem botões na tela, para quem joga com controle físico ou teclado."),
+                new String[]{L.t("Na tela (padrão)"), L.t("Nativo (experimental)"), L.t("Nenhum (só controle físico)")},
+                new String[]{"java", "native", "off"}, tm, v -> prefs.edit().putString("touch_mode", v).apply());
         if ("off".equals(prefs.getString("touch_mode", ""))) {
             note(L.t("Controles na tela desligados. O controle físico e o teclado continuam funcionando."));
             return;
@@ -352,10 +354,48 @@ public final class SettingsActivity extends Activity {
         sliderPref(L.t("Tamanho do analógico"), "", "touch_stick_size", 50, 200, 100f, 1f, "%");
         switchPref(L.t("Esconder com controle físico"), L.t("Os botões voltam no primeiro toque na tela."), "touch_autohide_pad", false);
         note(L.t("Durante o jogo, o botão voltar do celular (ou o gesto de voltar) abre e fecha o painel lateral dos controles."));
+        buildVibration();
         section(L.t("Como os botões agem"));
         note(L.t("Correr, Mirar e Faca alternam: um toque liga, outro desliga. A arma atira mirando ou dá a facada com a faca ")
                 + L.t("pronta; sem nenhum dos dois, segurar a arma mira e atira. Recarregar funciona mirando ou não. O ")
                 + L.t("inventário abre com o toque ligado para escolher os itens; toque no ícone de novo para fechar."));
+    }
+
+    private void buildVibration() {
+        section(L.t("Vibração"));
+        switchPrefReload(L.t("Vibração"), L.t("O jogo vibra o controle em tiros, explosões e dano."), "vib_enabled", true);
+        if (!prefs.getBoolean("vib_enabled", true)) return;
+        switchPref(L.t("Vibrar o celular quando não houver controle"), L.t("Sem controle físico conectado, o celular vibra no lugar."), "vib_phone", false);
+        sliderPref(L.t("Potência máxima da vibração"), L.t("Limita a força, no controle e no celular. 100% é o que o jogo pede."), "vib_power", 10, 100, 100f, 1f, "%");
+        action(L.t("Testar vibração"), L.t("Vibra o controle conectado e o celular, na potência escolhida."), this::testVibration);
+    }
+
+    /** Vibra o celular e todo controle conectado que tenha motor, na potência escolhida. */
+    private void testVibration() {
+        float power = Math.max(0.1f, Math.min(1f, prefs.getFloat("vib_power", 1f)));
+        int amp = Math.max(1, Math.round(255 * power));
+        int pads = 0;
+        try {
+            for (int id : android.view.InputDevice.getDeviceIds()) {
+                android.view.InputDevice d = android.view.InputDevice.getDevice(id);
+                if (d == null || (d.getSources() & (android.view.InputDevice.SOURCE_GAMEPAD | android.view.InputDevice.SOURCE_JOYSTICK)) == 0) continue;
+                android.os.Vibrator v = d.getVibrator();
+                if (v != null && v.hasVibrator()) {
+                    v.vibrate(android.os.VibrationEffect.createOneShot(700, v.hasAmplitudeControl() ? amp : android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+                    pads++;
+                }
+            }
+        } catch (RuntimeException ignored) {}
+        boolean phone = false;
+        try {
+            android.os.Vibrator v = (android.os.Vibrator) getSystemService(VIBRATOR_SERVICE);
+            if (v != null && v.hasVibrator()) {
+                v.vibrate(android.os.VibrationEffect.createOneShot(700, v.hasAmplitudeControl() ? amp : android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+                phone = true;
+            }
+        } catch (RuntimeException ignored) {}
+        Toast.makeText(this, (phone ? L.t("Celular: vibrou") : L.t("Celular: sem vibração")) + " · "
+                + (pads > 0 ? L.t("Controle: vibrou") : L.t("Controle: nenhum com vibração")), Toast.LENGTH_LONG).show();
     }
 
     private void buildHud() {
@@ -528,89 +568,68 @@ public final class SettingsActivity extends Activity {
         return b;
     }
 
-    /** Onde o jogo guarda os saves (SteamCloud/21690, no prefixo do Windows emulado). */
-    private File saveDir() {
-        return new File(GameStorage.gameDir(this), "user/drive_c/Users/Player/SteamCloud/21690");
-    }
-
-    private File backupRoot() {
-        File base = getExternalFilesDir(null);
-        return new File(base != null ? base : getFilesDir(), "backups");
-    }
+    private static final int REQ_SAVE_DIR = 4103;
 
     private void buildSaves() {
         section(L.t("Saves"));
-        File sd = saveDir();
-        long size = sd.isDirectory() ? treeSize(sd) : 0;
-        card(L.t("Situação"), size > 0 ? String.format(Locale.US, "%.1f MB", size / 1048576.0) : L.t("Nenhum save ainda"));
-        note(L.t("Pasta: ") + sd.getAbsolutePath());
-        section(L.t("Backup"));
-        action(L.t("Fazer backup agora"), L.t("Copia os saves para uma pasta de backups ao lado do jogo."), this::backupSaves);
-        action(L.t("Restaurar um backup"), L.t("Escolha uma cópia anterior; os saves atuais com o mesmo nome são substituídos."), this::chooseBackup);
+        long[] st = SaveSync.stats(this);
+        card(L.t("No jogo agora"), st[0] > 0 ? st[0] + " " + L.t("arquivos") + " · " + String.format(Locale.US, "%.2f MB", st[1] / 1048576.0)
+                : L.t("Nenhum save ainda"));
+        section(L.t("Pasta externa"));
+        File ext = SaveSync.externalDir(this);
+        note(L.t("Escolha uma pasta fora do app: os saves são copiados para lá quando você sai do jogo e voltam ao abrir. ")
+                + L.t("Ela não é apagada com o jogo nem ao desinstalar; também serve para exportar e importar os saves."));
+        action(L.t("Escolher a pasta dos saves"), ext != null ? ext.getAbsolutePath() : L.t("Nenhuma pasta escolhida"), this::pickSaveDir);
+        if (ext != null) {
+            action(L.t("Exportar agora"), L.t("Copia os saves do jogo para a pasta."), () -> syncNow(false));
+            action(L.t("Importar agora"), L.t("Copia da pasta para o jogo o que for mais novo."), () -> syncNow(true));
+            action(L.t("Parar de usar a pasta"), L.t("Os arquivos que já estão nela ficam como estão."), () -> {
+                SaveSync.setExternalDir(this, null);
+                showTab(tab);
+            });
+        }
         section(L.t("Apagar"));
-        action(L.t("Apagar todos os saves"), L.t("Não dá para desfazer. Faça um backup antes."), this::confirmDeleteSaves);
+        action(L.t("Apagar os saves do jogo"), L.t("Não apaga a pasta externa. Não dá para desfazer sem ela."), this::confirmDeleteSaves);
     }
 
-    private void backupSaves() {
-        File sd = saveDir();
-        if (!sd.isDirectory() || treeSize(sd) == 0) {
-            Toast.makeText(this, L.t("Nenhum save para copiar"), Toast.LENGTH_SHORT).show();
+    private void pickSaveDir() {
+        if (!SaveSync.hasAccess()) {
+            Toast.makeText(this, L.t("Permita o acesso a todos os arquivos para usar uma pasta externa."), Toast.LENGTH_LONG).show();
+            try {
+                startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + getPackageName())));
+            } catch (RuntimeException e) {
+                startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+            }
             return;
         }
-        File dest = new File(backupRoot(), "saves-" + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new java.util.Date()));
-        Toast.makeText(this, copyTree(sd, dest) ? L.t("Backup feito: ") + dest.getName() : L.t("Não consegui copiar os saves"), Toast.LENGTH_LONG).show();
+        try {
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_SAVE_DIR);
+        } catch (RuntimeException e) {
+            Toast.makeText(this, L.t("Não achei um seletor de arquivos."), Toast.LENGTH_LONG).show();
+        }
     }
 
-    private void chooseBackup() {
-        File[] all = backupRoot().listFiles(File::isDirectory);
-        if (all == null || all.length == 0) {
-            Toast.makeText(this, L.t("Nenhum backup encontrado"), Toast.LENGTH_SHORT).show();
-            return;
-        }
-        java.util.Arrays.sort(all, (a, b) -> b.getName().compareTo(a.getName()));
-        String[] names = new String[all.length];
-        for (int i = 0; i < all.length; i++) names[i] = all[i].getName();
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle(L.t("Restaurar um backup"))
-                .setItems(names, (d, w) -> new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                        .setTitle(L.t("Restaurar um backup"))
-                        .setMessage(L.t("Os saves com o mesmo nome serão substituídos por: ") + names[w])
-                        .setPositiveButton(L.t("Restaurar"), (d2, w2) -> Toast.makeText(this,
-                                copyTree(all[w], saveDir()) ? L.t("Backup restaurado") : L.t("Não consegui restaurar"), Toast.LENGTH_LONG).show())
-                        .setNegativeButton(L.t("Cancelar"), null).show())
-                .show();
+    /** Exporta (jogo -> pasta) ou importa (pasta -> jogo). */
+    private void syncNow(boolean toGame) {
+        new Thread(() -> {
+            int n = toGame ? SaveSync.pull(this) : SaveSync.push(this);
+            runOnUiThread(() -> {
+                Toast.makeText(this, n < 0 ? L.t("Não consegui copiar os saves")
+                        : n + " " + L.t("arquivos copiados"), Toast.LENGTH_LONG).show();
+                if (!isFinishing() && !isDestroyed()) showTab(tab);
+            });
+        }, "re5-save-sync").start();
     }
 
     private void confirmDeleteSaves() {
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle(L.t("Apagar todos os saves"))
-                .setMessage(L.t("Isso apaga os saves do jogo e não dá para desfazer."))
+                .setTitle(L.t("Apagar os saves do jogo"))
+                .setMessage(L.t("Isso apaga os saves que estão no jogo e não dá para desfazer. A pasta externa não é apagada."))
                 .setPositiveButton(L.t("Apagar"), (d, w) -> {
-                    GameStorage.deleteTree(saveDir());
+                    for (File r : SaveSync.roots(this)) GameStorage.deleteTree(r);
                     showTab(tab);
                 })
                 .setNegativeButton(L.t("Cancelar"), null).show();
-    }
-
-    private static boolean copyTree(File from, File to) {
-        try {
-            if (from.isDirectory()) {
-                if (!to.isDirectory() && !to.mkdirs()) return false;
-                File[] kids = from.listFiles();
-                if (kids != null) for (File k : kids) if (!copyTree(k, new File(to, k.getName()))) return false;
-                return true;
-            }
-            File parent = to.getParentFile();
-            if (parent != null && !parent.isDirectory() && !parent.mkdirs()) return false;
-            try (java.io.InputStream in = new java.io.FileInputStream(from); java.io.OutputStream out = new java.io.FileOutputStream(to)) {
-                byte[] buf = new byte[65536];
-                int n;
-                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-            }
-            return true;
-        } catch (IOException e) {
-            return false;
-        }
     }
 
     private void buildLanguage() {
@@ -938,6 +957,22 @@ public final class SettingsActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_SAVE_DIR && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            File dir = SaveSync.pathFromTree(data.getData());
+            if (dir == null) {
+                Toast.makeText(this, L.t("Não consegui usar essa pasta."), Toast.LENGTH_LONG).show();
+                return;
+            }
+            SaveSync.setExternalDir(this, dir);
+            new Thread(() -> {   // junta os dois lados: o que for mais novo vence em cada arquivo
+                int a = SaveSync.pull(this), b = SaveSync.push(this);
+                runOnUiThread(() -> {
+                    Toast.makeText(this, a < 0 || b < 0 ? L.t("Não consegui copiar os saves") : L.t("Pasta escolhida: ") + dir.getAbsolutePath(), Toast.LENGTH_LONG).show();
+                    if (!isFinishing() && !isDestroyed()) showTab(tab);
+                });
+            }, "re5-save-sync").start();
+            return;
+        }
         if (requestCode == REQ_ADD_MOD && resultCode == RESULT_OK && data != null && data.getData() != null) {
             addModFrom(data.getData());
             return;

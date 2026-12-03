@@ -311,6 +311,68 @@ static void x_GetState(CPU *c)
     c->eax = XI_ERROR_SUCCESS;
 }
 
+/* ---- vibração (launcher > Configurações > Controles > Vibração) ----
+ * RE5_RUMBLE=0 desliga; RE5_RUMBLE_POWER=<1..100> é a potência máxima (% do que o jogo pede);
+ * RE5_RUMBLE_PHONE=1 faz o celular vibrar no lugar do controle quando só há o controle de toque. */
+static int g_rb_on = -1, g_rb_power = 100, g_rb_phone;
+
+static void rumble_cfg(void)
+{
+    if (g_rb_on >= 0) return;
+    const char *e = getenv("RE5_RUMBLE");
+    g_rb_on = !(e && *e == '0');
+    e = getenv("RE5_RUMBLE_POWER");
+    if (e && *e) { g_rb_power = atoi(e); if (g_rb_power < 0) g_rb_power = 0; if (g_rb_power > 100) g_rb_power = 100; }
+    e = getenv("RE5_RUMBLE_PHONE");
+    g_rb_phone = e && *e && *e != '0';
+}
+
+static uint16_t rumble_scale(uint32_t v)
+{
+    return g_rb_on ? (uint16_t)(v * (uint32_t)g_rb_power / 100u) : 0;
+}
+
+#if defined(__ANDROID__)
+#include <jni.h>
+/* GameActivity.vibratePhone(amplitude 0..255, ms): 0 cancela. */
+static void phone_vibrate(int amp, int ms)
+{
+    static jmethodID mid;
+    static int tried;
+    JNIEnv *env = SDL_AndroidGetJNIEnv();
+    jobject act = env ? SDL_AndroidGetActivity() : NULL;
+    if (!act) return;
+    if (!tried) {
+        tried = 1;
+        jclass k = (*env)->GetObjectClass(env, act);
+        mid = k ? (*env)->GetMethodID(env, k, "vibratePhone", "(II)V") : NULL;
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        if (k) (*env)->DeleteLocalRef(env, k);
+    }
+    if (mid) {
+        (*env)->CallVoidMethod(env, act, mid, (jint)amp, (jint)ms);
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    }
+    (*env)->DeleteLocalRef(env, act);
+}
+
+/* O jogo renova o pedido a cada quadro: só fala com o Java quando muda ou a cada 200 ms. */
+static void phone_rumble(uint16_t lo, uint16_t hi)
+{
+    static int last_amp;
+    static uint32_t last_ms;
+    uint32_t big = lo > hi ? lo : hi;
+    int amp = (int)(big * 255u / 65535u);
+    uint32_t now = SDL_GetTicks();
+    if (amp == last_amp && (amp == 0 || now - last_ms < 200u)) return;
+    last_amp = amp;
+    last_ms = now;
+    phone_vibrate(amp, amp ? 250 : 0);
+}
+#else
+static void phone_rumble(uint16_t lo, uint16_t hi) { (void)lo; (void)hi; }
+#endif
+
 static void x_SetState(CPU *c)
 {
     uint32_t user = re5_arg(c, 0), vib = re5_arg(c, 1);
@@ -320,16 +382,19 @@ static void x_SetState(CPU *c)
     }
     pad *p = pad_of(user);
     uint8_t touch[12];
-    if (!p) {   /* só o controle de toque: aceita e não vibra nada */
+    rumble_cfg();
+    if (!p) {   /* só o controle de toque: sem controle físico, o celular vibra se o jogador deixou ligado */
         c->eax = user == 0 && re5_touch_pad(touch) ? XI_ERROR_SUCCESS : XI_ERROR_DEVICE_NOT_CONNECTED;
+        if (c->eax == XI_ERROR_SUCCESS && g_rb_on && g_rb_phone)
+            phone_rumble(rumble_scale(rd16(vib)), rumble_scale(rd16(vib + 2)));
         return;
     }
     /* XINPUT_VIBRATION: wLeftMotorSpeed, wRightMotorSpeed. O XInput mantém até
      * mudar; o SDL pede duração: o jogo renova a vibração enquanto ela dura. */
     if (p->gc) {
-        SDL_GameControllerRumble(p->gc, rd16(vib), rd16(vib + 2), 5000);
+        SDL_GameControllerRumble(p->gc, rumble_scale(rd16(vib)), rumble_scale(rd16(vib + 2)), 5000);
     } else if (p->js) {
-        SDL_JoystickRumble(p->js, rd16(vib), rd16(vib + 2), 5000);
+        SDL_JoystickRumble(p->js, rumble_scale(rd16(vib)), rumble_scale(rd16(vib + 2)), 5000);
     }
     c->eax = XI_ERROR_SUCCESS;
 }

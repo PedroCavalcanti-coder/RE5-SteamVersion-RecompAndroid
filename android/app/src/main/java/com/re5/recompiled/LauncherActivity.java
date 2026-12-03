@@ -113,6 +113,7 @@ public final class LauncherActivity extends Activity {
         super.onResume();
         refresh();
         watchExtraction();
+        if (SaveSync.externalDir(this) != null) new Thread(() -> SaveSync.push(this), "re5-save-push").start();   // o jogo pode ter gravado
         String launchedAt = GameSession.consumeLaunch(this);
         if (launchedAt != null) reportLastRun(launchedAt);
     }
@@ -234,6 +235,7 @@ public final class LauncherActivity extends Activity {
         }
         File dir = GameStorage.gameDir(this);
         new Thread(() -> {   /* extração opcional do asset de teste + hash de 16 MB fora da thread de UI */
+            SaveSync.pull(this);   // pasta externa de saves (se escolhida): traz o que for mais novo antes de jogar
             GameStorage.provisionCleanFromAssets(this, dir);
             String err = GameStorage.checkCleanExe(dir);
             if (err == null) err = PackManager.prepare(this, dir);   // copia o libre5.so do pacote do PC para a área interna

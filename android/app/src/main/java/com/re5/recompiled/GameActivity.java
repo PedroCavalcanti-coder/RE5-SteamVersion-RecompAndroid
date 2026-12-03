@@ -192,7 +192,7 @@ public class GameActivity extends SDLActivity {
         // O renderizador vk2 não implementa o desenho que o toque nativo usa (SetFVF/DrawPrimitiveUP; ver
         // runtime/src/win32/touch_ui_draw.c): com ele os controles são os da View, que desenham por conta própria.
         boolean vk2 = "vk2".equals(prefs.getString("gfx_renderer", "")) || flags.contains("RE5_GFX=vk2");
-        boolean javaTouch = "java".equals(prefs.getString("touch_mode", "")) || flags.contains("RE5_TOUCH_JAVA=1") || vk2;
+        boolean javaTouch = !"native".equals(prefs.getString("touch_mode", "")) || flags.contains("RE5_TOUCH_JAVA=1") || vk2;
         if (vk2) Log.i(TAG, "renderizador vk2: controles em View (o toque nativo ainda não desenha no vk2)");
         if (javaTouch) {
             try { nativeSetenv("RE5_TOUCH_JAVA", "1"); } catch (Throwable ignored) {}
@@ -200,6 +200,13 @@ public class GameActivity extends SDLActivity {
         // Configurações > Controles / Multiplayer: tipo de controle na tela e rede (o runtime lê RE5_NO_TOUCH, RE5_LAN_OFF, RE5_BT_OFF).
         boolean touchOff = "off".equals(prefs.getString("touch_mode", ""));
         boolean lanOn = prefs.getBoolean("lan_enabled", true);
+        // Vibração: o runtime lê RE5_RUMBLE (0 = desligada), RE5_RUMBLE_POWER (% máxima) e RE5_RUMBLE_PHONE (celular sem controle).
+        vibPower = Math.max(0.1f, Math.min(1f, prefs.getFloat("vib_power", 1f)));
+        try {
+            nativeSetenv("RE5_RUMBLE", prefs.getBoolean("vib_enabled", true) ? "1" : "0");
+            nativeSetenv("RE5_RUMBLE_POWER", String.valueOf(Math.round(vibPower * 100)));
+            if (prefs.getBoolean("vib_enabled", true) && prefs.getBoolean("vib_phone", false)) nativeSetenv("RE5_RUMBLE_PHONE", "1");
+        } catch (Throwable ignored) {}
         if (touchOff) { try { nativeSetenv("RE5_NO_TOUCH", "1"); } catch (Throwable ignored) {} }
         if (!lanOn) { try { nativeSetenv("RE5_LAN_OFF", "1"); } catch (Throwable ignored) {} }
         if (!lanOn || !prefs.getBoolean("lan_bluetooth", true)) { try { nativeSetenv("RE5_BT_OFF", "1"); } catch (Throwable ignored) {} }
@@ -296,6 +303,24 @@ public class GameActivity extends SDLActivity {
     }
 
     private android.os.Vibrator tickVibrator;
+    private float vibPower = 1f;
+
+    /** Chamado pelo runtime quando o jogo pede vibração e não há controle físico (Vibração do celular nas configurações). */
+    @SuppressWarnings("unused")
+    public void vibratePhone(int amplitude, int ms) {
+        try {
+            if (tickVibrator == null) tickVibrator = (android.os.Vibrator) getSystemService(VIBRATOR_SERVICE);
+            if (tickVibrator == null || !tickVibrator.hasVibrator()) return;
+            if (amplitude <= 0) { tickVibrator.cancel(); return; }
+            if (Build.VERSION.SDK_INT >= 26) {
+                int amp = tickVibrator.hasAmplitudeControl() ? Math.max(1, Math.min(255, amplitude)) : android.os.VibrationEffect.DEFAULT_AMPLITUDE;
+                tickVibrator.vibrate(android.os.VibrationEffect.createOneShot(Math.max(20, ms), amp));
+            } else {
+                tickVibrator.vibrate(Math.max(20, ms));
+            }
+        } catch (Exception ignored) {
+        }
+    }
 
     /** Chamado pelo runtime (JNI direto, 1 vez por toque) no toque nativo: sem View, sem camada. */
     @SuppressWarnings("unused")
