@@ -128,33 +128,7 @@ static const char *module_name(uint32_t h)
 
 /* ---- handlers ---- */
 
-/* Relógio que o jogo vê (QPC, GetTickCount, timeGetTime). No Android em segundo plano (portão da
- * superfície, d3d9_host.c) ele para: o Present e o som param juntos, e o jogo não "pula" o tempo
- * que passou fora (as cenas andavam pelo relógio e o som voltava atrasado). Leitura sem lock:
- * congelado devolve o valor do momento da pausa; a retomada grava o desvio antes de soltar. */
-static uint64_t g_clk_offset, g_clk_frozen;
-static int g_clk_paused;
-
-static uint64_t guest_ns(void)
-{
-    if (__atomic_load_n(&g_clk_paused, __ATOMIC_ACQUIRE)) return __atomic_load_n(&g_clk_frozen, __ATOMIC_RELAXED);
-    return host_ns() - __atomic_load_n(&g_clk_offset, __ATOMIC_RELAXED);
-}
-
-void re5_k32_clock_pause(int on)
-{
-    static uint64_t since;
-    if (on && !g_clk_paused) {
-        since = host_ns();
-        __atomic_store_n(&g_clk_frozen, since - g_clk_offset, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_clk_paused, 1, __ATOMIC_RELEASE);
-    } else if (!on && g_clk_paused) {
-        __atomic_store_n(&g_clk_offset, g_clk_offset + (host_ns() - since), __ATOMIC_RELAXED);
-        __atomic_store_n(&g_clk_paused, 0, __ATOMIC_RELEASE);
-    }
-}
-
-uint32_t k32_tick_ms(void) { return (uint32_t)(guest_ns() / 1000000ull); }
+uint32_t k32_tick_ms(void) { return (uint32_t)(host_ns() / 1000000ull); }
 
 static void k_GetTickCount(CPU *c) { c->eax = re5_det_is_enabled() ? re5_det_tick() : k32_tick_ms(); }
 static void k_GetCurrentProcessId(CPU *c) { c->eax = RE5_GUEST_PID; }
@@ -172,12 +146,10 @@ static void k_GetCurrentThreadId(CPU *c)
 static void k_Sleep(CPU *c)
 {
     uint32_t ms = re5_arg(c, 0);
-    uint64_t t0 = re5_stats_on ? re5_stat_now_ns() : 0;
     RE5_BLOCKING_BEGIN();
     if (ms) host_sleep_us(k32_guest_sleep_us(ms));
     else host_sleep_ms(0);
     RE5_BLOCKING_END();
-    if (t0) re5_k32_sleep_stat(rd32(c->esp), re5_stat_now_ns() - t0);   /* o esp aponta para o retorno: quem dormiu */
 }
 
 #if defined(__ANDROID__)
@@ -227,7 +199,7 @@ static void k_QueryPerformanceFrequency(CPU *c)
 
 static void k_QueryPerformanceCounter(CPU *c)
 {
-    uint64_t t = re5_det_is_enabled() ? re5_det_qpc() : (guest_ns() / (1000000000ull / QPC_FREQUENCY));
+    uint64_t t = re5_det_is_enabled() ? re5_det_qpc() : (host_ns() / (1000000000ull / QPC_FREQUENCY));
     uint32_t p = re5_arg(c, 0);
     w32(p, (uint32_t)t);
     w32(p + 4, (uint32_t)(t >> 32));

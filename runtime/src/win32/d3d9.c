@@ -948,22 +948,7 @@ static void fps_log(void)
             re5_log_process_cpu();
             census_log_totals();
         }
-        if (++tick % 10 == 0) {   /* a cada 10 s, média desse intervalo */
-            re5_thunk_log_top(10, dt / 1000.0 * 10);
-            {   /* cópias de Unlock de buffers desde o relatório anterior (por segundo) */
-                static uint64_t pn[2], pb[2], pt[2];
-                double sc = dt / 1000.0 * 10;
-                for (int k = 0; k < 2; k++) {
-                    uint64_t n = g_buf_n[k], b = g_buf_bytes[k], t = g_buf_ns[k];
-                    RE5_INFO("d3d9", "unlock %s: %.0f/s, %.2f MB/s, %.1f ms/s, medio %llu bytes, maior %llu", k ? "IB" : "VB",
-                             (double)(n - pn[k]) / sc, (double)(b - pb[k]) / 1048576.0 / sc, (double)(t - pt[k]) / 1e6 / sc,
-                             (unsigned long long)(n > pn[k] ? (b - pb[k]) / (n - pn[k]) : 0), (unsigned long long)g_buf_max[k]);
-                    pn[k] = n; pb[k] = b; pt[k] = t;
-                }
-            }
-            re5_k32_wait_report(dt / 1000.0 * 10);
-            re5_thunk_api_report(40, dt / 1000.0 * 10);
-        }
+        if (++tick % 10 == 0) re5_thunk_log_top(10, dt / 1000.0 * 10);   /* a cada 10 s, média desse intervalo */
         t0 = now;
         n0 = g_presents;
     }
@@ -1079,36 +1064,6 @@ static uint64_t frame_cap(void)
     return re5_stat_now_ns() - start;
 }
 
-/* Limitador de quadro do PRÓPRIO jogo. O objeto de tempo (ponteiro global em 0x012340A4) guarda
- * em +0x3C o teto de fps como float, gravado uma vez em 0x00425F76 a partir da constante 120.0f
- * (0x010BCDDC, compartilhada com dezenas de outros usos: não dá para trocar a constante). O laço de
- * 0x00427039 espera até (1000 / teto) ms por quadro, daí o limite de 120 fps mesmo sem vsync
- * (config.ini com VSYNC=OFF e FrameRate=VARIABLE). Mudar o teto não mexe no passo de tempo: o jogo
- * continua medindo o delta pelo relógio, só deixa de dormir/girar esperando.
- * RE5_GAME_FPS_CAP=<fps> escolhe o teto (120 = comportamento original); padrão: sem teto. */
-#define RE5_GAME_TIMER_PTR 0x012340A4u
-#define RE5_GAME_TIMER_CAP 0x3Cu
-static void game_fps_cap_lift(void)
-{
-    static int done;
-    if (done) return;
-    uint32_t t = re5_mem_is_mapped(RE5_GAME_TIMER_PTR, 4) ? rd32(RE5_GAME_TIMER_PTR) : 0;
-    if (!t || !re5_mem_is_mapped(t + RE5_GAME_TIMER_CAP, 4)) return;   /* o jogo ainda não criou o objeto */
-    done = 1;
-    float orig, want = 100000.0f;
-    uint32_t b = rd32(t + RE5_GAME_TIMER_CAP);
-    memcpy(&orig, &b, 4);
-    const char *e = getenv("RE5_GAME_FPS_CAP");
-    if (e && *e) {
-        long fps = strtol(e, NULL, 10);
-        if (fps > 0) want = (float)fps;
-    }
-    if (orig != 120.0f) return;   /* já mexido (outro caminho) ou build diferente: não toca */
-    memcpy(&b, &want, 4);
-    wr32(t + RE5_GAME_TIMER_CAP, b);
-    RE5_INFO("d3d9", "teto de fps do jogo: %.0f -> %.0f (RE5_GAME_FPS_CAP=<fps>; 120 = original)", orig, want);
-}
-
 /* ---- consultas de evento ----
  * O RE5 usa D3DQUERYTYPE_EVENT para esperar a GPU entre quadros. No celular isso deixa a GPU parada
  * enquanto a CPU monta o quadro seguinte; com ~75% de uso o governador da GPU móvel (Mali/Adreno)
@@ -1127,7 +1082,7 @@ static int query_lag(void)
     if (lag < 0) {
         const char *e = getenv("RE5_QUERY_LAG");
 #if defined(__ANDROID__)
-        lag = e ? atoi(e) : 3;
+        lag = e ? atoi(e) : 2;
 #else
         lag = e ? atoi(e) : 0;
 #endif
@@ -1175,8 +1130,7 @@ static void d_Present(CPU *c)
     HWND over = host_hwnd(re5_arg(c, 3), "IDirect3DDevice9::Present");
     const RGNDATA *dirty = d9_ptr(re5_arg(c, 4));
     HRESULT hr;
-    uint64_t cap_idle = 0, present_ns = 0;
-    game_fps_cap_lift();
+    uint64_t cap_idle = 0;
     re5_coldebug_draw(dev);
 #if !defined(__ANDROID__)
     re5_lan_menu_draw(dev);
@@ -1188,24 +1142,17 @@ static void d_Present(CPU *c)
     re5_det_on_present();
     {
         RE5_BLOCKING_BEGIN();
-#if defined(__ANDROID__)
-        re5_android_present_enter();   /* segundo plano: espera a janela voltar */
-#endif
-        uint64_t t0 = re5_stat_now_ns();   /* sempre: o ADPF recebe a espera no Present como GPU */
+        uint64_t t0 = re5_stats_on ? re5_stat_now_ns() : 0;
         hr = dev->lpVtbl->Present(dev, src, dst, over, dirty);
-        present_ns = re5_stat_now_ns() - t0;
-#if defined(__ANDROID__)
-        re5_android_present_leave();
-#endif
         if (re5_stats_on) {
-            uint64_t dt = present_ns;
+            uint64_t dt = re5_stat_now_ns() - t0;
             RE5_STAT_ADD(RE5_ST_PRESENT_NS, dt);
             if (re5_thunk_current()) ((re5_thunk *)re5_thunk_current())->ns += dt;
         }
         cap_idle = frame_cap();
         RE5_BLOCKING_END();
     }
-    re5_perf_note_present(cap_idle, present_ns);   /* Android: núcleos grandes + ADPF (fase A2) */
+    re5_perf_note_present(cap_idle);   /* Android: núcleos grandes + ADPF (fase A2) */
     if (++g_presents == 1) RE5_INFO("d3d9", "primeiro Present -> 0x%08X", (uint32_t)hr);
     else if (g_presents == 100u || g_presents == 1000u || g_presents == 10000u || g_presents % 100000u == 0)
         RE5_INFO("d3d9", "%u Present (último -> 0x%08X)", g_presents, (uint32_t)hr);

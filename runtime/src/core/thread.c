@@ -2,7 +2,6 @@
  * thread.c - threads do guest, TEB/PEB e lock do guest (ver re5/thread.h).
  */
 #include <stdio.h>
-#include "re5/perf_hint.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -1351,7 +1350,6 @@ static void *host_entry_detached(void *p)
 {
     trampoline tr = *(trampoline *)p;
     free(p);
-    re5_perf_thread_start();   /* não herda a afinidade de quem criou (os workers do jogo) */
     tr.fn(tr.arg);
     return NULL;
 }
