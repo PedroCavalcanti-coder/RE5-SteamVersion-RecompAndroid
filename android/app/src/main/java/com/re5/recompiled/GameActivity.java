@@ -312,12 +312,8 @@ public class GameActivity extends SDLActivity {
             if (tickVibrator == null) tickVibrator = (android.os.Vibrator) getSystemService(VIBRATOR_SERVICE);
             if (tickVibrator == null || !tickVibrator.hasVibrator()) return;
             if (amplitude <= 0) { tickVibrator.cancel(); return; }
-            if (Build.VERSION.SDK_INT >= 26) {
-                int amp = tickVibrator.hasAmplitudeControl() ? Math.max(1, Math.min(255, amplitude)) : android.os.VibrationEffect.DEFAULT_AMPLITUDE;
-                tickVibrator.vibrate(android.os.VibrationEffect.createOneShot(Math.max(20, ms), amp));
-            } else {
-                tickVibrator.vibrate(Math.max(20, ms));
-            }
+            if (Build.VERSION.SDK_INT >= 26) Rumble.play(tickVibrator, amplitude, ms);
+            else tickVibrator.vibrate(Math.max(20, ms));
         } catch (Exception ignored) {
         }
     }

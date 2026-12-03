@@ -381,7 +381,7 @@ public final class SettingsActivity extends Activity {
                 if (d == null || (d.getSources() & (android.view.InputDevice.SOURCE_GAMEPAD | android.view.InputDevice.SOURCE_JOYSTICK)) == 0) continue;
                 android.os.Vibrator v = d.getVibrator();
                 if (v != null && v.hasVibrator()) {
-                    v.vibrate(android.os.VibrationEffect.createOneShot(700, v.hasAmplitudeControl() ? amp : android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+                    Rumble.play(v, amp, 700);
                     pads++;
                 }
             }
@@ -390,7 +390,7 @@ public final class SettingsActivity extends Activity {
         try {
             android.os.Vibrator v = (android.os.Vibrator) getSystemService(VIBRATOR_SERVICE);
             if (v != null && v.hasVibrator()) {
-                v.vibrate(android.os.VibrationEffect.createOneShot(700, v.hasAmplitudeControl() ? amp : android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+                Rumble.play(v, amp, 700);
                 phone = true;
             }
         } catch (RuntimeException ignored) {}
