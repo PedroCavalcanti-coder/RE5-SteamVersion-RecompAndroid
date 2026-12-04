@@ -25,6 +25,23 @@ static uint32_t fnv(const void *p, size_t n, uint32_t h)
     return h;
 }
 
+/* Hash por palavras de 64 bits (chave do pipeline: ~300 bytes por draw que muda estado; o FNV byte a byte custava
+ * ~3% da CPU dos handlers no perfil). Só vale em memória (nada gravado em disco depende dele). */
+static uint64_t hash_words(const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (; n >= 8; n -= 8, b += 8) {
+        uint64_t w;
+        memcpy(&w, b, 8);
+        h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 32;
+    }
+    for (; n; n--, b++) h = (h ^ *b) * 0x100000001b3ull;
+    h ^= h >> 29;
+    return h;
+}
+
 static float f_of(DWORD v)
 {
     float f;
@@ -1392,16 +1409,24 @@ static struct vk_set_cache_entry *set_cache_slot(vk_device *d, const uint64_t *k
     *found = 0;
     if (!d->set_cache) {
         d->set_cache = calloc(SET_CACHE_CAP, sizeof *d->set_cache);
-        if (!d->set_cache) return NULL;
+        d->set_tag = calloc(SET_CACHE_CAP, sizeof *d->set_tag);
+        if (!d->set_cache || !d->set_tag) {
+            free(d->set_cache); free(d->set_tag);
+            d->set_cache = NULL; d->set_tag = NULL;
+            return NULL;
+        }
         d->set_cache_cap = SET_CACHE_CAP;
     }
     uint32_t m = d->set_cache_cap - 1;
+    const uint64_t gen = d->set_cache_gen;
     for (uint32_t i = (uint32_t)h & m;; i = (i + 1) & m) {
-        struct vk_set_cache_entry *e = &d->set_cache[i];
-        if (e->gen != d->set_cache_gen) return e;
-        if (e->hash == h && e->nkey == n && !memcmp(e->key, k, n * sizeof k[0])) {
-            *found = 1;
-            return e;
+        if (d->set_tag[i].gen != gen) return &d->set_cache[i];   /* vaga, sem tocar na entrada grande */
+        if (d->set_tag[i].hash == h) {
+            struct vk_set_cache_entry *e = &d->set_cache[i];
+            if (e->nkey == n && !memcmp(e->key, k, n * sizeof k[0])) {
+                *found = 1;
+                return e;
+            }
         }
     }
 }
@@ -1652,7 +1677,9 @@ static void core_state(const vk_device *d, pipe_key *k)
 
 static uint64_t key_hash(const pipe_key *k)
 {
-    uint32_t h = fnv(k, sizeof *k, 2166136261u);
+    static int old = -1;   /* RE5VK2_FNV_HASH=1 volta ao hash byte a byte (A/B) */
+    if (old < 0) { const char *e = getenv("RE5VK2_FNV_HASH"); old = e && *e == '1'; }
+    uint64_t h = old ? fnv(k, sizeof *k, 2166136261u) : hash_words(k, sizeof *k);
     return h ? h : 1;
 }
 
@@ -2244,7 +2271,7 @@ static void prepare(vk_device *d, D3DPRIMITIVETYPE pt)
         k.ps_len = d->ps->ndw;
         k.vsv = vsv;
         k.psv = psv;
-        k.decl_hash = d->decl ? fnv(d->decl->el, d->decl->n * sizeof d->decl->el[0], 2166136261u) : 0;
+        k.decl_hash = d->decl ? (uint32_t)hash_words(d->decl->el, d->decl->n * sizeof d->decl->el[0]) : 0;
         core_state(d, &k);
         if (d->decl)
             for (uint32_t i = 0; i < d->decl->n; i++) {
@@ -2417,6 +2444,8 @@ static void prepare(vk_device *d, D3DPRIMITIVETYPE pt)
                     e->nkey = nk;
                     e->hash = h;
                     e->gen = d->set_cache_gen;
+                    d->set_tag[e - d->set_cache].hash = h;
+                    d->set_tag[e - d->set_cache].gen = d->set_cache_gen;
                     e->set = d->set;
                     d->set_cache_n++;
                 }
@@ -2849,7 +2878,9 @@ static HRESULT STDMETHODCALLTYPE v_StretchRect(IDirect3DDevice9 *self, IDirect3D
 void vk2_draw_destroy(vk_device *d)
 {
     free(d->set_cache);
+    free(d->set_tag);
     d->set_cache = NULL;
+    d->set_tag = NULL;
     d->set_cache_cap = d->set_cache_n = 0;
 }
 

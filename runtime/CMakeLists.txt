@@ -123,6 +123,8 @@ add_library(re5_runtime STATIC
     src/gfx/vk2/vk2_draw.c
     src/gfx/vk2/vk2_dxso.c
     src/gfx/vk2/vk2_etc2_pool.c
+    src/gfx/vk2/vk2_fsr.c
+    src/gfx/vk2/vk2_fsr_math.c
     src/gfx/vk2/vk2_layout.c
     src/gfx/vk2/vk2_res.c
     src/gfx/vk2/vk2_tbdr.c
@@ -148,9 +150,12 @@ add_library(re5_runtime STATIC
     src/win32/steam_api.c
     src/win32/steam_lan.c
     src/win32/touch.c
+    src/win32/touch_ui.c
+    src/win32/touch_ui_draw.c
     src/win32/user32.c
     src/win32/winmm.c
     src/win32/wmvcore.c
+    src/win32/bt_link.c
     src/win32/ws2_32.c
     src/win32/ws2_32_sock.c
     src/win32/xinput1_3.c
@@ -169,10 +174,10 @@ endif()
 target_link_libraries(re5_runtime PRIVATE re5_d3d9_headers)
 # vk2 (RE5_GFX=vk2): só os headers do Vulkan (com Win32 e Android); o libvulkan é aberto em tempo de execução.
 set_source_files_properties(
-    src/gfx/vk2/vk2_ctx.c src/gfx/vk2/vk2_dev.c src/gfx/vk2/vk2_draw.c src/gfx/vk2/vk2_res.c src/gfx/vk2/vk2_layout.c src/gfx/vk2/vk2_warm.c
+    src/gfx/vk2/vk2_ctx.c src/gfx/vk2/vk2_dev.c src/gfx/vk2/vk2_draw.c src/gfx/vk2/vk2_fsr.c src/gfx/vk2/vk2_res.c src/gfx/vk2/vk2_layout.c src/gfx/vk2/vk2_warm.c
     PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/dxvk-2.6.2/include/vulkan/include")
 if(WIN32)
-    target_link_libraries(re5_runtime PUBLIC ws2_32 winmm)   # sockets do Winsock; timeBeginPeriod do host
+    target_link_libraries(re5_runtime PUBLIC ws2_32 iphlpapi winmm)   # sockets do Winsock; timeBeginPeriod do host
 endif()
 
 # FFmpeg mínimo (asf + vc1/wmapro) para o wmvcore (etapa 4.5), compilado por

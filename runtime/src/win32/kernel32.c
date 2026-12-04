@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "re5/runtime.h"
+#include "re5/stats.h"
 #include "kernel32_internal.h"
 
 #if defined(RE5_HOST_WINDOWS)

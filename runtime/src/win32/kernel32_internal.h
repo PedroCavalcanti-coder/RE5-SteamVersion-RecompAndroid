@@ -54,6 +54,7 @@ uint32_t k32_tick_ms(void);
  * RE5_SLEEP_TICK_US=<us> muda o tique somado (padrão 1000 fora do Windows, 0 no Windows, onde
  * o Sleep já é o real); 0 volta ao sono exato. ms = 0 fica 0 (o Sleep(0) só cede a vez). */
 uint64_t k32_guest_sleep_us(uint32_t ms);
+void re5_k32_sleep_stat(uint32_t site, uint64_t ns);   /* RE5_FPS_LOG: ranking de esperas */
 
 /* Sinaliza um evento do guest (OVERLAPPED.hEvent). 0 se o handle não é evento. */
 int k32_event_signal(uint32_t h);

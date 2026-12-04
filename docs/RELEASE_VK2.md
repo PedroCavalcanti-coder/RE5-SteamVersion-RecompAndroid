@@ -19,3 +19,14 @@ no mesmo teste. Este arquivo guarda como refazê-la.
   `android/app/src/main/jniLibs/arm64-v8a/`; `gradlew assembleDebug` com `JAVA_HOME` do Android Studio (JBR).
 - **Ambiente no aparelho:** `re5_env.txt` só com `RE5_LEAN=1` e `RE5_GFX=vk2`; caches `cache/vk2` e `cache/re5vk.pcache` vazios antes do teste.
 - **Cópia do APK:** `work/release/vk2-imediato-1/app-vk2-release-1.apk` (SHA-256 em `SHA256.txt`; `work/` não vai para o git).
+
+## Validação em 2026-11-27 (padrão do Android desde então)
+
+- O IMMEDIATE (+ FIFO de reserva) é o padrão do `vk2` no Android na branch `android` (commit "IMMEDIATE padrão", vindo do `7e0c841c`).
+- **Re-medido pelo usuário no A54, 360p, `RE5_LEAN=1` + `RE5_GFX=vk2`:** pico 60 / média 43, em 4 rodadas seguidas (4 min de jogo,
+  a média não caiu). As rodadas anteriores do mesmo APK deram 50,8/30,1 e 31,3: a diferença era o estado do aparelho
+  (calor, Bluetooth ligado, caches e aparelho sem reiniciar), não o APK. Controle ligado por USB (Bluetooth desligado) e aparelho frio.
+  O rebuild (`work/release/vk2-imediato-1-rebuild`, SHA `18bd4eb8…`) é equivalente ao original: só o `libre5.so` difere em 32 bytes.
+- **HD, qualidade alta:** média 23,5 fps; o fps cai direto ao focar rostos (GPU/shaders de pele e texturas; a investigar).
+- **Android continua em `-O1`** no código gerado (o `-O2` deu 29 contra 35,6 no A54). NDK r27 (clang 18) é o padrão; clang 21 (NDK 30) foi pior (19 contra 30).
+- **Antes de medir no aparelho:** reiniciar, Bluetooth desligado, aparelho frio, caches `cache/vk2` e `re5vk.pcache` limpos.

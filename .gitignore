@@ -64,3 +64,9 @@ tests/python/test_pe_reconstruct.py
 android/app/src/main/assets/re5dx9.clean.exe
 android/app/src/main/jniLibs/arm64-v8a/libre5.so
 android/app/src/main/jniLibs/arm64-v8a/libdxvk_d3d9_old.so
+
+# Endereços derivados do binário do jogo (D7): vão só no zip do release, nunca no git
+config/catalog_seeds.txt
+sdk/
+build/sdk-out/
+dist/

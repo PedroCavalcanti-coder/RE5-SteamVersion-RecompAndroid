@@ -45,10 +45,77 @@ void re5_ov_00E63D00(CPU *c)
     c->esp += 4u;
 }
 
+/* RE5_MEMCPY_PROF=1: histograma dos chamadores (endereço de retorno no guest) do memcpy/memmove do
+ * CRT, com chamadas, bytes e tempo; despeja os 12 maiores por tempo a cada 2^18 chamadas. Serve para
+ * achar quem gasta o `memmove` que aparece no perfil da thread principal. Desligado = um teste de flag. */
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <time.h>
+
+#define MCP_SLOTS 512u
+typedef struct {
+    _Atomic uint32_t ret; /* 0 = livre */
+    _Atomic uint64_t calls, bytes, ns;
+    _Atomic uint32_t maxn;
+} mcp_slot;
+static mcp_slot g_mcp[MCP_SLOTS];
+static _Atomic uint64_t g_mcp_total;
+static int g_mcp_on = -1;
+
+static void mcp_dump(void)
+{
+    uint32_t idx[MCP_SLOTS], k = 0;
+    for (uint32_t i = 0; i < MCP_SLOTS; i++)
+        if (atomic_load(&g_mcp[i].ret)) idx[k++] = i;
+    for (uint32_t i = 0; i < k && i < 12; i++) { /* seleção parcial por tempo */
+        uint32_t b = i;
+        for (uint32_t j = i + 1; j < k; j++)
+            if (atomic_load(&g_mcp[idx[j]].ns) > atomic_load(&g_mcp[idx[b]].ns)) b = j;
+        uint32_t t = idx[i]; idx[i] = idx[b]; idx[b] = t;
+        mcp_slot *s = &g_mcp[idx[i]];
+        RE5_INFO("memcpyprof", "ret=0x%08X chamadas=%llu bytes=%llu medio=%llu max=%u ms=%.2f",
+                 atomic_load(&s->ret), (unsigned long long)atomic_load(&s->calls),
+                 (unsigned long long)atomic_load(&s->bytes),
+                 (unsigned long long)(atomic_load(&s->bytes) / (atomic_load(&s->calls) ? atomic_load(&s->calls) : 1)),
+                 atomic_load(&s->maxn), (double)atomic_load(&s->ns) / 1e6);
+    }
+}
+
+static void mcp_note(uint32_t ret, uint32_t n, uint64_t ns)
+{
+    uint32_t h = (ret * 2654435761u) >> 23; /* 9 bits */
+    for (uint32_t p = 0; p < MCP_SLOTS; p++) {
+        mcp_slot *s = &g_mcp[(h + p) % MCP_SLOTS];
+        uint32_t cur = atomic_load(&s->ret);
+        if (!cur && atomic_compare_exchange_strong(&s->ret, &cur, ret)) cur = ret;
+        if (cur == ret) {
+            atomic_fetch_add(&s->calls, 1);
+            atomic_fetch_add(&s->bytes, n);
+            atomic_fetch_add(&s->ns, ns);
+            uint32_t m = atomic_load(&s->maxn);
+            while (n > m && !atomic_compare_exchange_weak(&s->maxn, &m, n)) {}
+            break;
+        }
+    }
+    if ((atomic_fetch_add(&g_mcp_total, 1) & ((1u << 18) - 1u)) == (1u << 18) - 1u) mcp_dump();
+}
+
 static void crt_memmove(CPU *c)
 {
     uint32_t d = rd32(c->esp + 4u), s = rd32(c->esp + 8u), n = rd32(c->esp + 12u);
-    if (n && d != s) memmove(rep_ptr(d), rep_ptr(s), n);
+    if (__builtin_expect(g_mcp_on < 0, 0)) {
+        const char *e = getenv("RE5_MEMCPY_PROF");
+        g_mcp_on = e && *e && *e != '0';
+    }
+    if (__builtin_expect(g_mcp_on, 0)) {
+        struct timespec a, b;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        if (n && d != s) memmove(rep_ptr(d), rep_ptr(s), n);
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        mcp_note(rd32(c->esp), n, (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000LL + (b.tv_nsec - a.tv_nsec)));
+    } else if (n && d != s) {
+        memmove(rep_ptr(d), rep_ptr(s), n);
+    }
     c->eax = d;
     c->esp += 4u;
 }

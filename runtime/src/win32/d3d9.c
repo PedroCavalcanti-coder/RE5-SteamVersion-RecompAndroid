@@ -28,9 +28,13 @@
 
 #include <SDL2/SDL.h>
 
+#include "re5/fast_tls.h"
+#include "re5/stream_copy.h"
 #include "re5/coldebug.h"
 #include "re5/guest_base.h"
 #include "re5/lan_menu.h"
+#include "re5/steam_lan.h"
+#include "re5/touch_ui.h"
 #include "re5/perf_hint.h"
 #include "re5/d3d9_bridge.h"
 #include "re5/stats.h"
@@ -168,7 +172,45 @@ static uint32_t g_ok_va[D9_OK_CACHE];
 
 static uint32_t ok_slot(uint32_t va) { return (va >> 4) & (D9_OK_CACHE - 1u); }
 
+/* Cache por thread dos últimos objetos resolvidos (a thread de render chama o D3D9 ~1 milhão de vezes por segundo,
+ * quase sempre com o mesmo `this`, o device): pula a leitura da mágica e do handle e a consulta à tabela de
+ * handles. Vale enquanto g_retire_gen não mudar: o d9_retire o incrementa ANTES de liberar qualquer objeto, e a
+ * entrada guarda a geração lida ANTES da validação (uma liberação no meio a invalida). */
+#define D9_TL_CACHE 8u
+static uint32_t g_retire_gen;
+/* Por thread, uma só leitura de TLS (fast_tls.h: no MinGW o __thread vira __emutls_get_address, que custava ~12% das
+ * amostras dos handlers com três variáveis separadas); a estrutura é alocada na primeira chamada da thread. */
+typedef struct { uint32_t va, gen; d9_obj *o; } d9_tl_ent;
+typedef struct { d9_tl_ent e[D9_TL_CACHE]; } d9_tl_cache;
+RE5_TLS_PTR(d9_tl_cache *, t_tl)
+
+static d9_obj *obj_of_slow(uint32_t va);
+
 static d9_obj *obj_of(uint32_t va)
+{
+    if (!va) return NULL;
+    static int tl_on = -1;   /* RE5_D9_TLCACHE=0 desliga (A/B) */
+    if (tl_on < 0) { const char *e = getenv("RE5_D9_TLCACHE"); tl_on = !(e && *e == '0'); }
+    if (!tl_on) return obj_of_slow(va);
+    d9_tl_cache *tc = t_tl_get();
+    if (__builtin_expect(!tc, 0)) {
+        tc = calloc(1, sizeof *tc);   /* uma por thread, nunca liberada (vive até o fim da thread) */
+        if (!tc) return obj_of_slow(va);
+        t_tl_set(tc);
+    }
+    d9_tl_ent *te = &tc->e[(va >> 4) & (D9_TL_CACHE - 1u)];
+    uint32_t gen = __atomic_load_n(&g_retire_gen, __ATOMIC_ACQUIRE);
+    if (te->va == va && te->gen == gen) return te->o;
+    d9_obj *o = obj_of_slow(va);
+    if (o) {
+        te->va = va;
+        te->gen = gen;
+        te->o = o;
+    }
+    return o;
+}
+
+static d9_obj *obj_of_slow(uint32_t va)
 {
     if (!va) return NULL;
     uint32_t k = ok_slot(va);
@@ -250,6 +292,7 @@ static void d9_retire(d9_obj *o)
             break;
         }
     }
+    __atomic_fetch_add(&g_retire_gen, 1u, __ATOMIC_ACQ_REL);   /* invalida os caches por thread do obj_of */
     re5_handle_close(o->handle);
     wr32(o->guest + 12, 0);   /* um this velho passa a ser recusado por obj_of */
     uint32_t k = ok_slot(o->guest);   /* antes de a memória poder ser devolvida */
@@ -842,6 +885,7 @@ static void d_Reset(CPU *c)
     }
     D3DPRESENT_PARAMETERS pp;
     pp_from_guest_or_die(ppva, &pp, "IDirect3DDevice9::Reset");
+    re5_touch_ui_device_release(dev);   /* o bloco de estado do toque nativo não pode sobreviver ao Reset */
     HRESULT hr = dev->lpVtbl->Reset(dev, &pp);
     re5_d3d9_pp_to_guest(&pp, ppva);
     /* Tela cheia do guest = janela sem bordas do tamanho do monitor no host. */
@@ -860,6 +904,7 @@ static void d_Reset(CPU *c)
 
 /* RE5_FPS_LOG=1: uma linha por segundo com os Present daquele segundo (medir
  * o benchmark sem o perfil, que custa desempenho). */
+static uint64_t g_buf_n[2], g_buf_bytes[2], g_buf_ns[2], g_buf_max[2];
 static uint64_t g_q_calls, g_q_false;   /* Query::GetData: chamadas e S_FALSE (ver q_GetData) */
 
 static void fps_log(void)
@@ -991,17 +1036,24 @@ uint64_t re5_frame_cap_next(uint64_t now, uint64_t prev, uint64_t period)
 /* Devolve quanto dormiu (ns), para o ADPF não contar a espera como trabalho. */
 static uint64_t frame_cap(void)
 {
-    static int64_t period = -1;
+    static int64_t period = -1, coop_period = -1;
     static uint64_t deadline;
     if (period < 0) {
         const char *e = getenv("RE5_FPS_CAP");
         long fps = e ? strtol(e, NULL, 10) : 0;
         period = fps > 0 && fps <= 1000 ? (int64_t)(1000000000LL / fps) : 0;
         if (period) RE5_INFO("d3d9", "limite de FPS: %ld (RE5_FPS_CAP)", fps);
+        /* Co-op: cada quadro manda pacotes ao parceiro. Sem teto o PC passa de 600 fps, inunda o Wi-Fi e o
+         * celular le estados com segundos de atraso (personagem desliza e teleporta). RE5_COOP_FPS=0 desliga. */
+        const char *c = getenv("RE5_COOP_FPS");
+        long cf = c && *c ? strtol(c, NULL, 10) : 60;
+        coop_period = cf > 0 && cf <= 1000 ? (int64_t)(1000000000LL / cf) : 0;
     }
-    if (!period) return 0;
+    int64_t period_now = period;
+    if (coop_period && steam_lan_coop_active() && (!period || coop_period > period)) period_now = coop_period;
+    if (!period_now) return 0;
     uint64_t start = re5_stat_now_ns();
-    deadline = re5_frame_cap_next(start, deadline, (uint64_t)period);
+    deadline = re5_frame_cap_next(start, deadline, (uint64_t)period_now);
     for (;;) {
         uint64_t now = re5_stat_now_ns();
         if (now >= deadline) break;
@@ -1019,7 +1071,10 @@ static uint64_t frame_cap(void)
  * RE5_FPS_LOG conta as chamadas de GetData e quantas devolveram S_FALSE ("ainda não").
  * RE5_QUERY_LAG=<n> (padrão 2 no Android, 0 no PC): evento emitido há n ou mais Present conta como
  * pronto ANTES de chamar o backend (evita lock/flush por D3DGETDATA_FLUSH); quem limita os quadros em
- * voo passa a ser o RE5VK_LATENCY / swapchain da DXVK. */
+ * voo passa a ser o RE5VK_LATENCY / swapchain da DXVK.
+ * Desligado no Android em 11/11 (suspeita de lixo por Lock(NOOVERWRITE) sobre dados que a GPU ainda
+ * lê): o lixo continuou igual e o fps do re5vk caiu muito, com uma thread a 99% (o jogo gira no
+ * GetData até a GPU acabar o quadro; no re5vk cada volta pega o mutex e consulta as fences). Voltou. */
 
 static int query_lag(void)
 {
@@ -1080,6 +1135,7 @@ static void d_Present(CPU *c)
 #if !defined(__ANDROID__)
     re5_lan_menu_draw(dev);
 #endif
+    re5_touch_ui_draw(dev);   /* toque nativo (Android por padrão; PC com RE5_TOUCH_NATIVE=1) */
     if (shot_wanted(g_presents + 1)) shot(dev, g_presents + 1);
     re5_dump_at_present(g_presents + 1);
     re5_capture_at_present(g_presents + 1);
@@ -1142,6 +1198,10 @@ static int lock_find(const d9_obj *o, uint32_t sub)
 }
 
 /* Copia a trava de volta para o host (se o guest podia escrever) e a remove. */
+/* RE5_FPS_LOG: a cópia da sombra para o buffer do host no Unlock (VB = 0, IB = 1): chamadas, bytes e tempo.
+ * O Unlock do vertex buffer foi o maior item de CPU do D3D9 no perfil de 23/11 (73 por s, ~800 us cada). */
+
+
 static void lock_finish(d9_obj *o, int idx)
 {
     d9_lock l = o->locks[idx];   /* a trava sai da lista antes da cópia, que roda sem o lock */
@@ -1180,10 +1240,20 @@ static void lock_finish(d9_obj *o, int idx)
             }
         } else {
             const uint8_t *g = re5_g2h(l.guest);
+            int is_buf = o->kind == D9K_VERTEXBUFFER || o->kind == D9K_INDEXBUFFER;
+            uint64_t b0 = re5_stats_on && is_buf ? re5_stat_now_ns() : 0;
             for (uint32_t z = 0; z < (l.slices ? l.slices : 1); z++) {
                 size_t base = (size_t)z * l.slice_pitch;
                 for (uint32_t r = 0; r < l.rows; r++)
-                    memcpy(l.host + base + (size_t)r * l.pitch, g + base + (size_t)r * l.pitch, l.row_bytes);
+                    re5_copy_big(l.host + base + (size_t)r * l.pitch, g + base + (size_t)r * l.pitch, l.row_bytes);
+            }
+            if (b0) {
+                int k = o->kind == D9K_INDEXBUFFER;
+                uint64_t by = (uint64_t)l.row_bytes * l.rows;
+                __atomic_fetch_add(&g_buf_n[k], 1, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&g_buf_bytes[k], by, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&g_buf_ns[k], re5_stat_now_ns() - b0, __ATOMIC_RELAXED);
+                if (by > g_buf_max[k]) g_buf_max[k] = by;
             }
         }
         RE5_BLOCKING_END();

@@ -41,12 +41,27 @@ if(ANDROID)
     add_library(re5 SHARED runtime/src/host/main.c)
     set_target_properties(re5 PROPERTIES LINKER_LANGUAGE CXX)
     target_link_libraries(re5 PRIVATE "-Wl,--whole-archive,$<TARGET_FILE:SDL2-static>,--no-whole-archive" re5_runtime re5_generated -lc++_static -lc++abi log)
+    # O libre5.so exporta ~74 mil simbolos (21,5 mil funcoes L_ do guest) e, sem -Bsymbolic, cada chamada entre
+    # elas passa por um stub de PLT (adrp+ldr+br indireto) e por um JUMP_SLOT resolvido na carga (BIND_NOW).
+    # Com -Bsymbolic-functions o lld liga as chamadas dentro da lib direto (bl). Nada interpõe simbolos do libre5.
+    option(RE5_ANDROID_BSYMBOLIC "Liga as chamadas internas do libre5.so direto, sem PLT" ON)
+    if(RE5_ANDROID_BSYMBOLIC)
+        target_link_options(re5 PRIVATE -Wl,-Bsymbolic-functions)
+    endif()
     if(TARGET hook_impl)
         add_dependencies(re5 hook_impl main_hook file_redirect_hook gsl_alloc_hook)
     endif()
 else()
     add_executable(re5 runtime/src/host/main.c)
     target_link_libraries(re5 PRIVATE re5_runtime re5_generated)
+endif()
+
+# Servidor de retransmissao do multiplayer (nao precisa do jogo): re5_server --port 27040
+if(NOT ANDROID)
+    add_executable(re5_server tools/re5_server/re5_server.c)
+    if(WIN32)
+        target_link_libraries(re5_server PRIVATE ws2_32)
+    endif()
 endif()
 
 # Vulkan no Windows: os d3d9.dll x64 da DXVK (scripts/build_dxvk.sh <versão>) vão

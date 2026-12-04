@@ -24,8 +24,10 @@
 
 #include "vk2_core.h"
 #include "vk2_blit_spv.h"
+#include "vk2_fsr.h"
 #include "re5/d3d9_bridge.h"
 #include "re5/vk_loader.h"
+#include "re5/lan_menu.h"
 #include "re5/thunks.h"
 #include "re5/guest_base.h"
 #include "re5/guest_memory.h"
@@ -961,6 +963,7 @@ static void swapchain_adopt(vk_device *d, const vk2_swapchain *sc)
     vkGetPhysicalDeviceFormatProperties(d->phys, d->swap_format, &fp);
     d->can_blit_to_swap = d->swap_has_transfer_dst && ((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0);
     present_pipe_create(d);
+    vk2_fsr_on_swapchain(d);   /* RE5VK2_FSR=1: pipelines do FSR para este formato (senão não faz nada) */
     RE5_INFO("vk2", "swapchain %ux%u, formato %d, %u imagens, %s (apresentação: %s)", d->swap_extent.width,
              d->swap_extent.height, (int)d->swap_format, d->nimages,
              sc->mode == VK_PRESENT_MODE_MAILBOX_KHR ? "MAILBOX" : sc->mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "IMMEDIATE" : "FIFO",
@@ -991,7 +994,8 @@ static void window_geometry(vk_device *d)
         set_geom = lib ? (int (*)(void *, int32_t, int32_t, int32_t))dlsym(lib, "ANativeWindow_setBuffersGeometry") : NULL;
     }
     frame_rate_hint(d->anw);
-    if (full || !set_geom || !d->anw || !d->pp.BackBufferWidth || !d->pp.BackBufferHeight) return;
+    /* FSR: a swapchain tem de ter o tamanho da tela; o upscale é do vk2, não do compositor. */
+    if (full || vk2_fsr_requested() || !set_geom || !d->anw || !d->pp.BackBufferWidth || !d->pp.BackBufferHeight) return;
     int r = set_geom(d->anw, (int32_t)d->pp.BackBufferWidth, (int32_t)d->pp.BackBufferHeight, 0);
     RE5_INFO("vk2", "buffer da janela %ux%u (o compositor escala para a tela): %s", d->pp.BackBufferWidth,
              d->pp.BackBufferHeight, r == 0 ? "ok" : "recusado");
@@ -1352,6 +1356,104 @@ static void surface_follow(vk_device *d)
 }
 #endif
 
+/* HUD de co-op (ping, pedido de entrada, avisos): o runtime monta retangulos opacos (re5_lan_hud_rects), aqui
+ * viram pixels na CPU, num staging do envio atual, e sao copiados por cima da imagem da swapchain depois do blit
+ * do quadro. Sem shader nem pipeline: nao depende do pipeline fixo que o vk2 nao tem. */
+#define HUD_MAX_RECTS 192
+#define HUD_PANELS    4
+static void vk2_hud_record(vk_device *d, VkCommandBuffer pcb, VkImage img)
+{
+    const VkFormat f = d->swap_format;
+    const int bgra = f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB;
+    const int rgba = f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_R8G8B8A8_SRGB;
+    if (!bgra && !rgba) return;
+    const int W = (int)d->swap_extent.width, H = (int)d->swap_extent.height;
+    static re5_lan_rect rects[HUD_MAX_RECTS];
+    uint32_t n = re5_lan_hud_rects((float)W, (float)H, rects, HUD_MAX_RECTS);
+    if (!n) return;
+
+    int did_barrier = 0;
+    for (int pn = 0; pn < HUD_PANELS; pn++) {
+        int bx0 = W, by0 = H, bx1 = 0, by1 = 0, any = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            if (rects[i].panel != pn) continue;
+            int x0 = (int)(rects[i].x0 + 0.5f), y0 = (int)(rects[i].y0 + 0.5f);
+            int x1 = (int)(rects[i].x1 + 0.5f), y1 = (int)(rects[i].y1 + 0.5f);
+            if (x0 < bx0) bx0 = x0;
+            if (y0 < by0) by0 = y0;
+            if (x1 > bx1) bx1 = x1;
+            if (y1 > by1) by1 = y1;
+            any = 1;
+        }
+        if (!any) continue;
+        if (bx0 < 0) bx0 = 0;
+        if (by0 < 0) by0 = 0;
+        if (bx1 > W) bx1 = W;
+        if (by1 > H) by1 = H;
+        const int pw = bx1 - bx0, ph = by1 - by0;
+        if (pw <= 0 || ph <= 0 || (long)pw * ph > 1600 * 260) continue;
+
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkDeviceSize off = 0;
+        uint8_t *px = vk2_stage(d, (VkDeviceSize)pw * ph * 4, 16, &buf, &off);
+        if (!px || !buf) continue;
+        memset(px, 0, (size_t)pw * ph * 4);
+        for (uint32_t i = 0; i < n; i++) {
+            if (rects[i].panel != pn) continue;
+            int x0 = (int)(rects[i].x0 + 0.5f), y0 = (int)(rects[i].y0 + 0.5f);
+            int x1 = (int)(rects[i].x1 + 0.5f), y1 = (int)(rects[i].y1 + 0.5f);
+            if (x0 < bx0) x0 = bx0;
+            if (y0 < by0) y0 = by0;
+            if (x1 > bx1) x1 = bx1;
+            if (y1 > by1) y1 = by1;
+            const uint32_t c = rects[i].color, a = c >> 24;
+            const uint32_t R = (c >> 16) & 255u, G = (c >> 8) & 255u, B = c & 255u;
+            for (int y = y0; y < y1; y++) {
+                uint8_t *row = px + ((size_t)(y - by0) * pw + (size_t)(x0 - bx0)) * 4;
+                for (int x = x0; x < x1; x++, row += 4) {
+                    uint32_t r = R, g = G, b = B;
+                    if (a != 255u) {   /* mistura sobre o que ja esta no painel (o fundo opaco) */
+                        const uint32_t dr = bgra ? row[2] : row[0], dg = row[1], db = bgra ? row[0] : row[2];
+                        r = (R * a + dr * (255u - a)) / 255u;
+                        g = (G * a + dg * (255u - a)) / 255u;
+                        b = (B * a + db * (255u - a)) / 255u;
+                    }
+                    row[0] = (uint8_t)(bgra ? b : r);
+                    row[1] = (uint8_t)g;
+                    row[2] = (uint8_t)(bgra ? r : b);
+                    row[3] = 255;
+                }
+            }
+        }
+        if (!did_barrier) {   /* o blit do quadro ja escreveu na imagem: escrita depois de escrita */
+            VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                  .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
+            vkCmdPipelineBarrier(pcb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL,
+                                 0, NULL);
+            did_barrier = 1;
+        }
+        VkBufferImageCopy reg = {
+            .bufferOffset = off,
+            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .imageOffset = {bx0, by0, 0},
+            .imageExtent = {(uint32_t)pw, (uint32_t)ph, 1},
+        };
+        vkCmdCopyBufferToImage(pcb, buf, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+    }
+}
+
+/* Há retângulos de HUD para este quadro? (o FSR só põe a imagem em TRANSFER_DST se for copiar o HUD) */
+static int vk2_hud_pending(vk_device *d)
+{
+    const VkFormat f = d->swap_format;
+    if (!d->swap_has_transfer_dst) return 0;
+    if (f != VK_FORMAT_B8G8R8A8_UNORM && f != VK_FORMAT_B8G8R8A8_SRGB && f != VK_FORMAT_R8G8B8A8_UNORM &&
+        f != VK_FORMAT_R8G8B8A8_SRGB)
+        return 0;
+    static re5_lan_rect rects[HUD_MAX_RECTS];
+    return re5_lan_hud_rects((float)d->swap_extent.width, (float)d->swap_extent.height, rects, HUD_MAX_RECTS) != 0;
+}
+
 static HRESULT STDMETHODCALLTYPE v_Present(IDirect3DDevice9 *self, const RECT *src, const RECT *dst, HWND over,
                                            const RGNDATA *dirty)
 {
@@ -1415,7 +1517,23 @@ static HRESULT STDMETHODCALLTYPE v_Present(IDirect3DDevice9 *self, const RECT *s
     VkCommandBuffer pcb = vk2_present_cmd(d);
     VkImage img = d->images[idx];
     int gen = vk2_layout_general();
-    if (d->can_blit_to_swap) {
+    /* RE5VK2_FSR=1: EASU (+ RCAS) no lugar do blit. Retorna 0 quando o quadro não precisa (1:1 na tela toda). */
+    const int fsr_done = vk2_fsr_requested() && vk2_fsr_record(d, pcb, bb, img, d->image_views[idx]);
+    if (fsr_done) {
+        VkImageLayout last = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        VkPipelineStageFlags last_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        VkAccessFlags last_acc = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        if (vk2_hud_pending(d)) {   /* o HUD de co-op é copiado por cima, como depois do blit */
+            image_barrier(pcb, img, last, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, last_stage, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          last_acc, VK_ACCESS_TRANSFER_WRITE_BIT);
+            vk2_hud_record(d, pcb, img);
+            last = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            last_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            last_acc = VK_ACCESS_TRANSFER_WRITE_BIT;
+        }
+        image_barrier(pcb, img, last, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, last_stage, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                      last_acc, 0);
+    } else if (d->can_blit_to_swap) {
         VkImageLayout bb_src = gen ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         vk2_img_transition(d, pcb, bb, 0, 1, 0, 1, bb_src, 0);
         image_barrier(pcb, img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -1429,6 +1547,7 @@ static HRESULT STDMETHODCALLTYPE v_Present(IDirect3DDevice9 *self, const RECT *s
         };
         vkCmdBlitImage(pcb, bb->image, bb_src, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
                        VK_FILTER_LINEAR);
+        vk2_hud_record(d, pcb, img);
         image_barrier(pcb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                       VK_ACCESS_TRANSFER_WRITE_BIT, 0);

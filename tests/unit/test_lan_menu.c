@@ -85,6 +85,17 @@ int main(int argc, char **argv)
     CHECK(!re5_lan_menu_is_open());
     CHECK(!press(SDL_SCANCODE_W));
     CHECK(!type("w"));
+    {   /* Sem pedido de entrada na tela, o painel de aceitar/recusar (usado no Android) nao pega nada. */
+        SDL_Event pe;
+        memset(&pe, 0, sizeof pe);
+        pe.type = SDL_KEYDOWN;
+        pe.key.keysym.scancode = SDL_SCANCODE_F10;
+        CHECK(!re5_lan_menu_pending_event(&pe));
+        pe.type = SDL_FINGERDOWN;
+        pe.tfinger.x = 0.5f;
+        pe.tfinger.y = 0.5f;
+        CHECK(!re5_lan_menu_pending_event(&pe));
+    }
     CHECK(press(SDL_SCANCODE_F12));
     CHECK(re5_lan_menu_is_open());
     CHECK(key(SDL_SCANCODE_F12, 0));

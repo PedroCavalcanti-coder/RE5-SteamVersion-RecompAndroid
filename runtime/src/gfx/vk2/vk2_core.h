@@ -137,6 +137,7 @@ typedef struct {
 /* ---- objetos COM do host ---- */
 
 typedef struct vk_device vk_device;
+typedef struct vk2_fsr vk2_fsr;   /* FSR 1.0 do Present (vk2_fsr.c) */
 
 enum { VKO_SURFACE = 1, VKO_TEXTURE, VKO_CUBE, VKO_VOLUME, VKO_VB, VKO_IB, VKO_DECL, VKO_VS, VKO_PS, VKO_QUERY };
 
@@ -293,6 +294,7 @@ struct vk_device {
     VkImageView present_view;   /* o que o present_set aponta */
     VkImageLayout present_img_layout;
     VkPipeline present_pipe;
+    vk2_fsr *fsr;              /* RE5VK2_FSR=1: pipelines e imagem do FSR (NULL = desligado) */
     VkSemaphore done[VK_MAX_IMAGES];
     VkSemaphore acquired[VK_SLOTS];
 
@@ -402,6 +404,7 @@ struct vk_device {
         uint64_t hash, gen;    /* gen != set_cache_gen: vaga */
         VkDescriptorSet set;
     } *set_cache;
+    struct { uint64_t hash, gen; } *set_tag;   /* sondagem compacta (16 B por slot): as entradas acima têm ~480 B */
     uint32_t set_cache_n, set_cache_cap;
     uint64_t set_cache_gen;   /* sobe a cada slot_begin (re5vk.c) */
     uint32_t pipe_hash_cap;

@@ -17,6 +17,9 @@ uint32_t re5_user32_android_window_flags(uint32_t base_flags, re5_gfx_backend gf
  * janela de verdade (RE5_HEADLESS). */
 struct SDL_Window *re5_user32_sdl_window(uint32_t hwnd);
 
+/* 1 se o jogo escondeu o cursor (partida); 0 em menu. */
+int re5_user32_is_cursor_hidden(void);
+
 /* Área cliente do HWND do guest. 0 = ok, -1 se o HWND não existe. */
 int re5_user32_client_size(uint32_t hwnd, int32_t *cw, int32_t *ch);
 

@@ -1158,6 +1158,75 @@ Faltando (270/270): nenhum. `re5 --census --missing` em 2026-10-21: `imports: 27
 - **Evidência:** PC, `RE5_GFX=dxvk RE5_FPS_LOG=1`: o menu passou de 120 fps (teto) para 320-385 fps; `ctest -R "d3d9|perf"` 4/4.
   Não medido no aparelho Android (lá o `RE5_FPS_CAP=60` do launcher continua valendo).
 
-## Release vk2-1 (2026-11-25): IMMEDIATE no Android — pico 59,3 / média 35,6 (medido pelo usuário, 90 s, A54)
-- Teste A/B/C: A (réplica do `app-vk2-4`) 53,6/33; B (commit `2657eae6` + correção do `d3d9.c`) 54,6/32,7; **C (B + `VK_PRESENT_MODE_IMMEDIATE_KHR` com FIFO de reserva) 59,3/35,6**.
-- O `2657eae6` não compilava no Android (`game_fps_cap_lift` dentro de `query_lag`); corrigido. Detalhes e como refazer: `docs/RELEASE_VK2.md`.
+## Mods por pasta (ptbr-texto, ptbr-dublagem) e extração com porcentagem no launcher (2026-11-25) — código pronto; **não testado no aparelho nem no jogo**
+- **Origem:** `bin_input/game com mods` é o jogo depois do instalador "Tradução e Dublagem do Resident Evil 5 Gold Edition"
+  (sobrescreve os arquivos do inglês; os originais ficam em `Backup/`). O jogo continua em `Language=English`; o pacote só troca os dados.
+- **Separação (sem tocar no jogo original):** `python3 scripts/build_ptbr_mods.py` compara com `bin_input/game` (MD5) e copia só o que muda
+  para `work/mods/ptbr-texto` (47 arquivos, 798 MB: `.arc` de texto/imagens, `font00_j.tex`, 3 vídeos, 6 texturas) e
+  `work/mods/ptbr-dublagem` (3147 arquivos, 371 MB: `sound/bgm/oto` e `sound/bgm_dc/oto`, 22 deles novos).
+- **Runtime:** `re5_vfs_set_overlays` / `RE5_MODS=<pasta>;<pasta>` (vfs.c): arquivo comum que exista na pasta de mod vence o do jogo;
+  diretórios e saves nunca. Os outros idiomas (`id/eng`, `id/spa`...) ficam intactos.
+- **Launcher:** cada pasta de `<jogo>/mods/` (`ptbr-texto`, `ptbr-dublagem`, outras) aparece no card **Mods** pelo nome, com uma chave
+  (`ModManager.java`; `mod.json` opcional com descrição/autores); as ligadas vão em `RE5_MODS` (`GameActivity`). O seletor de idioma voltou a ser só
+  o da interface. Card "Agradecimentos" com os créditos.
+- **Extração (launcher):** barra com porcentagem grande; tipo do arquivo pelos primeiros bytes (o seletor do Android dá nomes sem extensão e antes
+  caía no ZIP); removido o atalho que extraía `Download/game.rar` no lugar do arquivo escolhido; checagem de espaço antes (cópia para o cache e extração);
+  porcentagem também na cópia e no ZIP; erro do unrar com código explicado e as últimas linhas; cópia incompleta detectada; cache temporário apagado sempre.
+- **Evidência:** teste de overlay (prioridade, caixa, diretório, saves, limpar) passou compilando `vfs.c` no modo POSIX no PC; `vfs.c` compila no modo
+  Windows; `:app:compileDebugJavaWithJavac` ok. Extração e chaves **não** exercitadas no aparelho. `ctest -R vfs` só roda em Linux (o teste do vfs é `if(NOT WIN32)`); falta rodá-lo lá.
+- **Créditos** (Central de Traduções: MJay, WannaNowProductions, TyAgO-ExTrEmE, Brtraducoes/RevolutionJTG, Rask, ElevenLabs; dublagem por IA) no README, nos `mod.json` e no launcher.
+- **APK de teste:** `work/android/app-mods-1.apk` (NDK r27, `libre5.so` recompilada com o overlay). Pendente: copiar `work/mods/ptbr-*` para `<jogo>/mods/` no aparelho e conferir chaves, extração, texto, vozes e vídeos.
+
+## Launcher de PC: jogo + mods entram, zip pronto sai (2026-11-26) — PC: construção medida; **celular: não testado**
+
+O jogador dá a pasta do jogo (`re5dx9.clean.exe` + `nativePC_MT`) e mods; o `scripts/pc_builder.py` (janela:
+`scripts/pc_launcher.py`) devolve UM zip com o jogo, `mods/<nome>/` e `re5pack/{manifest.json,libre5.so}`. Só o código
+traduzido é compilado no PC do jogador; o resto vem do SDK pré-compilado (`scripts/make_sdk.py`, 390 MB com o NDK r27).
+
+| Item | Estado | Evidência |
+|---|---|---|
+| SDK Android arm64 | **FEITO** | `make_sdk.py` sobre `build/sdk-android` (runtime sem código gerado): 49 itens de link, clang 18.0.3 + lld; `pc_builder.py check` verde |
+| Construção do jogo real com o SDK | **FEITO** (PC) | exe de referência, `--mod` de teste: catálogo 625 s (70.660) + 1464 sementes → 72.124; lift ~11 min, **0 falhas de lift**, 181 arquivos de janela + tabela de dispatch; compilação 182 `.o`; ligação 2 s: `libre5.so` 81,7 MB. Total ~30 min (16 núcleos, 6 jobs) |
+| Equivalência com o caminho antigo | **FEITO** | `llvm-size`: `.text` 75,18 MB (novo) contra 74,53 MB (`build/android-arm64-ndk27`), `.data`/`.bss` iguais; 75.416 contra 75.413 símbolos exportados (3 funções a mais; o runtime mudou) |
+| Zip | **FEITO** (com jogo de teste pequeno) | 98 MB: exe, `nativePC_MT`, `mods/`, `re5pack/`; sem compressão, zip64; manifesto com SHA-256 do exe e do `.so` |
+| Limpeza | **FEITO** | temporários (877 MB de `.c`, objetos, catálogo) apagados; pasta do jogo intacta (testes + conferência) |
+| Exe com SHA desconhecido | **FEITO** | aviso em vez de recusa; o portão é o `recon` (proteção). Testes `test_pc_builder.py` (24 testes verdes) |
+| Prioridade dos mods | **código pronto** | manifesto `mods` (topo = vence); `ModManager.move` + ▲▼ no card; Java compila (`compileDebugJavaWithJavac`) |
+| `PackManager` (extrai, confere SHA do exe pelo manifesto, copia o `.so` para `filesDir/native`, `GameActivity` o carrega) | **código pronto; não testado no aparelho** | Java compila; nada rodou no celular |
+
+Achados: (1) o catálogo do zero **não** reproduz o do projeto sem `config/catalog_seeds.txt` (1.320 endereços; fora do git,
+D7; vai só no SDK/release); (2) o `ld.lld.exe` precisa de `libxml2.dll` (o `pc_builder.py check` agora roda o lld);
+(3) o FFmpeg de `build/ffmpeg` (Windows) é de outro MinGW e não liga com este gcc (`clock_gettime64`): o SDK Windows
+(llvm-mingw, decidido) exige recompilá-lo. Não feitos: SDK Windows, `.exe` único com janela (PyInstaller), limpeza do
+histórico do git (`b6c0da42`), o APK sem `libre5.so`, as strings novas em `i18n/*.json`.
+
+### RE5Builder.exe (PyInstaller) e licenças (2026-11-26)
+
+| Item | Estado | Evidência |
+|---|---|---|
+| `dist/RE5Builder/` (`RE5Builder.exe` janela + `re5-pipeline.exe` console + `sdk/`) | **FEITO**, 432 MB | `scripts/build_exe.py`; a janela abre (título conferido); a saída do tradutor chega em 2 s por pipe |
+| Equivalência do `.exe` com o Python | **FEITO** | `lift` completo pelo `.exe` (633 s, 72.121 funções, 0 falhas, 1.471 `RECOMP_TODO`): **183 arquivos comparados, 0 diferentes** do lift em Python; `re5_0000.c` igual ao `generated/src` do projeto |
+| Defeito achado e corrigido | **FEITO** | o lifter lê `tools/pcrecomp/runtime/recomp32_cpu/cpu.h`; sem ele desliga a análise de flags em silêncio (0 máscaras `_m(` no `.exe` contra 3527 só no `re5_0000.c`). Agora empacotado, e `check_sdk` o confere |
+| `THIRD_PARTY_NOTICES.txt` + tela "Licenças" no app | código pronto | `scripts/gen_notices.py` (75 KB); Java compila; tela não vista no celular |
+| `libhook_*.so` | origem confirmada | alvos do libadrenotools (BSD-2); nenhuma string do jogo |
+
+Pendências: origem do binário `unrar` (assets/unrar, libunrar.so) e texto da licença dele; `LICENSE` na raiz (README diz MIT);
+README mostra captura do benchmark com arte da Capcom; clique na janela e construção completa pelo `.exe` ainda não testadas.
+
+## Comparação original x porte na mesma DXVK 2.6.2 (2026-11-26, PC i7-13620H + RTX 4050, 1280x720 janela, qualidade baixa, benchmark embutido, 120 s)
+- Original (`re5dx9.exe`, DXVK 2.6.2 x86 oficial) 443,5 fps médio (p10 259, máx 954), 2,25 ms/quadro; porte (`re5.exe`, `RE5_GFX=dxvk RE5_DXVK=2.6.2`, lock do guest `hle`) 68,7 fps (p10 46, máx 136), 14,56 ms/quadro: **6,4x** em fps. PresentMon 2.6.0.
+- CPU por quadro: original 316,9% de um núcleo / 443 fps = 7,2 ms de CPU somada; porte 197,1% / 68,7 fps = 28,7 ms (**4x mais CPU por quadro**, e menos paralelismo: 2,0 contra 3,2 núcleos). Thread principal do porte 83% de um núcleo (pico 101%); no original a maior thread usa 55% e quatro threads passam de 24%.
+- GPU folgada nos dois (motor 3D ~15% nas amostras ativas), mas `MsGPUBusy` por quadro 5,9 ms no porte contra 1,1 ms no original: a cena pode não ser igual (não confirmado) ou o porte emite mais trabalho por quadro.
+- Original: 251 mil trocas de contexto/s e kernel 89,5%; porte: 56 mil e 23%. Memória: porte 1,7 GB privados contra 0,76 GB.
+- Limites: a cena não foi confirmada idêntica (as curvas de fps por 10 s diferem), uma rodada de cada. Scripts: `scripts/comparacao_rodada.ps1`, `scripts/comparacao_analisa_*.py`; dados em `work/comparacao_original_porte/rodadas/`.
+- **Porte com vk2 (`RE5_GFX=vk2`, mesma rodada de 120 s, IMMEDIATE, RTX 4050):** 177,3 fps médio (p10 147, máx 465), 5,64 ms/quadro (p99 8,1), contra 68,7 do porte na DXVK 2.6.2 (**2,6x**) e 443,5 do original (**vk2 chega a 40% do original**). CPU somada 263% de um núcleo = 14,8 ms por quadro (DXVK do porte 28,7; original 7,2). `MsGPUBusy` por quadro 2,19 ms (DXVK do porte 5,88; original 1,12). Maior thread 60% (a do porte na DXVK era 83%). Resta ~2x de CPU por quadro contra o original.
+- **Perfil do porte com vk2 no benchmark, PC (`RE5_PROFILE=20`, ~145 fps, 2026-11-26, `work/bench/prof_vk2_user/`):** das amostras com thread rodando, **código gerado do jogo 53-61%, handlers do host 28-31% (handlers D3D9/vk2 ≈ 23-28% do total: `DrawIndexedPrimitive` 8%, `DrawPrimitive` 3,4%, `SetTexture` 2,2%, `SetStreamSource` 1,7%), runtime/outros 10-15%, esperando o lock do HLE só 1-5%**. ~2 threads rodando por tick. Esperas por segundo: 31-62 mil sonos de `WaitForSingleObject` e ~1000 `Sleep` (~2,9 s dormidos/s); 137 mil contenções de CS por janela de 20 s, quase todas na CS de heap `0x337516B0` (SpinCount 4000, dona `g004278D0`) e na `0x2EDEF754` (SpinCount 0). `0x00F492A0` aparece com 9-18% das amostras mas é uma função de 2 instruções (`mov [..],imm; ret`): amostras de código gerado fora das funções mapeadas (artefato do mapeamento do perfil, já era 5,5% em 03/11); **não confirmei o que há ali**.
+- **Correção (2026-11-26): as rodadas do porte acima usaram `build/host-tests` (CMake `Debug`: runtime em `-O0`, só o código gerado em `-O1`).** Refeitas com `build/host-rel` (`RelWithDebInfo`, runtime `-O2`), mesmo benchmark, 120 s, PresentMon: **porte vk2 231,3 fps (p10 170, 4,32 ms/quadro, p99 7,25)**, **porte DXVK 2.6.2 116,1 fps (p10 58, 8,61 ms/quadro, p99 20,8)**, original 443,5 fps (2,25 ms/quadro). Porte vk2 = 52% do original e 2,0x a DXVK; DXVK do porte = 26% do original. Contadores por thread dessas duas rodadas **não valem**: os CSV foram acrescentados aos das rodadas Debug (mesma pasta). O build de teste `host-tests` não deve ser usado para medir desempenho.
+- **Perfil do porte com vk2 no build otimizado (`build/host-rel`, `RE5_PROFILE=20`, benchmark, ~165 fps com o perfil ligado; `work/bench/prof_vk2_rel/`):** amostras de threads rodando: **código gerado 66-72%, handlers do host 20-26% (D3D9: `DrawIndexedPrimitive` 8,3%, `SetTexture` 2,9%, `SetStreamSource` 2,9%, `DrawPrimitive` 2,7%, `Set*ShaderConstantF` 1,8%), runtime/outros 6%, esperando o lock do HLE 1,4-2%**; ~1,7 threads rodando por tick. Dentro do código gerado (98 mil amostras, por símbolo com `addr2line`): corpo das funções do jogo 60%, **acessos à memória do guest (`rd32`/`wr32`/`rdss`/`re5_ga_narrow`, já inlined) 29%**, helpers de x87/SSE ~7%. Por instrução do guest (`prof_lines.py`): 53% das amostras caem em linhas sem instrução x86 (prólogo/glue), 10% desvios, 10% SSE, 9% inteiro, 6,5% inteiro com memória, 5,7% call/dispatch. `0x00F492A0` (9,8%) continua sendo o balde de endereços além da última função gerada (artefato de `pf_find`).
+- **Perfil dos handlers D3D9/vk2 por endereço (2026-11-26, `build/host-rel`, vk2, `RE5_PROFILE_HRIPS=<arquivo>` novo em `thread.c` + `scripts/prof_symbolize.py`; `work/bench/prof_vk2_h/`):** 16,6 mil amostras dentro de handlers. **32% eram a própria instrumentação do `RE5_FPS_LOG`** (`now_ns` 26,8%, `re5_stat_now_ns` 3,5%, `re5_stat_add_thread` 1,4%): com o log ligado a camada D3D9 parece ~1,5x mais cara do que é; **medir desempenho sem `RE5_FPS_LOG`** (PresentMon). Sem a instrumentação, os maiores: `prepare` 16,7%, busca de objeto COM pelo ponteiro do guest (`obj_of`+`read_slot`+`self_obj`+`refs_owner`+`handle_table.c`) ~21%, hashes (`fnv` da chave do pipeline, `set_cache_slot`, `pass_hash`) ~12%, `tex_is_depth` 4%, `vk2_img_needs_barrier` 3,8%.
+- **Mudança (vk2_draw.c):** a chave do pipeline (~300 bytes) e a declaração de vértices passam a ser hasheadas por palavras de 64 bits (`hash_words`) em vez de FNV byte a byte. Só vale em memória. `ctest -R "vk2|d3d9"` 11/11. **Ganho de fps não medido** (esperado pequeno, ~2% da CPU dos handlers).
+- **A/B das duas mudanças de CPU do vk2/D3D9 (2026-11-26, `build/host-rel`, vk2, 1280x720 baixa, benchmark do jogo, 90 s, média lida pelo usuário):** referência (`RE5_D9_TLCACHE=0 RE5VK2_FNV_HASH=1`) **259,9 fps**; nova (cache de objetos por thread em `obj_of` + hash por palavras da chave do pipeline) **262,2 fps** (+0,9%, uma rodada cada: dentro do ruído). As duas mudanças ficam ligadas por padrão e podem ser desligadas pelas chaves.
+- **Código gerado em `-O2` contra `-O1` (2026-11-26, PC, GCC, vk2, benchmark do jogo, 90 s, média lida pelo usuário, uma rodada cada):** `-O1` 262,2 fps; **`-O2` 279,2 fps (+6,5%)**; o `re5.exe` ficou 2,4% menor (1,374 GB contra 1,408 GB). O A/B anterior de 259,9 contra 262,2 sugere ruído de ~1-2%. Log do `-O2`: sem erros além da trilha de saída do `ExitProcess`; 36.096 Present contra 35.675 da referência. **Só PC/GCC:** o Android usa clang 18 (NDK r27) e `RE5_GENERATED_OPT=-O1`; precisa de medida no A54 antes de mudar o padrão. Nota: nas rodadas do benchmark, o jogo faz `Reset` para 800x600 depois do título (visto nos logs do porte e da referência), qualquer que seja o `Resolution` do config; **não confirmei a resolução do benchmark do original**.
+
+## Release PC release-pc-1 (2026-11-26): código gerado em -O2 vira o padrão
+- Benchmark do jogo (vk2, PC, 90 s): **279,2 fps** com `-O2` contra 262,2 com `-O1` (+6,5%). `RE5_GENERATED_OPT` passa a `-O2` por padrão em `generated/CMakeLists.txt`; builds `host-rel` (-O1) e `windows-x64` apagados; `docs/RELEASE_PC.md` guarda como refazer. Android: APK `-O2` gerado para teste no A54 (**não medido**).

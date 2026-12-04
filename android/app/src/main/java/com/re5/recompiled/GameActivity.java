@@ -17,6 +17,7 @@ import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.InputDevice;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -70,6 +71,7 @@ public class GameActivity extends SDLActivity {
     private int lastPresents = 0;
     private long lastHudTime = 0;
     private long lastProcCpuTicks = -1, lastCpuWallMs = 0;
+    private final java.util.Map<Integer, Long> lastThreadTicks = new java.util.HashMap<>();
     private TextView hudMs;
     private int hudItems;
     // Multiplayer LAN: sem o MulticastLock o Wi-Fi do Android descarta broadcast UDP (a busca de
@@ -88,6 +90,20 @@ public class GameActivity extends SDLActivity {
     @Override
     protected String[] getLibraries() {
         return new String[] { "re5" };
+    }
+
+    /** Com pacote do PC o jogo traduzido vem dele (área interna do app); sem pacote, do próprio APK. */
+    @Override
+    public void loadLibraries() {
+        String p = PackManager.libPath(this);
+        if (p != null) System.load(p);
+        else super.loadLibraries();
+    }
+
+    @Override
+    protected String getMainSharedObject() {
+        String p = PackManager.libPath(this);
+        return p != null ? p : super.getMainSharedObject();
     }
 
     @Override
@@ -117,10 +133,16 @@ public class GameActivity extends SDLActivity {
                     WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD);
         }
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+        SDLActivity.sForceImmersive = true;
+        if (Build.VERSION.SDK_INT >= 30)
+            getWindow().getAttributes().layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        else
+            getWindow().getAttributes().layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
 
         gameDir = getIntent().getStringExtra("GAME_DIR");
         if (gameDir == null) gameDir = GameStorage.gameDir(this).getAbsolutePath();
         GameStorage.provisionCleanFromAssets(this, new File(gameDir));
+        TouchConfig.export(this, new File(gameDir, "touch_layout.cfg"));   // layout/opções do toque nativo (runtime C)
 
         super.onCreate(savedInstanceState);
         if (isFinishing()) return;   // recriada pelo sistema: shouldStartGame recusou
@@ -130,15 +152,6 @@ public class GameActivity extends SDLActivity {
         } catch (Throwable ignored) {}
 
         SharedPreferences prefs = getSharedPreferences("re5_settings", MODE_PRIVATE);
-        // Vibração (Configurações > Controles): o runtime lê RE5_RUMBLE (0 = desligada), RE5_RUMBLE_POWER (% máxima) e
-        // RE5_RUMBLE_PHONE (celular vibra quando só há o controle de toque).
-        try {
-            float vp = Math.max(0.1f, Math.min(1f, prefs.getFloat("vib_power", 1f)));
-            boolean vib = prefs.getBoolean("vib_enabled", true);
-            nativeSetenv("RE5_RUMBLE", vib ? "1" : "0");
-            nativeSetenv("RE5_RUMBLE_POWER", String.valueOf(Math.round(vp * 100)));
-            if (vib && prefs.getBoolean("vib_phone", false)) nativeSetenv("RE5_RUMBLE_PHONE", "1");
-        } catch (Throwable ignored) {}
         // Modo paralelo: as threads do jogo rodam em paralelo, com lock apenas no HLE.
         // Garante uso pleno dos núcleos da CPU (Cortex-A78) e alimenta a GPU com alta taxa de quadros.
         if (prefs.getBoolean("parallel_mode", true)) {
@@ -151,24 +164,77 @@ public class GameActivity extends SDLActivity {
         // vale direto; repassá-lo como RE5_CPUS só reduziria os núcleos vistos (o padrão é 2). Sem o
         // modo paralelo o jogo vê 2 de propósito: as threads se revezam num lock só.
         // Vídeo (launcher, aba Gráficos): renderizador, limite de FPS, apresentação e quadros em voo.
-        setenvPref(prefs, "gfx_renderer", "RE5_GFX");
+        // Renderizador: a DXVK 1.9.2b (libdxvk_d3d9.so) é o único; RE5_GFX=gl só com tradutor externo (re5_env.txt).
+        /* hibrido4: sem limite por padrão, como o hibrido3 (45/32 fps no A54). A integração punha 60 quando o
+         * usuário nunca escolheu; quem quiser poupar bateria escolhe 30/45/60 em Configurações > Gráficos. */
         setenvPref(prefs, "gfx_fps_cap", "RE5_FPS_CAP");
-        setenvPref(prefs, "gfx_present", "RE5VK_PRESENT");
-        setenvPref(prefs, "gfx_latency", "RE5VK_LATENCY");
+        setenvPref(prefs, "gfx_renderer", "RE5_GFX");               // "" = DXVK (padrão); "vk2" = Vulkan 1.1 nativo
+        setenvPref(prefs, "gfx_precompile", "RE5VK2_PRECOMPILE");   // "" = segundo plano; "wait" = antes de entrar; "0" = desligada
+        // FSR 1.0 (só no vk2): launcher, aba Gráficos. A escala já foi gravada como Resolution no config.ini;
+        // RE5VK2_FSR_SCALE só deixa o vk2 conferir isso no log.
+        if (prefs.getBoolean("fsr_enabled", false)) {
+            try { nativeSetenv("RE5VK2_FSR", "1"); } catch (Throwable ignored) {}
+            setenvPref(prefs, "fsr_sharp", "RE5VK2_FSR_SHARP");   // "" = padrão (0,6); "0" = sem RCAS
+            setenvPref(prefs, "fsr_scale", "RE5VK2_FSR_SCALE");
+            if (prefs.getBoolean("fsr_fill", true)) {
+                try { nativeSetenv("RE5VK2_FSR_FILL", "1"); } catch (Throwable ignored) {}
+            }
+        }
+        // Mods: o launcher já copiou os arquivos dos mods ligados para a pasta do jogo (ModInstaller); nada de RE5_MODS aqui.
+        applyCacheDirs();
         applyVulkanDriverEnv(prefs);
-        boolean hudEnabled = prefs.getBoolean("hud_enabled", true);
+        java.util.Set<String> flags = envFlags();
+        // Opção do launcher "Sistema de controles": "java" = controles clássicos do app; o runtime lê RE5_TOUCH_JAVA.
+        // O renderizador vk2 não implementa o desenho que o toque nativo usa (SetFVF/DrawPrimitiveUP; ver
+        // runtime/src/win32/touch_ui_draw.c): com ele os controles são os da View, que desenham por conta própria.
+        boolean vk2 = "vk2".equals(prefs.getString("gfx_renderer", "")) || flags.contains("RE5_GFX=vk2");
+        boolean javaTouch = !"native".equals(prefs.getString("touch_mode", "")) || flags.contains("RE5_TOUCH_JAVA=1") || vk2;
+        if (vk2) Log.i(TAG, "renderizador vk2: controles em View (o toque nativo ainda não desenha no vk2)");
+        if (javaTouch) {
+            try { nativeSetenv("RE5_TOUCH_JAVA", "1"); } catch (Throwable ignored) {}
+        }
+        // Configurações > Controles / Multiplayer: tipo de controle na tela e rede (o runtime lê RE5_NO_TOUCH, RE5_LAN_OFF, RE5_BT_OFF).
+        boolean touchOff = "off".equals(prefs.getString("touch_mode", ""));
+        boolean lanOn = prefs.getBoolean("lan_enabled", true);
+        // Vibração: o runtime lê RE5_RUMBLE (0 = desligada), RE5_RUMBLE_POWER (% máxima) e RE5_RUMBLE_PHONE (celular sem controle).
+        vibPower = Math.max(0.1f, Math.min(1f, prefs.getFloat("vib_power", 1f)));
+        try {
+            nativeSetenv("RE5_RUMBLE", prefs.getBoolean("vib_enabled", true) ? "1" : "0");
+            nativeSetenv("RE5_RUMBLE_POWER", String.valueOf(Math.round(vibPower * 100)));
+            if (prefs.getBoolean("vib_enabled", true) && prefs.getBoolean("vib_phone", false)) nativeSetenv("RE5_RUMBLE_PHONE", "1");
+        } catch (Throwable ignored) {}
+        if (touchOff) { try { nativeSetenv("RE5_NO_TOUCH", "1"); } catch (Throwable ignored) {} }
+        if (!lanOn) { try { nativeSetenv("RE5_LAN_OFF", "1"); } catch (Throwable ignored) {} }
+        if (!lanOn || !prefs.getBoolean("lan_bluetooth", true)) { try { nativeSetenv("RE5_BT_OFF", "1"); } catch (Throwable ignored) {} }
+        boolean lean = flags.contains("RE5_LEAN=1");
+        // Toque nativo (runtime C, sem View por cima do jogo) é o padrão; RE5_TOUCH_JAVA=1 volta à TouchControlsView.
+        boolean noTouch = lean || touchOff || !javaTouch || flags.contains("RE5_NO_TOUCH=1");
+        boolean noHud = lean || flags.contains("RE5_NO_HUD=1");         // monitor de desempenho
+        boolean noOverlay = lean || flags.contains("RE5_NO_OVERLAY=1"); // tela de carregamento + leitor de log
+        boolean noMisc = lean || flags.contains("RE5_NO_MISC=1");       // vigia de controles + locks de Wi-Fi
+        if (lean) {
+            /* RE5_LEAN=1 no re5_env.txt: só o jogo. Sem controles na tela, monitor, tela de carregamento,
+             * leitor de log, vigia de controles nem locks de Wi-Fi: nenhum custo de Java durante o jogo
+             * (teste do 23/11: o Java do app parece custar ~3 fps no A54). Entrada só por controle/teclado. */
+            Log.i(TAG, "modo RE5_LEAN: só o jogo (sem controles na tela, monitor nem tela de carregamento)");
+            return;
+        }
+        boolean hudEnabled = prefs.getBoolean("hud_enabled", true) && !noHud;
         hudItems = prefs.getInt("hud_items", HudPrefs.DEFAULT_ITEMS);
 
-        TouchControlsView touch = new TouchControlsView(this);
-        touchView = touch;
-        ControlsOptions.apply(this, touch);
-        touch.setOnMenuToggleListener(this::toggleOverlay);
-
-        overlay = buildOverlay();
+        TouchControlsView touch = null;
+        if (!noTouch) {
+            touch = new TouchControlsView(this);
+            touchView = touch;
+            ControlsOptions.apply(this, touch);
+        }
+        if (!noOverlay) overlay = buildOverlay();
 
         if (mLayout != null) {
-            mLayout.addView(touch, new RelativeLayout.LayoutParams(
-                    RelativeLayout.LayoutParams.MATCH_PARENT, RelativeLayout.LayoutParams.MATCH_PARENT));
+            if (touch != null) {
+                mLayout.addView(touch, new RelativeLayout.LayoutParams(
+                        RelativeLayout.LayoutParams.MATCH_PARENT, RelativeLayout.LayoutParams.MATCH_PARENT));
+            }
 
             if (hudEnabled) {
                 hudLayout = buildTelemetryHUD();
@@ -179,28 +245,119 @@ public class GameActivity extends SDLActivity {
                 hudHandler.post(hudRunnable);
             }
 
-            mLayout.addView(overlay, new RelativeLayout.LayoutParams(
-                    RelativeLayout.LayoutParams.MATCH_PARENT, RelativeLayout.LayoutParams.MATCH_PARENT));
+            if (overlay != null) {
+                mLayout.addView(overlay, new RelativeLayout.LayoutParams(
+                        RelativeLayout.LayoutParams.MATCH_PARENT, RelativeLayout.LayoutParams.MATCH_PARENT));
+            }
         }
 
-        startLogReader();
-        watchInputDevices();
-        acquireNetworkLocks();
+        if (!noOverlay) startLogReader();
+        if (!noMisc) {
+            watchInputDevices();
+            if (lanOn) acquireNetworkLocks();
+        }
     }
 
-    private android.os.Vibrator phoneVibrator;
+    /** Caches de shader, pipeline e textura no cache do app (Configurações > Apps > Limpar cache
+     *  apaga só eles, sem tocar no jogo nem nos saves). Antes ficavam em files/; o que sobrou lá
+     *  é apagado uma vez. O re5_env.txt ainda pode apontar outro lugar (lido depois). */
+    private void applyCacheDirs() {
+        File cache = getCacheDir();
+        File dxvk = new File(cache, "dxvk");
+        //noinspection ResultOfMethodCallIgnored
+        dxvk.mkdirs();
+        try {
+            nativeSetenv("DXVK_STATE_CACHE_PATH", dxvk.getAbsolutePath());
+            nativeSetenv("MESA_SHADER_CACHE_DIR", new File(cache, "mesa").getAbsolutePath());   // drivers Turnip
+            // vk2: VkPipelineCache, manifesto de shaders (pré-compilação) e cache de texturas ETC2
+            File vk2 = new File(cache, "vk2");
+            //noinspection ResultOfMethodCallIgnored
+            new File(vk2, "tex").mkdirs();
+            nativeSetenv("RE5VK2_CACHE_DIR", vk2.getAbsolutePath());
+            nativeSetenv("RE5VK2_TEX_CACHE_DIR", new File(vk2, "tex").getAbsolutePath());
+        } catch (Throwable t) {
+            Log.w(TAG, "caches: " + t);
+        }
+        File files = getFilesDir();
+        File[] old = {new File(files, "texcache"), new File(files, "dxvk"), new File(files, "re5vk.pcache"),
+                new File(files, "re5vk.pcache.tmp")};
+        new Thread(() -> {
+            for (File f : old) if (f.exists()) GameStorage.deleteTree(f);
+        }, "re5-cache-migrate").start();
+    }
+
+    /** Linhas "CHAVE=VALOR" do re5_env.txt da pasta do jogo. Chaves do Java (testes de custo do app):
+     *  RE5_LEAN=1 (só o jogo, tudo abaixo), RE5_NO_TOUCH=1, RE5_NO_HUD=1, RE5_NO_OVERLAY=1, RE5_NO_MISC=1. */
+    private java.util.Set<String> envFlags() {
+        java.util.Set<String> out = new java.util.HashSet<>();
+        try (BufferedReader br = new BufferedReader(new FileReader(new File(gameDir, "re5_env.txt")))) {
+            String l;
+            while ((l = br.readLine()) != null) out.add(l.trim());
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    private android.os.Vibrator tickVibrator;
+    private float vibPower = 1f;
 
     /** Chamado pelo runtime quando o jogo pede vibração e não há controle físico (Vibração do celular nas configurações). */
     @SuppressWarnings("unused")
     public void vibratePhone(int amplitude, int ms) {
         try {
-            if (phoneVibrator == null) phoneVibrator = (android.os.Vibrator) getSystemService(VIBRATOR_SERVICE);
-            if (phoneVibrator == null || !phoneVibrator.hasVibrator()) return;
-            if (amplitude <= 0) { phoneVibrator.cancel(); return; }
-            if (Build.VERSION.SDK_INT >= 26) Rumble.play(phoneVibrator, amplitude, ms);
-            else phoneVibrator.vibrate(Math.max(20, ms));
+            if (tickVibrator == null) tickVibrator = (android.os.Vibrator) getSystemService(VIBRATOR_SERVICE);
+            if (tickVibrator == null || !tickVibrator.hasVibrator()) return;
+            if (amplitude <= 0) { tickVibrator.cancel(); return; }
+            if (Build.VERSION.SDK_INT >= 26) Rumble.play(tickVibrator, amplitude, ms);
+            else tickVibrator.vibrate(Math.max(20, ms));
         } catch (Exception ignored) {
         }
+    }
+
+    /** Chamado pelo runtime (JNI direto, 1 vez por toque) no toque nativo: sem View, sem camada. */
+    @SuppressWarnings("unused")
+    public void vibrateTick() {
+        try {
+            if (tickVibrator == null) tickVibrator = (android.os.Vibrator) getSystemService(VIBRATOR_SERVICE);
+            if (tickVibrator == null || !tickVibrator.hasVibrator()) return;
+            if (Build.VERSION.SDK_INT >= 29) {
+                tickVibrator.vibrate(android.os.VibrationEffect.createPredefined(android.os.VibrationEffect.EFFECT_TICK));
+            } else if (Build.VERSION.SDK_INT >= 26) {
+                tickVibrator.vibrate(android.os.VibrationEffect.createOneShot(12, android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+            } else {
+                tickVibrator.vibrate(12);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Esconde a barra de status e a de navegação (voltam com um deslize e somem sozinhas). */
+    private void hideSystemBars() {
+        android.view.Window w = getWindow();
+        if (Build.VERSION.SDK_INT >= 30) {
+            w.setDecorFitsSystemWindows(false);
+            android.view.WindowInsetsController c = w.getInsetsController();
+            if (c != null) {
+                c.hide(android.view.WindowInsets.Type.systemBars());
+                c.setSystemBarsBehavior(android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            }
+        } else {
+            w.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) hideSystemBars();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        hideSystemBars();
     }
 
     private void setenvPref(SharedPreferences prefs, String key, String env) {
@@ -211,24 +368,78 @@ public class GameActivity extends SDLActivity {
         } catch (Throwable ignored) {}
     }
 
+    // Driver Vulkan customizado (Adreno e Mali). O carregamento é nativo (vk_loader.c); aqui ficam a decisão, a proteção
+    // contra driver que derruba o jogo e o aviso quando ele não foi usado. docs/INTEGRACAO_DRIVERS_GPU.md.
+    private int driverStatusPolls;
+    private final Runnable driverStableRunnable = () -> GpuDriverManager.endLaunch(GameActivity.this);
+    private final Runnable driverStatusRunnable = new Runnable() {
+        @Override public void run() {
+            GpuDriverManager.LoadStatus st = GpuDriverManager.readStatus(GameActivity.this);
+            if (st != null && st.state.equals("fallback")) {
+                Log.w(TAG, "driver Vulkan customizado não usado: " + st.reason);
+                toastLong(L.t("O driver de GPU customizado não foi usado: ") + GpuDriverManager.describeReason(st.reason)
+                        + L.t(". O jogo está com o driver do sistema."));
+                return;
+            }
+            if (st != null && st.state.equals("custom")) {
+                Log.i(TAG, "driver Vulkan customizado em uso: " + st.device + " Vulkan " + st.api);
+                return;
+            }
+            if (++driverStatusPolls < 75) hudHandler.postDelayed(this, 2000);
+        }
+    };
+
+    private void toastLong(String msg) {
+        try {
+            android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_LONG).show();
+        } catch (Throwable ignored) {}
+    }
+
     private void applyVulkanDriverEnv(SharedPreferences prefs) {
         try {
+            boolean adreno = GpuInfo.isAdreno();
             String nativeLibDir = getApplicationInfo().nativeLibraryDir;
             if (nativeLibDir != null && !nativeLibDir.isEmpty()) {
                 nativeSetenv("RE5VK_HOOK_DIR", nativeLibDir);
             }
-            GpuDriverManager.DriverInfo drv = GpuDriverManager.getSelected(this, prefs.getString("gfx_driver_id", ""));
-            if (drv != null) {
-                File tmpDir = new File(getCacheDir(), "adrenotools_tmp");
-                //noinspection ResultOfMethodCallIgnored
-                tmpDir.mkdirs();
-                nativeSetenv("RE5VK_DRIVER_PATH", drv.driverPathWithSlash());
-                nativeSetenv("RE5VK_DRIVER_LIB", drv.libraryName);
-                nativeSetenv("RE5VK_DRIVER_TMP", tmpDir.getAbsolutePath());
-            }
-            if (prefs.getBoolean("gfx_adreno_turbo", false)) {
+            if (adreno && prefs.getBoolean("gfx_adreno_turbo", false)) {
                 nativeSetenv("RE5VK_ADRENO_TURBO", "1");
             }
+
+            GpuDriverManager.clearStatus(this);
+            String crashed = GpuDriverManager.blockIfPreviousCrashed(this);
+            if (crashed != null) {
+                GpuDriverManager.DriverInfo c = GpuDriverManager.getSelected(this, crashed);
+                toastLong(L.t("O jogo fechou nos primeiros segundos com o driver de GPU ")
+                        + (c != null ? c.displayLabel() : crashed)
+                        + L.t(". Ele foi desativado e o jogo usa o driver do sistema; escolha-o de novo em Configurações para tentar outra vez."));
+            }
+            String id = prefs.getString(GpuDriverManager.PREF_ID, "");
+            if (id == null || id.isEmpty()) return;
+            if (GpuDriverManager.isBlocked(this, id)) {
+                Log.w(TAG, "driver Vulkan customizado '" + id + "' desativado (o jogo caiu na vez anterior)");
+                return;
+            }
+            GpuDriverManager.DriverInfo drv = GpuDriverManager.getSelected(this, id);
+            if (drv == null) {
+                Log.w(TAG, "driver Vulkan customizado '" + id + "' ausente ou inválido: usando o do sistema");
+                toastLong(L.t("O driver de GPU escolhido não está mais instalado ou ficou inválido; o jogo usa o driver do sistema."));
+                return;
+            }
+            File tmpDir = new File(getCacheDir(), "adrenotools_tmp");
+            //noinspection ResultOfMethodCallIgnored
+            tmpDir.mkdirs();
+            nativeSetenv("RE5VK_DRIVER_PATH", drv.driverPathWithSlash());
+            nativeSetenv("RE5VK_DRIVER_LIB", drv.libraryName);
+            nativeSetenv("RE5VK_DRIVER_TMP", tmpDir.getAbsolutePath());
+            nativeSetenv("RE5VK_DRIVER_STATUS", GpuDriverManager.statusFile(this).getAbsolutePath());
+            String redirect = drv.redirectDirOrNull();
+            if (redirect != null) nativeSetenv("RE5VK_DRIVER_REDIRECT", redirect);
+            Log.i(TAG, "driver Vulkan customizado pedido: " + drv.displayLabel() + " (" + drv.driverPathWithSlash() + drv.libraryName + ")");
+
+            GpuDriverManager.beginLaunch(this, id);
+            hudHandler.postDelayed(driverStableRunnable, GpuDriverManager.STABLE_AFTER_MS);
+            hudHandler.postDelayed(driverStatusRunnable, 2000);
         } catch (Throwable t) {
             Log.w(TAG, "driver env: " + t);
         }
@@ -279,6 +490,7 @@ public class GameActivity extends SDLActivity {
     /** Chamado pelo runtime (ExitProcess, kernel32.c) na thread do jogo, logo antes do exit(). */
     @SuppressWarnings("unused")
     public void onNativeExit() {
+        GpuDriverManager.endLaunch(this);   // saída normal: não é queda do driver
         java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
         runOnUiThread(() -> {
             finish();
@@ -294,6 +506,9 @@ public class GameActivity extends SDLActivity {
     protected void onDestroy() {
         readingLog = false;
         hudHandler.removeCallbacks(hudRunnable);
+        hudHandler.removeCallbacks(driverStatusRunnable);
+        hudHandler.removeCallbacks(driverStableRunnable);
+        if (isFinishing()) GpuDriverManager.endLaunch(this);
         releaseNetworkLocks();
         InputManager im = (InputManager) getSystemService(INPUT_SERVICE);
         if (im != null) im.unregisterInputDeviceListener(deviceListener);
@@ -358,9 +573,53 @@ public class GameActivity extends SDLActivity {
         if (already.length() > 0) startupNotice = L.t("Conectado: ") + already;
     }
 
+    /** Chamado pelo runtime (JNI) pelo multiplayer LAN: quem quer entrar, quem entrou, falhas. */
+    @SuppressWarnings("unused")
+    public void showNotice(final String text) {
+        runOnUiThread(() -> android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_LONG).show());
+    }
+
+    // ---- enlace Bluetooth do multiplayer LAN (runtime/src/win32/bt_link.c chama por JNI) ----
+    private BtLink btLink;
+    private boolean btAsked;
+
+    /** Conecta ou aceita (host). false = ainda nao: o runtime tenta de novo a cada 2 s. */
+    @SuppressWarnings("unused")
+    public boolean btOpen(String cfg) {
+        if (Build.VERSION.SDK_INT >= 31
+                && checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            if (!btAsked) {
+                btAsked = true;
+                runOnUiThread(() -> requestPermissions(new String[]{android.Manifest.permission.BLUETOOTH_CONNECT}, 4711));
+            }
+            return false;
+        }
+        if (btLink == null) btLink = new BtLink();
+        return btLink.open(this, cfg);
+    }
+
+    @SuppressWarnings("unused")
+    public byte[] btRead() {
+        BtLink l = btLink;
+        return l != null ? l.read() : null;
+    }
+
+    @SuppressWarnings("unused")
+    public boolean btWrite(byte[] d) {
+        BtLink l = btLink;
+        return l != null && l.write(d);
+    }
+
+    @SuppressWarnings("unused")
+    public void btClose() {
+        BtLink l = btLink;
+        if (l != null) l.close();
+    }
+
     private void notice(String text) {
         Log.i(TAG, text);
         if (touchView != null) touchView.showNotice(text);
+        else runOnUiThread(() -> android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_SHORT).show());
     }
 
     /** HUD de desempenho: FPS, ms por quadro, CPU do processo, GPU (uso e MHz) e RAM, conforme
@@ -423,14 +682,19 @@ public class GameActivity extends SDLActivity {
         hudRam.setText(rssKb >= 1024 * 1024 ? String.format(Locale.US, L.t("%.2f GB"), rssKb / (1024.0f * 1024.0f))
                                             : String.format(Locale.US, L.t("%d MB"), rssKb / 1024));
 
-        // CPU: tempo de CPU do processo / tempo real, em % de todos os núcleos (100% = todos cheios)
+        // CPU: tempo de CPU do processo / tempo real, em % de todos os núcleos (100% = todos cheios),
+        // e a thread mais ocupada em % de um núcleo (perto de 100 = essa thread é o limite do fps).
         long ticks = HudPrefs.processCpuTicks();
         long wall = SystemClock.elapsedRealtime();
+        HudPrefs.BusiestThread top = HudPrefs.busiestThread(lastThreadTicks, wall - lastCpuWallMs);
         if (ticks >= 0 && lastProcCpuTicks >= 0 && wall > lastCpuWallMs) {
             float cpuMs = (ticks - lastProcCpuTicks) * 10f;   // 1 tick = 10 ms (USER_HZ 100)
             int cores = Runtime.getRuntime().availableProcessors();
             float pct = 100f * cpuMs / ((wall - lastCpuWallMs) * (float) cores);
-            hudCpu.setText(String.format(Locale.US, L.t("%.0f%% CPU"), Math.max(0f, Math.min(100f, pct))));
+            String s = String.format(Locale.US, L.t("%.0f%% CPU"), Math.max(0f, Math.min(100f, pct)));
+            if (top.pct >= 0f)
+                s += String.format(Locale.US, L.t(" · máx %.0f%% %s"), top.pct, top.name);
+            hudCpu.setText(s);
         } else if (ticks < 0) {
             hudCpu.setText(L.t("— CPU"));
         }
@@ -516,38 +780,122 @@ public class GameActivity extends SDLActivity {
             notice(startupNotice);
             startupNotice = null;
         }
-        if (overlay.getVisibility() != View.VISIBLE) return;
+        if (overlay == null || overlay.getVisibility() != View.VISIBLE) return;
         overlay.animate().alpha(0f).setDuration(350).withEndAction(() -> overlay.setVisibility(View.GONE));
     }
 
     private void showOverlay() {
+        if (overlay == null) return;
         overlay.setAlpha(0f);
         overlay.setVisibility(View.VISIBLE);
         overlay.animate().alpha(1f).setDuration(250);
     }
 
-    /** Editor do layout dos controles por cima do jogo (o jogo não recebe toque enquanto isso). */
+    // ------------------------------------------------------------------ painel dos controles (botão voltar)
+    // Voltar (tecla, botão de navegação ou gesto) abre e fecha o painel lateral dos controles, como nos
+    // emuladores. O voltar NÃO chega ao jogo (o SDL o entregaria como "voltar"/pausa) nem fecha a activity.
+    // Voltar de controle físico (gamepad) não é tratado aqui: segue para o SDL como sempre.
+
+    private TouchPanel touchPanel;
+    private TouchControlsView editorView;   // editor de layout aberto agora (null = fechado)
+    private boolean editorTemp;             // a View do editor foi criada só para a edição
+
+    private static boolean isScreenBack(KeyEvent e) {
+        int src = e.getSource();
+        return (src & InputDevice.SOURCE_GAMEPAD) != InputDevice.SOURCE_GAMEPAD
+                && (src & InputDevice.SOURCE_JOYSTICK) != InputDevice.SOURCE_JOYSTICK
+                && (src & InputDevice.SOURCE_MOUSE) != InputDevice.SOURCE_MOUSE;
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent e) {
+        if (e.getKeyCode() == KeyEvent.KEYCODE_BACK && isScreenBack(e)) {
+            // consome o DOWN e o UP: nem o SDL nem o sistema (finish) veem; o painel alterna ao soltar
+            if (e.getAction() == KeyEvent.ACTION_UP && !e.isCanceled() && !isFinishing()) onBackKey();
+            return true;
+        }
+        return super.dispatchKeyEvent(e);
+    }
+
+    /** Gesto de voltar que chega como onBackPressed em vez de tecla: o mesmo efeito, e nunca fecha o jogo. */
+    @Override
+    public void onBackPressed() {
+        if (!isFinishing()) onBackKey();
+    }
+
+    private void onBackKey() {
+        if (editorView != null) {   // editando o layout: voltar descarta e sai do editor
+            editorView.cancelEdit();
+            return;
+        }
+        if (mLayout == null) return;
+        if (touchPanel == null) touchPanel = new TouchPanel(this, mLayout, panelHost);
+        touchPanel.toggle();
+    }
+
+    private void touchOption(String key, float v) {
+        try {
+            SDLActivity.nativeTouchOption(key, v);
+        } catch (Throwable ignored) {   // libre5.so sem o JNI novo: o painel só grava as prefs
+        }
+        if (touchView != null) touchView.setOption(key, v);
+    }
+
+    private final TouchPanel.Host panelHost = new TouchPanel.Host() {
+        @Override public void onOption(String option, float value) { touchOption(option, value); }
+
+        @Override public void onEditLayout() { editControls(); }
+
+        @Override
+        public void onResetLayout() {
+            SharedPreferences.Editor ed = getSharedPreferences("re5_layout", MODE_PRIVATE).edit();
+            ed.clear().apply();
+            TouchConfig.exportAndReload(GameActivity.this, new File(gameDir, "touch_layout.cfg"));
+            if (touchView != null) touchView.resetLayout();
+            notice(L.t("Layout dos controles restaurado"));
+        }
+
+        @Override
+        public void onPanelState(boolean open) {
+            touchOption("panel", open ? 1f : 0f);
+            if (touchView != null) touchView.setPanelOpen(open);
+        }
+
+        @Override public void onQuit() { quitGame(); }
+    };
+
+    /** Editor do layout dos controles por cima do jogo (o jogo não recebe toque enquanto isso). No toque
+     *  nativo não há View de controles: uma é criada só para a edição e retirada ao sair. */
     private void editControls() {
         hideOverlay();
-        if (touchView == null) return;
-        touchView.setEditorListener(new TouchControlsView.EditorListener() {
+        if (mLayout == null || editorView != null) return;
+        editorTemp = touchView == null;
+        final TouchControlsView ed = editorTemp ? new TouchControlsView(this) : touchView;
+        if (editorTemp) {
+            ControlsOptions.apply(this, ed);
+            mLayout.addView(ed, new RelativeLayout.LayoutParams(
+                    RelativeLayout.LayoutParams.MATCH_PARENT, RelativeLayout.LayoutParams.MATCH_PARENT));
+        }
+        editorView = ed;
+        touchOption("panel", 1f);   // o jogo não recebe toque durante a edição
+        ed.setEditorListener(new TouchControlsView.EditorListener() {
             @Override
             public void onEditorOptions() {
-                ControlsOptions.show(GameActivity.this, () -> ControlsOptions.apply(GameActivity.this, touchView));
+                ControlsOptions.show(GameActivity.this, () -> ControlsOptions.apply(GameActivity.this, ed));
             }
 
             @Override
             public void onEditorClose(boolean saved) {
-                touchView.setEditMode(false);
+                ed.setEditMode(false);
+                if (editorTemp) mLayout.removeView(ed);
+                editorView = null;
+                // opções do diálogo e layout salvo valem já: o runtime relê o arquivo
+                TouchConfig.exportAndReload(GameActivity.this, new File(gameDir, "touch_layout.cfg"));
+                touchOption("panel", 0f);
                 if (saved) notice(L.t("Layout dos controles salvo"));
             }
         });
-        touchView.setEditMode(true);
-    }
-
-    private void toggleOverlay() {
-        if (overlay.getVisibility() == View.VISIBLE) hideOverlay();
-        else showOverlay();
+        ed.setEditMode(true);
     }
 
     private View buildOverlay() {
