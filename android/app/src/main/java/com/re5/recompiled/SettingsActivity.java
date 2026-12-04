@@ -200,6 +200,18 @@ public final class SettingsActivity extends Activity {
             chip.setOnClickListener(v -> showTab(idx));
             tabBar.addView(chip, lp);
         }
+        if (landscape) {   // na horizontal o menu não aparece: as conquistas ficam no fim da lista lateral
+            TextView chip = text(L.t("Conquistas"), 15, TEXT_DIM, false);
+            chip.setPadding(dp(14), dp(12), dp(14), dp(12));
+            android.graphics.drawable.Drawable ic = getDrawable(R.drawable.ic_trophy);
+            if (ic != null) {
+                ic.setBounds(0, 0, dp(20), dp(20));
+                chip.setCompoundDrawables(ic, null, null, null);
+                chip.setCompoundDrawablePadding(dp(10));
+            }
+            chip.setOnClickListener(v -> startActivity(new android.content.Intent(this, AchievementsActivity.class)));
+            tabBar.addView(chip, new LinearLayout.LayoutParams(-1, -2));
+        }
         content.removeAllViews();
         if (t == TAB_MENU) {
             buildMenu();
@@ -229,6 +241,14 @@ public final class SettingsActivity extends Activity {
             final int idx = id;
             c.setOnClickListener(v -> showTab(idx));
         }
+        LinearLayout ach = card(L.t("Conquistas"), L.t("Desbloqueadas e bloqueadas, com a data de cada uma"));
+        android.widget.ImageView trophy = new android.widget.ImageView(this);
+        trophy.setImageResource(R.drawable.ic_trophy);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(dp(30), dp(30));
+        tLp.rightMargin = dp(12);
+        ach.addView(trophy, 0, tLp);
+        ach.addView(text("›", 22, TEXT_DIM, false));
+        ach.setOnClickListener(v -> startActivity(new android.content.Intent(this, AchievementsActivity.class)));
     }
 
     private void buildGraphics() {

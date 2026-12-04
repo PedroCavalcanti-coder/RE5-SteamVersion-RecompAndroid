@@ -72,7 +72,7 @@ public final class LauncherActivity extends Activity {
     private final Handler main = new Handler(Looper.getMainLooper());
 
     private TextView statusChip;
-    private TextView rowState, rowSize, rowWhere, rowDevice;
+    private TextView rowState, rowSize, rowWhere, rowDevice, achievementsCount;
     private TextView summaryView;
     private View migrateCard, installCard, permCard, rarCleanCard, progressCard, filesActions;
     private TextView migrateText, installRarButton, rarCleanText, progressTitle, progressDetail;
@@ -135,7 +135,11 @@ public final class LauncherActivity extends Activity {
         File rar = GameStorage.downloadedRar();
         boolean rarExists = perm && rar.isFile();
 
-        rowState.setText(installed ? L.t("Instalados") : GameStorage.hasData(dir) ? L.t("Falta o re5dx9.exe") : L.t("Não instalados"));
+        if (achievementsCount != null) {
+            int got = Achievements.unlockedCount(Achievements.unlocked(dir));
+            achievementsCount.setText(got + "/" + Achievements.count() + " " + L.t("desbloqueadas"));
+        }
+        rowState.setText(installed ? L.t("Instalados"): GameStorage.hasData(dir) ? L.t("Falta o re5dx9.exe") : L.t("Não instalados"));
         rowState.setTextColor(installed ? GREEN : AMBER);
         rowWhere.setText(L.t("Pasta do app — apagada junto ao desinstalar"));
         rowDevice.setText(Build.MANUFACTURER.substring(0, 1).toUpperCase(Locale.ROOT) + Build.MANUFACTURER.substring(1)
@@ -687,6 +691,25 @@ public final class LauncherActivity extends Activity {
         rarCleanText = text("", 13, TEXT_DIM, false);
         clean.addView(rarCleanText);
         clean.addView(button(L.t("Apagar game.rar"), SURFACE_2, 0xFFFF8A8A, v -> confirmDeleteRar()), buttonLp());
+
+        // Conquistas: troféu, contagem e o botão da lista.
+        LinearLayout ach = card(body);
+        LinearLayout achHead = new LinearLayout(this);
+        achHead.setOrientation(LinearLayout.HORIZONTAL);
+        achHead.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView trophy = new ImageView(this);
+        trophy.setImageResource(R.drawable.ic_trophy);
+        achHead.addView(trophy, new LinearLayout.LayoutParams(dp(36), dp(36)));
+        LinearLayout achText = new LinearLayout(this);
+        achText.setOrientation(LinearLayout.VERTICAL);
+        achText.setPadding(dp(12), 0, 0, 0);
+        TextView achTitle = text(L.t("Conquistas"), 15, TEXT, true);
+        achText.addView(achTitle);
+        achievementsCount = text("", 13, TEXT_DIM, false);
+        achText.addView(achievementsCount);
+        achHead.addView(achText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        ach.addView(achHead);
+        ach.addView(button(L.t("Ver conquistas"), SURFACE_2, TEXT, v -> startActivity(new Intent(this, AchievementsActivity.class))), buttonLp());
 
         // Aparelho
         LinearLayout dev = card(body);
