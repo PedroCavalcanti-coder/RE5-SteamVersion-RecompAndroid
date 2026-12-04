@@ -119,6 +119,36 @@ int main(int argc, char **argv)
     CHECK_EQ_U32(vcall(stats, 2, 2, get) & 0xFF, 1);
     CHECK_EQ_U32(rd32(out), 42);
 
+    /* GetAchievementName (#15, fim de capítulo): stdcall de 1 argumento, devolve texto válido */
+    const uint32_t ach = 5;
+    uint32_t esp_before = T->cpu.esp;
+    uint32_t nm = vcall(stats, 15, 1, &ach);
+    CHECK_EQ_U32(T->cpu.esp, esp_before);
+    CHECK(nm != 0);
+    CHECK_EQ_U32(rd8(nm), 0);
+
+    /* Rankings locais vazios: cada SteamAPICall_t volta com sucesso e a pilha fica certa (stdcall). */
+    {
+        const uint32_t find[3] = {gstr("RANK"), 2, 1};
+        esp_before = T->cpu.esp;
+        uint32_t call = vcall(stats, 22, 3, find);   /* FindOrCreateLeaderboard */
+        CHECK_EQ_U32(T->cpu.esp, esp_before);
+        CHECK(call != 0);
+        const uint32_t h[2] = {1, 0};
+        CHECK_EQ_U32(vcall(stats, 25, 2, h), 0);     /* GetLeaderboardEntryCount */
+        CHECK_EQ_U32(T->cpu.esp, esp_before);
+        const uint32_t dl[5] = {1, 0, 1, 0, 0};
+        CHECK(vcall(stats, 28, 5, dl) != 0);         /* DownloadLeaderboardEntries */
+        CHECK_EQ_U32(T->cpu.esp, esp_before);
+        const uint32_t ge[6] = {1, 0, 0, gbuf(64), gbuf(68), 17};
+        CHECK_EQ_U32(vcall(stats, 30, 6, ge) & 0xFF, 0);   /* GetDownloadedLeaderboardEntry */
+        CHECK_EQ_U32(T->cpu.esp, esp_before);
+        const uint32_t up[6] = {1, 0, 1, 1234, gbuf(4), 1};
+        CHECK(vcall(stats, 31, 6, up) != 0);         /* UploadLeaderboardScore */
+        CHECK_EQ_U32(T->cpu.esp, esp_before);
+        flat("SteamAPI_RunCallbacks", 0, NULL);      /* esvazia a fila (callbacks sem registro) */
+    }
+
     flat("SteamAPI_UnregisterCallback", 1, &cb);
     CHECK_EQ_U32(rd8(cb + 4) & 1, 0);
     vcall(stats, 0, 0, NULL);

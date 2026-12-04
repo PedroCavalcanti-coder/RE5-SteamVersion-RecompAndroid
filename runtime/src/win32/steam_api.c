@@ -677,6 +677,49 @@ static void s_StoreStats(CPU *c)
     ret_bool(c, 1);
 }
 
+/* GetAchievementName(uint32 iAchievement): nome de API da conquista. O runtime não tem a lista de conquistas do
+ * Steamworks; devolve "" (o que a Steam devolve para um índice inválido). O jogo chama no fim de capítulo
+ * (0x0071434D, índice < 0x47) antes do SetAchievement com o nome da própria tabela, e ignora o resultado. */
+static void s_GetAchievementName(CPU *c) { c->eax = gstr_intern(""); }
+
+/* Rankings (leaderboards) locais e vazios: sem servidor, mas cada SteamAPICall_t recebe resposta de sucesso, para o
+ * jogo seguir como se estivesse online com o ranking vazio. Chamados pelo jogo em 0x0040D6A1 (Find), 0x0040D77D
+ * (EntryCount), 0x0040CD69 (Download), 0x0040D7C2 (GetDownloadedEntry) e 0x0040CEDC (Upload).
+ * Estruturas com o empacotamento de 8 bytes da Steam no Win32. */
+#define LEADERBOARD_HANDLE 1u
+
+/* LeaderboardFindResult_t (1104): uint64 hSteamLeaderboard; uint8 bLeaderboardFound. */
+static void s_FindOrCreateLeaderboard(CPU *c)
+{
+    uint64_t call = next_call_id();
+    uint32_t d[4] = {LEADERBOARD_HANDLE, 0, 1, 0};
+    post_callback(1104, d, sizeof d, call);
+    ret_u64(c, call);
+}
+
+static void s_GetLeaderboardEntryCount(CPU *c) { c->eax = 0; }
+
+/* LeaderboardScoresDownloaded_t (1105): uint64 hSteamLeaderboard, uint64 hSteamLeaderboardEntries, int cEntryCount. */
+static void s_DownloadLeaderboardEntries(CPU *c)
+{
+    uint64_t call = next_call_id();
+    uint32_t d[6] = {re5_arg(c, 0), re5_arg(c, 1), 1, 0, 0, 0};
+    post_callback(1105, d, sizeof d, call);
+    ret_u64(c, call);
+}
+
+static void s_GetDownloadedLeaderboardEntry(CPU *c) { ret_bool(c, 0); }   /* nenhuma entrada baixada */
+
+/* LeaderboardScoreUploaded_t (1106): uint8 bSuccess; uint64 hSteamLeaderboard; int32 nScore; uint8 bScoreChanged;
+ * int nGlobalRankNew; int nGlobalRankPrevious. */
+static void s_UploadLeaderboardScore(CPU *c)
+{
+    uint64_t call = next_call_id();
+    uint32_t d[8] = {1, 0, re5_arg(c, 0), re5_arg(c, 1), re5_arg(c, 3), 1, 1, 0};
+    post_callback(1106, d, sizeof d, call);
+    ret_u64(c, call);
+}
+
 static const method k_stats[] = {
     {0, "RequestCurrentStats", s_RequestCurrentStats, 0},
     {1, "GetStat", s_GetStat, 8},   /* float* e int32* (ordem do MSVC): 4 bytes crus */
@@ -689,6 +732,12 @@ static const method k_stats[] = {
     {9, "GetAchievementAndUnlockTime", s_GetAchievementAndUnlockTime, 12},
     {10, "StoreStats", s_StoreStats, 0},
     {13, "IndicateAchievementProgress", a_True, 12},
+    {15, "GetAchievementName", s_GetAchievementName, 4},
+    {22, "FindOrCreateLeaderboard", s_FindOrCreateLeaderboard, 12},
+    {25, "GetLeaderboardEntryCount", s_GetLeaderboardEntryCount, 8},
+    {28, "DownloadLeaderboardEntries", s_DownloadLeaderboardEntries, 20},
+    {30, "GetDownloadedLeaderboardEntry", s_GetDownloadedLeaderboardEntry, 24},
+    {31, "UploadLeaderboardScore", s_UploadLeaderboardScore, 24},
     {0, NULL, NULL, 0},
 };
 
@@ -721,6 +770,7 @@ static const method k_friends[] = {
     {7, "GetFriendPersonaName", f_GetFriendPersonaName, 8},
     {22, "ActivateGameOverlay", t_Nothing, 4},
     {23, "ActivateGameOverlayToUser", t_Nothing, 12},
+    {27, "ActivateGameOverlayInviteDialog", t_Nothing, 8},   /* CSteamID do lobby; sem overlay (0x00410D52) */
     {37, "SetRichPresence", a_True, 8},
     {38, "ClearRichPresence", t_Nothing, 0},
     {0, NULL, NULL, 0},
