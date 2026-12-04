@@ -40,6 +40,7 @@
 
 #define APP_ID       21690u
 #define VT_SIZE      80u
+#define REMOTE_DIR   "C:\\Users\\Player\\SteamCloud\\21690"   /* ISteamRemoteStorage e conquistas */
 
 static uint64_t g_next_call_id = 1000;
 static uint64_t next_call_id(void) { return ++g_next_call_id; }
@@ -594,18 +595,33 @@ static const method k_apps[] = {
     {0, NULL, NULL, 0},
 };
 
-/* ---- ISteamUserStats011: estatísticas e conquistas guardadas no runtime ---- */
+/* ---- ISteamUserStats011: estatísticas e conquistas, gravadas na pasta da "nuvem" ----
+ *
+ * O jogo desbloqueia por nome de API (SetAchievement + StoreStats; fim de capítulo em 0x00714320). O que a Steam
+ * guardaria no servidor fica em REMOTE_DIR\conquistas.txt (pelo VFS: <usuário>/drive_c/Users/Player/SteamCloud/
+ * 21690/conquistas.txt, a mesma pasta que o app copia com os saves). Lido no primeiro acesso (RequestCurrentStats
+ * vem antes de tudo no jogo) e regravado inteiro a cada StoreStats. Formato de texto, uma linha por item:
+ *   A <nome> <unix>   conquista desbloqueada e quando
+ *   S <nome> <u32>    estatística (int32 ou float: os 4 bytes crus, em hexadecimal)
+ * O launcher do Android lê o mesmo arquivo para a tela de conquistas. */
 
 #define MAX_STATS 256
-typedef struct { char name[64]; uint32_t value; int achievement; uint32_t unlock_time; } stat_entry;
+typedef struct { char name[64]; uint32_t value; int has_value; int achievement; uint32_t unlock_time; } stat_entry;
 static stat_entry g_stats[MAX_STATS];
 static uint32_t g_nstats;
+static int g_stats_loaded;
+
+#define STATS_FILE REMOTE_DIR "\\conquistas.txt"
+
+static void mkdir_p(const char *path);
 
 static stat_entry *stat_find(const char *name, int create)
 {
+    if (!name || !*name) re5_fatal("steam_api", "estatística ou conquista sem nome");
     for (uint32_t i = 0; i < g_nstats; i++)
         if (!strcmp(g_stats[i].name, name)) return &g_stats[i];
     if (!create) return NULL;
+    if (strlen(name) >= sizeof g_stats[0].name) re5_fatal("steam_api", "nome de estatística longo demais: %s", name);
     if (g_nstats == MAX_STATS) re5_fatal("steam_api", "mais de %d estatísticas", MAX_STATS);
     stat_entry *s = &g_stats[g_nstats++];
     memset(s, 0, sizeof *s);
@@ -613,11 +629,130 @@ static stat_entry *stat_find(const char *name, int create)
     return s;
 }
 
+/* Lê o arquivo uma vez. Sem arquivo = primeira partida (nada desbloqueado); linha estranha aborta (D8: um arquivo
+ * corrompido não pode virar "tudo zerado" e ser regravado por cima). */
+static void stats_load(void)
+{
+    if (g_stats_loaded) return;
+    char path[1024];
+    if (re5_vfs_resolve(STATS_FILE, path, sizeof path) != 0)
+        re5_fatal("steam_api", "VFS sem a pasta do usuário para %s", STATS_FILE);
+    g_stats_loaded = 1;
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[256];
+    unsigned ln = 0;
+    while (fgets(line, sizeof line, f)) {
+        ln++;
+        if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
+        char kind, name[64];
+        unsigned long v;
+        if (sscanf(line, "%c %63s %lx", &kind, name, &v) != 3 || (kind != 'A' && kind != 'S'))
+            re5_fatal("steam_api", "%s:%u: linha inválida: %s", path, ln, line);
+        stat_entry *s = stat_find(name, 1);
+        if (kind == 'A') {
+            s->achievement = 1;
+            s->unlock_time = (uint32_t)v;
+        } else {
+            s->value = (uint32_t)v;
+            s->has_value = 1;
+        }
+    }
+    fclose(f);
+    uint32_t na = 0;
+    for (uint32_t i = 0; i < g_nstats; i++) na += g_stats[i].achievement != 0;
+    RE5_INFO("steam_api", "conquistas: %u desbloqueadas, %u estatísticas (%s)", na, g_nstats, path);
+}
+
+/* Grava num .tmp e troca: o jogo pode ser fechado a qualquer momento. 0 = ok. */
+static int stats_save(void)
+{
+    char path[1024], tmp[1040];
+    if (re5_vfs_resolve(STATS_FILE, path, sizeof path) != 0) return -1;
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    mkdir_p(path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return -1;
+    fprintf(f, "# RE5 recompilado: conquistas (A nome unix-hex) e estatísticas (S nome valor-hex)\n");
+    for (uint32_t i = 0; i < g_nstats; i++) {
+        if (g_stats[i].achievement) fprintf(f, "A %s %x\n", g_stats[i].name, g_stats[i].unlock_time);
+        if (g_stats[i].has_value) fprintf(f, "S %s %x\n", g_stats[i].name, g_stats[i].value);
+    }
+    int ok = fclose(f) == 0;
+    if (!ok) return -1;
+#if defined(_WIN32)
+    remove(path);   /* o rename do Windows não substitui */
+#endif
+    return rename(tmp, path) == 0 ? 0 : -1;
+}
+
+/* ---- lista de conquistas: os nomes de API da tabela do próprio executável ----
+ * 0x00714320 indexa uma tabela de 0x47 ponteiros em 0x010CA1B8; a entrada 0 é um texto de preenchimento ("Nothing.
+ * GFWL starts counting at 1"), as 70 seguintes são "ACH_...". GetNumAchievements/GetAchievementName contam só essas. */
+#define ACH_TABLE_VA   0x010CA1B8u
+#define ACH_TABLE_LEN  0x47u
+#define ACH_COUNT      (ACH_TABLE_LEN - 1u)
+
+static const char *g_ach_names[ACH_COUNT];
+
+static void ach_table_load(void)
+{
+    if (g_ach_names[0]) return;
+    if (!re5_mem_is_mapped(ACH_TABLE_VA, 4 * ACH_TABLE_LEN))
+        re5_fatal("steam_api", "tabela de conquistas do jogo (0x%08X) fora da imagem", ACH_TABLE_VA);
+    for (uint32_t i = 1; i < ACH_TABLE_LEN; i++) {
+        uint32_t p = rd32(ACH_TABLE_VA + 4 * i);
+        const char *s = p && re5_mem_is_mapped(p, 5) ? re5_gstr(p) : NULL;
+        if (!s || strncmp(s, "ACH_", 4) != 0)
+            re5_fatal("steam_api", "tabela de conquistas: entrada %u (0x%08X) não é um nome ACH_", i, p);
+        g_ach_names[i - 1] = s;
+    }
+}
+
+/* Conquistas desbloqueadas desde o último StoreStats: o aviso sai quando o jogo grava, como na Steam. */
+static char g_ach_new[16][64];
+static uint32_t g_nach_new;
+
+#if defined(__ANDROID__)
+#include <jni.h>
+#include <SDL2/SDL.h>
+/* GameActivity.onAchievementUnlocked(nome de API): o app mostra o aviso por cima do jogo. */
+static void ach_notify(const char *name)
+{
+    static jmethodID mid;
+    static int tried;
+    JNIEnv *env = SDL_AndroidGetJNIEnv();
+    jobject act = env ? SDL_AndroidGetActivity() : NULL;
+    if (!act) {
+        RE5_WARN("steam_api", "sem a activity para avisar a conquista %s", name);
+        return;
+    }
+    if (!tried) {
+        tried = 1;
+        jclass k = (*env)->GetObjectClass(env, act);
+        mid = k ? (*env)->GetMethodID(env, k, "onAchievementUnlocked", "(Ljava/lang/String;)V") : NULL;
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        if (k) (*env)->DeleteLocalRef(env, k);
+        if (!mid) RE5_WARN("steam_api", "GameActivity sem onAchievementUnlocked: conquistas sem aviso na tela");
+    }
+    if (mid) {
+        jstring js = (*env)->NewStringUTF(env, name);
+        (*env)->CallVoidMethod(env, act, mid, js);
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        (*env)->DeleteLocalRef(env, js);
+    }
+    (*env)->DeleteLocalRef(env, act);
+}
+#else
+static void ach_notify(const char *name) { (void)name; }   /* PC: só o log do StoreStats */
+#endif
+
 static uint64_t game_id(void) { return APP_ID; }
 
 /* UserStatsReceived_t (1101): uint64 m_nGameID, EResult m_eResult, CSteamID m_steamIDUser. */
 static void s_RequestCurrentStats(CPU *c)
 {
+    stats_load();
     uint64_t me = steam_lan_get_local_steam_id();
     uint32_t d[6] = {(uint32_t)game_id(), 0, 1 /* k_EResultOK */, 0, (uint32_t)me, (uint32_t)(me >> 32)};
     post_callback(1101, d, sizeof d, 0);
@@ -626,6 +761,7 @@ static void s_RequestCurrentStats(CPU *c)
 
 static void s_GetStat(CPU *c)
 {
+    stats_load();
     stat_entry *s = stat_find(re5_gstr(re5_arg(c, 0)), 0);
     wr32(re5_arg(c, 1), s ? s->value : 0);
     ret_bool(c, 1);
@@ -633,12 +769,16 @@ static void s_GetStat(CPU *c)
 
 static void s_SetStat(CPU *c)
 {
-    stat_find(re5_gstr(re5_arg(c, 0)), 1)->value = re5_arg(c, 1);
+    stats_load();
+    stat_entry *s = stat_find(re5_gstr(re5_arg(c, 0)), 1);
+    s->value = re5_arg(c, 1);
+    s->has_value = 1;
     ret_bool(c, 1);
 }
 
 static void s_GetAchievement(CPU *c)
 {
+    stats_load();
     stat_entry *s = stat_find(re5_gstr(re5_arg(c, 0)), 0);
     wr8(re5_arg(c, 1), s && s->achievement ? 1 : 0);
     ret_bool(c, 1);
@@ -646,15 +786,21 @@ static void s_GetAchievement(CPU *c)
 
 static void s_SetAchievement(CPU *c)
 {
+    stats_load();
     stat_entry *s = stat_find(re5_gstr(re5_arg(c, 0)), 1);
-    if (!s->achievement) RE5_INFO("steam_api", "conquista desbloqueada: %s", s->name);
-    s->achievement = 1;
-    s->unlock_time = (uint32_t)time(NULL);
+    if (!s->achievement) {
+        RE5_INFO("steam_api", "conquista desbloqueada: %s", s->name);
+        s->achievement = 1;
+        s->unlock_time = (uint32_t)time(NULL);
+        if (g_nach_new < sizeof g_ach_new / sizeof g_ach_new[0])
+            snprintf(g_ach_new[g_nach_new++], sizeof g_ach_new[0], "%s", s->name);
+    }
     ret_bool(c, 1);
 }
 
 static void s_ClearAchievement(CPU *c)
 {
+    stats_load();
     stat_entry *s = stat_find(re5_gstr(re5_arg(c, 0)), 1);
     s->achievement = 0;
     s->unlock_time = 0;
@@ -663,24 +809,40 @@ static void s_ClearAchievement(CPU *c)
 
 static void s_GetAchievementAndUnlockTime(CPU *c)
 {
+    stats_load();
     stat_entry *s = stat_find(re5_gstr(re5_arg(c, 0)), 0);
     wr8(re5_arg(c, 1), s && s->achievement ? 1 : 0);
-    wr32(re5_arg(c, 2), s ? s->unlock_time : 0);
+    wr32(re5_arg(c, 2), s && s->achievement ? s->unlock_time : 0);
     ret_bool(c, 1);
 }
 
-/* UserStatsStored_t (1102): uint64 m_nGameID, EResult m_eResult. */
+/* UserStatsStored_t (1102): uint64 m_nGameID, EResult m_eResult. Disco que falha volta k_EResultFail (2) ao jogo. */
 static void s_StoreStats(CPU *c)
 {
-    uint32_t d[4] = {(uint32_t)game_id(), 0, 1, 0};
+    stats_load();
+    int ok = stats_save() == 0;
+    if (!ok) RE5_ERROR("steam_api", "StoreStats: não consegui gravar %s", STATS_FILE);
+    uint32_t d[4] = {(uint32_t)game_id(), 0, ok ? 1u : 2u, 0};
     post_callback(1102, d, sizeof d, 0);
-    ret_bool(c, 1);
+    for (uint32_t i = 0; i < g_nach_new; i++) ach_notify(g_ach_new[i]);
+    g_nach_new = 0;
+    ret_bool(c, ok);
 }
 
-/* GetAchievementName(uint32 iAchievement): nome de API da conquista. O runtime não tem a lista de conquistas do
- * Steamworks; devolve "" (o que a Steam devolve para um índice inválido). O jogo chama no fim de capítulo
- * (0x0071434D, índice < 0x47) antes do SetAchievement com o nome da própria tabela, e ignora o resultado. */
-static void s_GetAchievementName(CPU *c) { c->eax = gstr_intern(""); }
+static void s_GetNumAchievements(CPU *c)
+{
+    ach_table_load();
+    c->eax = ACH_COUNT;
+}
+
+/* GetAchievementName(uint32 iAchievement): nome de API, na ordem da tabela do jogo. Índice inválido devolve "" (como
+ * a Steam). O jogo chama no fim de capítulo (0x0071434D) e ignora o resultado. */
+static void s_GetAchievementName(CPU *c)
+{
+    ach_table_load();
+    uint32_t i = re5_arg(c, 0);
+    c->eax = i < ACH_COUNT ? gstr_intern(g_ach_names[i]) : gstr_intern("");
+}
 
 /* Rankings (leaderboards) locais e vazios: sem servidor, mas cada SteamAPICall_t recebe resposta de sucesso, para o
  * jogo seguir como se estivesse online com o ranking vazio. Chamados pelo jogo em 0x0040D6A1 (Find), 0x0040D77D
@@ -732,6 +894,7 @@ static const method k_stats[] = {
     {9, "GetAchievementAndUnlockTime", s_GetAchievementAndUnlockTime, 12},
     {10, "StoreStats", s_StoreStats, 0},
     {13, "IndicateAchievementProgress", a_True, 12},
+    {14, "GetNumAchievements", s_GetNumAchievements, 0},
     {15, "GetAchievementName", s_GetAchievementName, 4},
     {22, "FindOrCreateLeaderboard", s_FindOrCreateLeaderboard, 12},
     {25, "GetLeaderboardEntryCount", s_GetLeaderboardEntryCount, 8},
@@ -776,9 +939,7 @@ static const method k_friends[] = {
     {0, NULL, NULL, 0},
 };
 
-/* ---- ISteamRemoteStorage012: "nuvem" numa pasta do usuário do runtime ---- */
-
-#define REMOTE_DIR "C:\\Users\\Player\\SteamCloud\\21690"
+/* ---- ISteamRemoteStorage012: "nuvem" numa pasta do usuário do runtime (REMOTE_DIR, no alto) ---- */
 
 static int remote_path(uint32_t name_va, char *out, size_t cap)
 {

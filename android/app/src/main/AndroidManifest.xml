@@ -72,6 +72,14 @@
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:theme="@android:style/Theme.Material.NoActionBar" />
 
+        <!-- Conquistas (launcher e menu de configurações). -->
+        <activity
+            android:name=".AchievementsActivity"
+            android:exported="false"
+            android:screenOrientation="fullUser"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+
         <!-- Editor do layout dos controles na tela (aberto pelo launcher). -->
         <activity
             android:name=".ControlsEditorActivity"

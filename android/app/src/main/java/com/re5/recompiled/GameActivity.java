@@ -301,6 +301,74 @@ public class GameActivity extends SDLActivity {
     private android.os.Vibrator tickVibrator;
     private float vibPower = 1f;
 
+    // ---- aviso de conquista (canto inferior direito, ~5 s; uma de cada vez) ----
+
+    private final Deque<String> achQueue = new ArrayDeque<>();
+    private LinearLayout achToast;
+    private TextView achToastName;
+    private boolean achShowing;
+
+    /** Chamado pelo runtime (steam_api.c, no StoreStats) com o nome de API de cada conquista nova. Qualquer thread. */
+    @SuppressWarnings("unused")
+    public void onAchievementUnlocked(String api) {
+        Log.i(TAG, "conquista desbloqueada: " + api);
+        runOnUiThread(() -> {
+            achQueue.add(api);
+            if (!achShowing) showNextAchievement();
+        });
+    }
+
+    private void showNextAchievement() {
+        String api = achQueue.poll();
+        if (api == null || mLayout == null) {
+            achShowing = false;
+            return;
+        }
+        achShowing = true;
+        if (achToast == null) {
+            achToast = new LinearLayout(this);
+            achToast.setOrientation(LinearLayout.HORIZONTAL);
+            achToast.setGravity(Gravity.CENTER_VERTICAL);
+            achToast.setPadding(dp(12), dp(10), dp(18), dp(10));
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(0xF215171B);
+            bg.setCornerRadius(dp(14));
+            bg.setStroke(dp(1), 0xFFE8A33D);
+            achToast.setBackground(bg);
+            achToast.setElevation(dp(6));
+            ImageView icon = new ImageView(this);
+            icon.setImageResource(R.drawable.ic_trophy);
+            achToast.addView(icon, new LinearLayout.LayoutParams(dp(44), dp(44)));
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            col.setPadding(dp(12), 0, 0, 0);
+            TextView head = text(L.t("Conquista desbloqueada"), 11, 0xFFE8A33D, true);
+            head.setLetterSpacing(0.06f);
+            col.addView(head);
+            achToastName = text("", 15, 0xFFF1F1F1, true);
+            achToastName.setMaxWidth(dp(260));
+            col.addView(achToastName);
+            achToast.addView(col);
+            RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM);
+            lp.addRule(RelativeLayout.ALIGN_PARENT_RIGHT);
+            lp.setMargins(0, 0, dp(20), dp(20));
+            mLayout.addView(achToast, lp);
+        }
+        achToastName.setText(Achievements.titleOf(api));
+        achToast.bringToFront();
+        achToast.setVisibility(View.VISIBLE);
+        achToast.setAlpha(0f);
+        achToast.setTranslationY(dp(40));
+        achToast.animate().alpha(1f).translationY(0).setDuration(300).start();
+        achToast.postDelayed(() -> achToast.animate().alpha(0f).translationY(dp(40)).setDuration(300)
+                .withEndAction(() -> {
+                    achToast.setVisibility(View.GONE);
+                    showNextAchievement();
+                }).start(), 5000);
+    }
+
     /** Chamado pelo runtime quando o jogo pede vibração e não há controle físico (Vibração do celular nas configurações). */
     @SuppressWarnings("unused")
     public void vibratePhone(int amplitude, int ms) {

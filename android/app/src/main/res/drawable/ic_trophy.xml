@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Troféu das conquistas (desenho próprio do projeto): taça âmbar com estrela e base vermelha,
+     nas cores do launcher (AMBER 0xE8A33D, RED 0xC8102E, RED_DARK 0x7A0A1C). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- alças -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#E8A33D"
+        android:strokeWidth="1.6"
+        android:strokeLineCap="round"
+        android:pathData="M7,4.6 H4.2 V6.4 A3.6,3.6 0 0 0 7.8,10" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#E8A33D"
+        android:strokeWidth="1.6"
+        android:strokeLineCap="round"
+        android:pathData="M17,4.6 H19.8 V6.4 A3.6,3.6 0 0 1 16.2,10" />
+    <!-- taça -->
+    <path
+        android:fillColor="#E8A33D"
+        android:pathData="M6.6,2.8 H17.4 V7.6 A5.4,5.4 0 0 1 6.6,7.6 Z" />
+    <!-- brilho -->
+    <path
+        android:fillColor="#F6CF8A"
+        android:pathData="M8,3.9 H9.2 V7.5 A2.8,2.8 0 0 0 9.8,9.3 L8.9,9.9 A3.6,3.6 0 0 1 8,7.5 Z" />
+    <!-- estrela -->
+    <path
+        android:fillColor="#7A0A1C"
+        android:pathData="M12.00,5.10 L12.56,6.63 L14.19,6.69 L12.90,7.69 L13.35,9.26 L12.00,8.35 L10.65,9.26 L11.10,7.69 L9.81,6.69 L11.44,6.63 Z" />
+    <!-- haste -->
+    <path
+        android:fillColor="#E8A33D"
+        android:pathData="M10.9,12.8 H13.1 L13.6,17 H10.4 Z" />
+    <!-- base -->
+    <path
+        android:fillColor="#C8102E"
+        android:pathData="M8.2,17.2 H15.8 A1.2,1.2 0 0 1 17,18.4 V21.2 H7 V18.4 A1.2,1.2 0 0 1 8.2,17.2 Z" />
+    <path
+        android:fillColor="#7A0A1C"
+        android:pathData="M7,20 H17 V21.2 H7 Z" />
+</vector>

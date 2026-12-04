@@ -2,8 +2,11 @@
  * Steamworks offline: funções planas (cdecl), métodos de interface por vtable
  * (thiscall, this em ecx), CSteamID devolvido por ponteiro oculto, callbacks
  * entregues em SteamAPI_RunCallbacks pelo slot que o MSVC usa para Run(void*),
- * estatísticas e a "nuvem" do ISteamRemoteStorage em disco.
+ * estatísticas e a "nuvem" do ISteamRemoteStorage em disco, conquistas gravadas em
+ * SteamCloud/21690/conquistas.txt e a lista de nomes lida da tabela do jogo (0x010CA1B8).
  */
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #if defined(_WIN32)
@@ -65,6 +68,50 @@ int main(int argc, char **argv)
     T = re5_thread_attach(1u << 20);
     g_scratch = re5_mem_alloc(0x10000u, RE5_PAGE_READWRITE, "teste");
 
+    /* Pasta nova que faz de raiz do VFS (nuvem e conquistas). */
+    CHECK(argc > 1);
+#if defined(_WIN32)
+    _mkdir(argv[1]);
+#else
+    mkdir(argv[1], 0755);
+#endif
+    CHECK(re5_vfs_init(argv[1], NULL) == 0);
+    char ach_path[1024];
+    CHECK(re5_vfs_resolve("C:\\Users\\Player\\SteamCloud\\21690\\conquistas.txt", ach_path, sizeof ach_path) == 0);
+    {   /* estado salvo de uma sessão anterior: lido no primeiro acesso às estatísticas */
+        char dir[1024];
+        snprintf(dir, sizeof dir, "%s", ach_path);
+        for (char *p = dir + 1; *p; p++) {
+            if (*p != '/' && *p != '\\') continue;
+            char k = *p;
+            *p = 0;
+#if defined(_WIN32)
+            if (p[-1] != ':') _mkdir(dir);
+#else
+            mkdir(dir, 0755);
+#endif
+            *p = k;
+        }
+        FILE *f = fopen(ach_path, "w");
+        CHECK(f != NULL);
+        fputs("# sessão anterior\nA ACH_T02 5f000000\nS DEATHS 7\n", f);
+        fclose(f);
+    }
+
+    /* Tabela de conquistas como a do executável: 0x47 ponteiros, a entrada 0 é preenchimento. */
+    CHECK(re5_mem_map_fixed(0x010CA000u, 0x2000u, RE5_PAGE_READWRITE, "teste-conquistas") == 0);
+    {
+        uint32_t strs = 0x010CA1B8u + 4 * 0x47;
+        for (uint32_t i = 0; i < 0x47; i++) {
+            char nm[40];
+            if (i == 0) snprintf(nm, sizeof nm, "Nothing. GFWL starts counting at 1");
+            else snprintf(nm, sizeof nm, "ACH_T%02u", i);
+            memcpy(re5_g2h(strs), nm, strlen(nm) + 1);
+            wr32(0x010CA1B8u + 4 * i, strs);
+            strs += (uint32_t)strlen(nm) + 1;
+        }
+    }
+
     const uint32_t appid = 21690;
     CHECK_EQ_U32(flat("SteamAPI_RestartAppIfNecessary", 1, &appid), 0);
     CHECK_EQ_U32(flat("SteamAPI_Init", 0, NULL) & 0xFF, 1);
@@ -125,7 +172,64 @@ int main(int argc, char **argv)
     uint32_t nm = vcall(stats, 15, 1, &ach);
     CHECK_EQ_U32(T->cpu.esp, esp_before);
     CHECK(nm != 0);
-    CHECK_EQ_U32(rd8(nm), 0);
+    CHECK(strcmp(re5_gstr(nm), "ACH_T06") == 0);       /* índice 5 = 6ª conquista (a entrada 0 da tabela não conta) */
+
+    /* Lista de conquistas: 70 nomes da tabela do jogo, na ordem. */
+    CHECK_EQ_U32(vcall(stats, 14, 0, NULL), 70);       /* GetNumAchievements */
+    const uint32_t i0 = 0, i69 = 69, i70 = 70;
+    CHECK(strcmp(re5_gstr(vcall(stats, 15, 1, &i0)), "ACH_T01") == 0);
+    CHECK(strcmp(re5_gstr(vcall(stats, 15, 1, &i69)), "ACH_T70") == 0);
+    CHECK_EQ_U32(rd8(vcall(stats, 15, 1, &i70)), 0);   /* fora da faixa: "" */
+    CHECK_EQ_U32(T->cpu.esp, esp_before);
+
+    /* Estado salvo na sessão anterior (arquivo lido no RequestCurrentStats). */
+    {
+        uint32_t a2 = gstr("ACH_T02"), a3 = gstr("ACH_T03"), got = gbuf(4), when = gbuf(4);
+        const uint32_t g2[2] = {a2, got}, g3[2] = {a3, got}, gt2[3] = {a2, got, when};
+        CHECK_EQ_U32(vcall(stats, 6, 2, g2) & 0xFF, 1);   /* GetAchievement */
+        CHECK_EQ_U32(rd8(got), 1);
+        CHECK_EQ_U32(vcall(stats, 6, 2, g3) & 0xFF, 1);
+        CHECK_EQ_U32(rd8(got), 0);
+        CHECK_EQ_U32(vcall(stats, 9, 3, gt2) & 0xFF, 1);  /* GetAchievementAndUnlockTime */
+        CHECK_EQ_U32(rd8(got), 1);
+        CHECK_EQ_U32(rd32(when), 0x5f000000u);
+        const uint32_t gd[2] = {gstr("DEATHS"), out};
+        CHECK_EQ_U32(vcall(stats, 1, 2, gd) & 0xFF, 1);   /* GetStat */
+        CHECK_EQ_U32(rd32(out), 7);
+
+        /* Desbloqueia como o fim de capítulo: SetAchievement + StoreStats; o arquivo passa a ter tudo. */
+        CHECK_EQ_U32(vcall(stats, 7, 1, &a3) & 0xFF, 1);  /* SetAchievement */
+        CHECK_EQ_U32(vcall(stats, 6, 2, g3) & 0xFF, 1);
+        CHECK_EQ_U32(rd8(got), 1);
+        const uint32_t gt3[3] = {a3, got, when};
+        vcall(stats, 9, 3, gt3);
+        CHECK(rd32(when) != 0);
+        CHECK_EQ_U32(vcall(stats, 10, 0, NULL) & 0xFF, 1); /* StoreStats */
+        CHECK_EQ_U32(T->cpu.esp, esp_before);
+        FILE *f = fopen(ach_path, "r");
+        CHECK(f != NULL);
+        char buf[1024];
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[n] = 0;
+        CHECK(strstr(buf, "A ACH_T02 5f000000\n") != NULL);
+        CHECK(strstr(buf, "A ACH_T03 ") != NULL);
+        CHECK(strstr(buf, "S DEATHS 7\n") != NULL);
+        CHECK(strstr(buf, "S KILLS 2a\n") != NULL);   /* SetStat de antes (42) */
+        CHECK(strstr(buf, "ACH_T04") == NULL);
+
+        /* ClearAchievement + StoreStats tira do arquivo. */
+        CHECK_EQ_U32(vcall(stats, 8, 1, &a2) & 0xFF, 1);
+        CHECK_EQ_U32(vcall(stats, 10, 0, NULL) & 0xFF, 1);
+        f = fopen(ach_path, "r");
+        CHECK(f != NULL);
+        n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[n] = 0;
+        CHECK(strstr(buf, "ACH_T02") == NULL);
+        CHECK(strstr(buf, "A ACH_T03 ") != NULL);
+        flat("SteamAPI_RunCallbacks", 0, NULL);           /* UserStatsStored_t sem registro */
+    }
 
     /* Rankings locais vazios: cada SteamAPICall_t volta com sucesso e a pilha fica certa (stdcall). */
     {
@@ -155,13 +259,7 @@ int main(int argc, char **argv)
     flat("SteamAPI_RunCallbacks", 0, NULL);
     CHECK_EQ_U32(g_run_calls, 1);
 
-    if (argc > 1) {   /* nuvem: pasta nova que faz de raiz do VFS */
-#if defined(_WIN32)
-        _mkdir(argv[1]);
-#else
-        mkdir(argv[1], 0755);
-#endif
-        CHECK(re5_vfs_init(argv[1], NULL) == 0);
+    {   /* nuvem */
         uint32_t remote = flat("SteamRemoteStorage", 0, NULL);
         uint32_t file = gstr("save0.bin"), data = gstr("abcdef"), back = gbuf(16);
         const uint32_t w[3] = {file, data, 6}, r[3] = {file, back, 16};
