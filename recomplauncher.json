@@ -1,0 +1,32 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "RE5 Port (RE5Builder)",
+  "repo": "PedroCavalcanti-coder/RE5-SteamVersion-RecompAndroid",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your re5dx9.clean.exe: the unprotected executable of your own copy of Resident Evil 5: Gold Edition (Steam build of 2023-02-13), or the folder that has it.",
+      "help": "RE5Builder turns it into RE5-codigo.zip, the game code for the Android app. This project does not provide this file.",
+      "formats": [
+        { "type": "file", "extensions": ["exe"] },
+        { "type": "folder" }
+      ]
+    }
+  ],
+  "start": {
+    "program": ["RE5Builder.exe"],
+    "args": ["--game={input:game}"]
+  },
+  "folders": {
+    "output": [{ "path": "{data}/output" }]
+  },
+  "actions": [
+    {
+      "id": "output",
+      "label": "Open the generated code folder",
+      "help": "RE5-codigo.zip appears here when RE5Builder finishes: copy it to your phone and pick it in the app's \"Código do jogo\" card.",
+      "open": "output"
+    }
+  ]
+}
