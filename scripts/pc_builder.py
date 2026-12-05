@@ -60,9 +60,36 @@ def _inside(child, parent):
     return c == p or c.startswith(p + os.sep)
 
 
+def data_root():
+    """Pasta de dados do RecompLauncher ({data}, RECOMPLAUNCHER_DATA), ou None fora dele. Sob o launcher tudo que o
+    builder grava (trabalho, cache, o zip do código) fica aqui: o launcher move, faz backup e desinstala só essa pasta."""
+    d = os.environ.get("RECOMPLAUNCHER_DATA")
+    return os.path.abspath(d) if d else None
+
+
 def default_work_dir():
+    d = data_root()
+    if d:
+        return os.path.join(d, "work")
     base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), ".cache")
     return os.path.join(base, "re5-builder", "work")
+
+
+def default_output_zip():
+    """Onde o RE5-codigo.zip cai por padrão sob o RecompLauncher ({data}/output); None fora dele."""
+    d = data_root()
+    return os.path.join(d, "output", "RE5-codigo.zip") if d else None
+
+
+def game_arg(argv):
+    """O --game <caminho> (ou --game=<caminho>) da linha de comando: o executável do jogo (ou a pasta que o tem), para
+    o RecompLauncher e atalhos abrirem o RE5Builder já com ele escolhido. None se não veio."""
+    for i, a in enumerate(argv):
+        if a == "--game" and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith("--game="):
+            return a[len("--game="):] or None
+    return None
 
 
 def check_work_dir(work_dir, game_dir=None):
@@ -455,6 +482,9 @@ def make_code_pack(out_zip, info, so_file, sdk, log=print, cancel=lambda: False)
 # ---------------------------------------------------------------- cache do catálogo
 
 def default_cache_dir():
+    d = data_root()
+    if d:
+        return os.path.join(d, "cache")          # caches sob {data}/cache: o launcher os deixa fora dos backups
     return os.path.join(os.path.dirname(default_work_dir()), "cache")
 
 

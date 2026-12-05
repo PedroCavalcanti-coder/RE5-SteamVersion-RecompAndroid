@@ -84,8 +84,13 @@ class App(tk.Tk):
     def _on_exe(self):
         e = self.exe.get().strip()
         if e and not self.out.get().strip():
-            base = e if os.path.isdir(e) else os.path.dirname(e)
-            self.out.set(os.path.join(os.path.dirname(os.path.normpath(base)) or base, "RE5-codigo.zip"))
+            fixed = pb.default_output_zip()          # sob o RecompLauncher: {data}/output
+            if fixed:
+                os.makedirs(os.path.dirname(fixed), exist_ok=True)
+                self.out.set(fixed)
+            else:
+                base = e if os.path.isdir(e) else os.path.dirname(e)
+                self.out.set(os.path.join(os.path.dirname(os.path.normpath(base)) or base, "RE5-codigo.zip"))
         self._refresh()
 
     def _pick_out(self):
@@ -208,4 +213,8 @@ class App(tk.Tk):
 if __name__ == "__main__":
     if len(sys.argv) > 2 and sys.argv[1] == "--script":      # exe congelado executando um script do pipeline
         sys.exit(pb.main())
-    App().mainloop()
+    app = App()
+    g = pb.game_arg(sys.argv[1:])      # --game <exe ou pasta>: o RecompLauncher (ou um atalho) já passa o executável
+    if g:
+        app.exe.set(os.path.normpath(g))
+    app.mainloop()

@@ -268,6 +268,62 @@ class CacheDoCatalogo(unittest.TestCase):
         self.assertEqual(a, self.key(known=False))
 
 
+class RecompLauncher(unittest.TestCase):
+    """Sob o RecompLauncher (RECOMPLAUNCHER_DATA) o builder só grava em {data}; fora dele nada muda."""
+
+    def setUp(self):
+        self.old = os.environ.get("RECOMPLAUNCHER_DATA")
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        if self.old is None:
+            os.environ.pop("RECOMPLAUNCHER_DATA", None)
+        else:
+            os.environ["RECOMPLAUNCHER_DATA"] = self.old
+        self.tmp.cleanup()
+
+    def test_tudo_em_data_sob_o_launcher(self):
+        data = os.path.join(self.tmp.name, "recompdata")
+        os.environ["RECOMPLAUNCHER_DATA"] = data
+        self.assertEqual(pb.data_root(), os.path.abspath(data))
+        for p in (pb.default_work_dir(), pb.default_cache_dir(), pb.default_output_zip()):
+            self.assertTrue(pb._inside(p, data), p)
+        self.assertTrue(pb.default_output_zip().endswith("RE5-codigo.zip"))
+        self.assertNotIn("..", pb.default_work_dir())
+
+    def test_caches_em_data_cache(self):
+        os.environ["RECOMPLAUNCHER_DATA"] = os.path.join(self.tmp.name, "recompdata")
+        self.assertEqual(os.path.basename(pb.default_cache_dir()), "cache")      # os backups do launcher deixam cache fora
+
+    def test_fora_do_launcher_nada_muda(self):
+        os.environ.pop("RECOMPLAUNCHER_DATA", None)
+        self.assertIsNone(pb.data_root())
+        self.assertIsNone(pb.default_output_zip())
+        self.assertTrue(pb.default_work_dir().endswith(os.path.join("re5-builder", "work")))
+        self.assertEqual(os.path.basename(pb.default_cache_dir()), "cache")
+
+    def test_data_vazio_e_ignorado(self):
+        os.environ["RECOMPLAUNCHER_DATA"] = ""
+        self.assertIsNone(pb.data_root())
+
+    def test_limpar_trabalho_em_data_continua_protegendo_o_jogo(self):
+        game = os.path.join(self.tmp.name, "RE5")
+        touch(os.path.join(game, "re5dx9.clean.exe"))
+        os.environ["RECOMPLAUNCHER_DATA"] = os.path.join(self.tmp.name, "recompdata")
+        w = pb.make_work_dir(pb.default_work_dir(), game)
+        touch(os.path.join(w, "src", "a.c"))
+        self.assertTrue(pb.remove_work_dir(w, game))
+        self.assertTrue(os.path.isfile(os.path.join(game, "re5dx9.clean.exe")))
+
+    def test_game_arg(self):
+        self.assertEqual(pb.game_arg(["--game", "C:/x/re5dx9.clean.exe"]), "C:/x/re5dx9.clean.exe")
+        self.assertEqual(pb.game_arg(["--game=C:/x y/re5dx9.clean.exe"]), "C:/x y/re5dx9.clean.exe")
+        self.assertIsNone(pb.game_arg([]))
+        self.assertIsNone(pb.game_arg(["--game"]))
+        self.assertIsNone(pb.game_arg(["--game="]))
+        self.assertIsNone(pb.game_arg(["--script", "run_lift.py"]))
+
+
 class Sdk(unittest.TestCase):
     def test_sem_sdk_json(self):
         with tempfile.TemporaryDirectory() as d:
