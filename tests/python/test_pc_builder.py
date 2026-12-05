@@ -1,19 +1,27 @@
-"""scripts/pc_builder.py: validação da pasta do jogo e, principalmente, a limpeza segura.
+"""scripts/pc_builder.py: validação do executável, limpeza segura e o zip do código.
 
-A regra que estes testes seguram: apagar o lixo da tradução NUNCA pode apagar nem
-alterar os arquivos do jogo do jogador.
+Regras que estes testes seguram: apagar o lixo da tradução NUNCA pode apagar nem alterar os
+arquivos do jogador; o zip só leva o que o APK não pode ter; builder e app concordam no ABI.
 """
 import importlib.util
+import json
 import os
+import re
 import sys
 import tempfile
 import unittest
+import zipfile
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 spec = importlib.util.spec_from_file_location("pc_builder", os.path.join(ROOT, "scripts", "pc_builder.py"))
 pb = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pb)
+
+
+def read_bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
 
 
 def touch(path, data=b"x"):
@@ -79,168 +87,185 @@ class LimpezaSegura(unittest.TestCase):
         self.assertEqual(pb.make_work_dir(w, self.game), w)
 
 
-class ValidacaoDoJogo(unittest.TestCase):
+class ValidacaoDoExe(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.game = os.path.join(self.tmp.name, "RE5")
-        os.makedirs(self.game)
+        self.dir = os.path.join(self.tmp.name, "RE5")
+        os.makedirs(self.dir)
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_sem_exe_limpo_explica(self):
+    def test_pasta_sem_exe_limpo_explica(self):
         with self.assertRaises(pb.BuilderError) as e:
-            pb.validate_game(self.game)
+            pb.validate_exe(self.dir)
         self.assertIn("re5dx9.clean.exe", str(e.exception))
 
+    def test_caminho_inexistente(self):
+        with self.assertRaises(pb.BuilderError):
+            pb.validate_exe(os.path.join(self.tmp.name, "nao_existe"))
+
     def test_arquivo_que_nao_e_pe_e_recusado(self):
-        touch(os.path.join(self.game, "re5dx9.clean.exe"), b"MZ qualquer coisa")
-        os.makedirs(os.path.join(self.game, "nativePC_MT"))
+        p = os.path.join(self.dir, "re5dx9.clean.exe")
+        touch(p, b"MZ qualquer coisa")
         with self.assertRaises(pb.BuilderError) as e:
-            pb.validate_game(self.game)
+            pb.validate_exe(p)
         self.assertIn("executável", str(e.exception))
+
+    def _com_recon(self, resultado):
+        import recon
+        p = os.path.join(self.dir, "qualquer_nome.exe")
+        touch(p, b"MZ x")
+        orig = recon.analyze
+        recon.analyze = lambda exe, known: resultado
+        try:
+            return pb.validate_exe(p)
+        finally:
+            recon.analyze = orig
 
     def test_sha_desconhecido_passa_com_aviso_se_nao_ha_protecao(self):
         # O portão é a proteção, não o SHA-256: um exe liftable diferente do de referência segue.
-        import recon
-        touch(os.path.join(self.game, "re5dx9.clean.exe"), b"MZ x")
-        os.makedirs(os.path.join(self.game, "nativePC_MT"))
-        orig = recon.analyze
-        recon.analyze = lambda exe, known: {"liftable": True, "layers": []}
-        try:
-            info = pb.validate_game(self.game)
-        finally:
-            recon.analyze = orig
+        info = self._com_recon({"liftable": True, "layers": []})
         self.assertFalse(info["known"])
         self.assertIn("SHA-256", info["warning"])
 
     def test_sha_desconhecido_com_protecao_e_recusado(self):
-        import recon
-        touch(os.path.join(self.game, "re5dx9.clean.exe"), b"MZ x")
-        os.makedirs(os.path.join(self.game, "nativePC_MT"))
-        orig = recon.analyze
-        recon.analyze = lambda exe, known: {"liftable": False, "layers": ["SteamStub"]}
-        try:
-            with self.assertRaises(pb.BuilderError) as e:
-                pb.validate_game(self.game)
-        finally:
-            recon.analyze = orig
+        with self.assertRaises(pb.BuilderError) as e:
+            self._com_recon({"liftable": False, "layers": ["SteamStub"]})
         self.assertIn("SteamStub", str(e.exception))
 
-    def test_sem_dados_do_jogo(self):
-        touch(os.path.join(self.game, "re5dx9.clean.exe"))
-        with self.assertRaises(pb.BuilderError) as e:
-            pb.validate_game(self.game)
-        self.assertIn("nativePC_MT", str(e.exception))
+    def test_aceita_a_pasta_que_tem_o_exe(self):
+        import recon
+        touch(os.path.join(self.dir, "re5dx9.clean.exe"), b"MZ x")
+        orig = recon.analyze
+        recon.analyze = lambda exe, known: {"liftable": True, "layers": []}
+        try:
+            info = pb.validate_exe(self.dir)
+        finally:
+            recon.analyze = orig
+        self.assertTrue(info["exe"].endswith("re5dx9.clean.exe"))
 
-    def test_pasta_inexistente(self):
+    def test_zip_nao_pode_ser_pasta_nem_o_proprio_exe(self):
+        exe = os.path.join(self.dir, "re5dx9.clean.exe")
+        touch(exe)
         with self.assertRaises(pb.BuilderError):
-            pb.validate_game(os.path.join(self.tmp.name, "nao_existe"))
-
-
-class Modos(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.t = self.tmp.name
-
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def test_mod_precisa_de_nativepc_mt(self):
-        d = os.path.join(self.t, "ptbr-texto")
-        os.makedirs(d)
+            pb.check_out_zip(self.dir, exe)
         with self.assertRaises(pb.BuilderError):
-            pb.validate_mod(d)
-        os.makedirs(os.path.join(d, "nativePC_MT"))
-        self.assertEqual(pb.validate_mod(d), "ptbr-texto")
-
-    def test_nome_de_mod_com_ponto_e_virgula_e_recusado(self):
-        # RE5_MODS usa ';' como separador (vfs.c): o nome não pode tê-lo.
-        d = os.path.join(self.t, "a;b")
-        os.makedirs(os.path.join(d, "nativePC_MT"))
+            pb.check_out_zip(exe, exe)
         with self.assertRaises(pb.BuilderError):
-            pb.validate_mod(d)
-
-    def test_zip_nao_pode_ficar_no_jogo_nem_ser_pasta(self):
-        game = os.path.join(self.t, "RE5")
-        os.makedirs(game)
-        with self.assertRaises(pb.BuilderError):
-            pb.check_out_zip(os.path.join(game, "pacote.zip"), game)
-        with self.assertRaises(pb.BuilderError):
-            pb.check_out_zip(self.t, game)
-        self.assertTrue(pb.check_out_zip(os.path.join(self.t, "pacote.zip"), game).endswith("pacote.zip"))
+            pb.check_out_zip(os.path.join(self.tmp.name, "nao_existe", "x.zip"), exe)
+        self.assertTrue(pb.check_out_zip(os.path.join(self.tmp.name, "codigo.zip"), exe).endswith("codigo.zip"))
 
 
-class Pacote(unittest.TestCase):
-    """make_pack com arquivos de mentira: o zip tem o que o launcher do Android espera, e a
-    pasta do jogador não muda."""
+class PacoteDoCodigo(unittest.TestCase):
+    """make_code_pack com arquivos de mentira: o zip tem só o que o APK não pode ter, é pequeno
+    e o executável do jogador não muda."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         t = self.tmp.name
-        self.game = os.path.join(t, "RE5")
-        touch(os.path.join(self.game, "re5dx9.clean.exe"), b"MZexe")
-        touch(os.path.join(self.game, "nativePC_MT", "x", "a.arc"), b"dados")
-        self.mod = os.path.join(t, "ptbr-texto")
-        touch(os.path.join(self.mod, "nativePC_MT", "x", "a.arc"), b"traduzido")
-        touch(os.path.join(self.mod, "mod.json"), b"{}")
+        self.exe = os.path.join(t, "RE5", "re5dx9.clean.exe")
+        touch(self.exe, b"MZexe" * 1000)
         self.so = os.path.join(t, "libre5.so")
-        touch(self.so, b"ELF")
-        self.info = {"exe": os.path.join(self.game, "re5dx9.clean.exe"), "sha256": "ab" * 32,
-                     "known": False, "game_data": os.path.join(self.game, "nativePC_MT")}
+        touch(self.so, b"\x7fELF" + b"\0" * 100000)
+        self.info = {"exe": self.exe, "sha256": "ab" * 32, "known": False}
         self.sdk = {"target": "android-arm64", "sdk_version": 2}
-        self.zip = os.path.join(t, "pacote.zip")
+        self.zip = os.path.join(t, "codigo.zip")
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def snapshot(self):
-        return sorted((r, n, os.path.getsize(os.path.join(r, n)))
-                      for r, _d, fs in os.walk(self.game) for n in fs)
-
     def test_conteudo_do_zip(self):
-        antes = self.snapshot()
-        m = pb.make_pack(self.zip, self.info, [self.mod], self.so, self.sdk, lambda s: None)
-        import zipfile
+        antes = read_bytes(self.exe)
+        m = pb.make_code_pack(self.zip, self.info, self.so, self.sdk, lambda s: None)
         with zipfile.ZipFile(self.zip) as z:
             names = set(z.namelist())
-            self.assertEqual(z.getinfo("nativePC_MT/x/a.arc").compress_type, zipfile.ZIP_STORED)
-            man = __import__("json").loads(z.read("re5pack/manifest.json"))
-        self.assertTrue({"re5dx9.clean.exe", "nativePC_MT/x/a.arc", "mods/ptbr-texto/nativePC_MT/x/a.arc",
-                         "mods/ptbr-texto/mod.json", "re5pack/libre5.so", "re5pack/manifest.json"} <= names)
+            man = json.loads(z.read("re5pack/manifest.json"))
+            self.assertEqual(z.getinfo("re5pack/libre5.so").compress_type, zipfile.ZIP_DEFLATED)
+        self.assertEqual(names, {"re5pack/manifest.json", "re5pack/libre5.so", "re5dx9.clean.exe"})
         self.assertEqual(man["exe_sha256"], "ab" * 32)
-        self.assertEqual(man["mods"], ["ptbr-texto"])
-        self.assertEqual(m["lib_size"], 4)
-        self.assertEqual(self.snapshot(), antes)               # o jogo do jogador não mudou
+        self.assertEqual(man["abi"], pb.PACK_ABI)
+        self.assertEqual(m["lib_size"], 100004)
+        self.assertNotIn("mods", man)                           # mods não passam mais por aqui
+        self.assertEqual(read_bytes(self.exe), antes)    # o exe do jogador não mudou
         self.assertFalse(os.path.exists(self.zip + ".part"))
 
-    def test_ordem_dos_mods_no_manifesto_topo_vence(self):
-        outro = os.path.join(self.tmp.name, "ptbr-dublagem")
-        touch(os.path.join(outro, "nativePC_MT", "x", "a.arc"), b"dublado")
-        m = pb.make_pack(self.zip, self.info, [outro, self.mod], self.so, self.sdk, lambda s: None)
-        self.assertEqual(m["mods"], ["ptbr-dublagem", "ptbr-texto"])      # a ordem dada é a prioridade
-        self.assertEqual(m["mods_priority"], "first_wins")
-        m2 = pb.make_pack(self.zip, self.info, [self.mod, outro], self.so, self.sdk, lambda s: None)
-        self.assertEqual(m2["mods"], ["ptbr-texto", "ptbr-dublagem"])
-
-    def test_mods_nao_sao_fundidos(self):
-        # Cada mod entra separado: o jogador liga, desliga e reordena no celular.
-        import zipfile
-        pb.make_pack(self.zip, self.info, [self.mod], self.so, self.sdk, lambda s: None)
+    def test_sem_nativepc_mt_no_zip(self):
+        # O jogo (nativePC_MT) não entra: o app o recebe pelo caminho de sempre.
+        touch(os.path.join(os.path.dirname(self.exe), "nativePC_MT", "a.arc"), b"dados")
+        pb.make_code_pack(self.zip, self.info, self.so, self.sdk, lambda s: None)
         with zipfile.ZipFile(self.zip) as z:
-            self.assertEqual(z.read("nativePC_MT/x/a.arc"), b"dados")
-            self.assertEqual(z.read("mods/ptbr-texto/nativePC_MT/x/a.arc"), b"traduzido")
+            self.assertFalse(any(n.startswith("nativePC_MT") for n in z.namelist()))
 
     def test_cancelar_nao_deixa_zip_pela_metade(self):
         with self.assertRaises(pb.BuilderError):
-            pb.make_pack(self.zip, self.info, [self.mod], self.so, self.sdk, lambda s: None,
-                         cancel=lambda: True)
+            pb.make_code_pack(self.zip, self.info, self.so, self.sdk, lambda s: None, cancel=lambda: True)
         self.assertFalse(os.path.exists(self.zip))
         self.assertFalse(os.path.exists(self.zip + ".part"))
 
-    def test_mod_repetido_e_recusado(self):
-        with self.assertRaises(pb.BuilderError):
-            pb.make_pack(self.zip, self.info, [self.mod, self.mod], self.so, self.sdk, lambda s: None)
+
+class ContratoComOApp(unittest.TestCase):
+    def test_abi_do_builder_igual_ao_do_app(self):
+        java = os.path.join(ROOT, "android", "app", "src", "main", "java", "com", "re5", "recompiled", "PackManager.java")
+        with open(java, encoding="utf-8") as f:
+            m = re.search(r"public static final int ABI\s*=\s*(\d+);", f.read())
+        self.assertIsNotNone(m, "PackManager.ABI não encontrado")
+        self.assertEqual(int(m.group(1)), pb.PACK_ABI, "suba PACK_ABI (builder) e PackManager.ABI (app) juntos")
+
+    def test_formato_do_manifesto_igual(self):
+        java = os.path.join(ROOT, "android", "app", "src", "main", "java", "com", "re5", "recompiled", "PackManager.java")
+        with open(java, encoding="utf-8") as f:
+            m = re.search(r"public static final int FORMAT\s*=\s*(\d+);", f.read())
+        self.assertEqual(int(m.group(1)), pb.PACK_FORMAT)
+
+
+class Nucleos(unittest.TestCase):
+    def test_regra_de_nucleos(self):
+        # quad-core: todos menos 2; octa-core (e mais): todos menos 1
+        self.assertEqual([pb.worker_count(n) for n in (1, 2, 3, 4)], [1, 1, 1, 2])
+        self.assertEqual([pb.worker_count(n) for n in (6, 8, 12, 16)], [5, 7, 11, 15])
+
+    def test_ram_limita_os_processos(self):
+        gb = 2 ** 30
+        self.assertEqual(pb.pick_jobs(1000, cores=16, ram=64 * gb), 15)      # sobra RAM: vale a regra dos núcleos
+        self.assertEqual(pb.pick_jobs(1000, cores=16, ram=8 * gb), 6)        # 80% de 8 GB / 1000 MB
+        self.assertEqual(pb.pick_jobs(1000, cores=16, ram=1 * gb), 1)        # nunca zero
+        self.assertEqual(pb.pick_jobs(1000, cores=8, limit=3, ram=64 * gb), 3)
+
+    def test_sem_saber_a_ram_vale_a_regra(self):
+        orig = pb.available_ram
+        pb.available_ram = lambda: None
+        try:
+            self.assertEqual(pb.pick_jobs(1000, cores=8), 7)
+        finally:
+            pb.available_ram = orig
+
+
+class CacheDoCatalogo(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.sdk = {"_dir": self.tmp.name, "catalog_seeds": "s.txt"}
+        touch(os.path.join(self.tmp.name, "s.txt"), b"004059DA\n")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def key(self, sha="a" * 64, known=True):
+        return pb.catalog_cache_key({"sha256": sha, "known": known}, self.sdk)
+
+    def test_mesma_entrada_mesma_chave(self):
+        self.assertEqual(self.key(), self.key())
+
+    def test_exe_diferente_ou_sementes_diferentes_mudam_a_chave(self):
+        self.assertNotEqual(self.key(), self.key(sha="b" * 64))
+        antes = self.key()
+        touch(os.path.join(self.tmp.name, "s.txt"), b"004059DB\n")
+        self.assertNotEqual(antes, self.key())
+
+    def test_sementes_nao_entram_na_chave_de_exe_desconhecido(self):
+        a = self.key(known=False)
+        touch(os.path.join(self.tmp.name, "s.txt"), b"outra coisa\n")
+        self.assertEqual(a, self.key(known=False))
 
 
 class Sdk(unittest.TestCase):

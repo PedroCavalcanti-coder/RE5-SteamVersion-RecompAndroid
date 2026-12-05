@@ -139,10 +139,34 @@ public final class ModInstaller {
         return !plan(c, readState(c)).ops.isEmpty();
     }
 
+    public interface PendingResult {
+        /** Chamado da thread de trabalho. */
+        void done(boolean pending);
+    }
+
+    /**
+     * Como {@link #pending}, numa thread própria: percorre os arquivos de todos os mods ligados, o que leva segundos
+     * (dublagem: milhares de arquivos) e nunca pode rodar na thread de UI. Se a conferência falhar, diz que há trabalho
+     * a fazer, e é o apply quem relata o erro.
+     */
+    public static void pendingAsync(Context c, PendingResult r) {
+        final Context ctx = c.getApplicationContext();
+        new Thread(() -> {
+            boolean p;
+            try {
+                p = pending(ctx);
+            } catch (Exception e) {
+                p = true;
+            }
+            r.done(p);
+        }, "re5-mods-plan").start();
+    }
+
     private static Plan plan(Context c, State st) {
         File game = GameStorage.gameDir(c);
         // arquivo -> {mod, origem}; o primeiro mod ligado da lista vence
         Map<String, Object[]> want = new LinkedHashMap<>();
+        CaseIndex ix = new CaseIndex();
         for (ModManager.Mod m : ModManager.list(c)) {
             if (!m.enabled || !m.valid) continue;
             File root = new File(m.dir, DATA);
@@ -150,7 +174,7 @@ public final class ModInstaller {
             walk(root, files);
             for (File f : files) {
                 String rel = DATA + "/" + relative(root, f);
-                String real = resolveCase(game, rel);
+                String real = resolveCase(ix, game, rel);
                 if (!want.containsKey(real)) want.put(real, new Object[]{m.folder, f});
             }
         }
@@ -190,8 +214,37 @@ public final class ModInstaller {
         return f.getAbsolutePath().substring(root.getAbsolutePath().length() + 1).replace(File.separatorChar, '/');
     }
 
+    /**
+     * Listagens de pasta do jogo, feitas uma vez cada: casar maiúsculas de milhares de arquivos de um mod listando a
+     * pasta pai de cada um (como era) custava dezenas de segundos numa pasta lenta como a de Android/data.
+     */
+    private static final class CaseIndex {
+        private final Map<String, Map<String, String>> byDir = new HashMap<>();   // pasta -> minúsculas -> nome real
+        private final Map<String, java.util.Set<String>> exact = new HashMap<>();   // pasta -> nomes exatos
+
+        /** Nome como a pasta {@code dir} o grafa; null se não existe. Exato primeiro, depois sem diferenciar maiúsculas. */
+        String find(File dir, String part) {
+            String key = dir.getPath();
+            Map<String, String> lower = byDir.get(key);
+            if (lower == null) {
+                lower = new HashMap<>();
+                java.util.Set<String> ex = new java.util.HashSet<>();
+                File[] kids = dir.listFiles();
+                if (kids != null) for (File k : kids) {
+                    String n = k.getName();
+                    ex.add(n);
+                    lower.putIfAbsent(n.toLowerCase(Locale.ROOT), n);
+                }
+                byDir.put(key, lower);
+                exact.put(key, ex);
+            }
+            if (exact.get(key).contains(part)) return part;
+            return lower.get(part.toLowerCase(Locale.ROOT));
+        }
+    }
+
     /** Caminho como o jogo já grafa (sem diferenciar maiúsculas); o que não existe fica como o mod escreveu. */
-    private static String resolveCase(File root, String rel) {
+    private static String resolveCase(CaseIndex ix, File root, String rel) {
         String[] parts = rel.split("/");
         StringBuilder out = new StringBuilder();
         File cur = root;
@@ -199,12 +252,7 @@ public final class ModInstaller {
         for (String part : parts) {
             String name = part;
             if (exists) {
-                File[] kids = cur.listFiles();
-                String hit = null;
-                if (kids != null) {
-                    for (File k : kids) if (k.getName().equals(part)) { hit = k.getName(); break; }
-                    if (hit == null) for (File k : kids) if (k.getName().equalsIgnoreCase(part)) { hit = k.getName(); break; }
-                }
+                String hit = ix.find(cur, part);
                 if (hit != null) name = hit; else exists = false;
             }
             if (out.length() > 0) out.append('/');

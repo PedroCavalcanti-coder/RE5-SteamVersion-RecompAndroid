@@ -263,6 +263,13 @@ public final class SettingsActivity extends Activity {
                 resVals, resVals, "DISPLAY", "Resolution", res);
         choicePref(L.t("Limite de FPS"), L.t("Segura o jogo num ritmo fixo: menos calor e bateria, quadro mais estável."),
                 new String[]{L.t("Sem limite"), L.t("30 FPS"), L.t("45 FPS"), L.t("60 FPS")}, new String[]{"", "30", "45", "60"}, "gfx_fps_cap");
+        choicePref(L.t("Sincronia vertical (vk2)"),
+                L.t("O jogo pede \"sem vsync\", mas se o driver do aparelho não oferece o modo imediato a tela cai em FIFO (vsync) e o FPS ")
+                        + L.t("prende na taxa da tela (60). Mailbox tenta passar disso; em alguns aparelhos (Mali) pode travar o quadro. Só vale no vk2."),
+                new String[]{L.t("Como o jogo pedir"), L.t("Ligada (FIFO)"), L.t("Mailbox"), L.t("Imediato")},
+                new String[]{"", "fifo", "mailbox", "immediate"}, "gfx_present");
+        choicePref(L.t("Quadros em voo (vk2)"), L.t("Mais quadros = mais FPS e mais atraso de entrada. Só vale no vk2."),
+                new String[]{L.t("Padrão (2)"), "1", "2", "3"}, new String[]{"", "1", "2", "3"}, "gfx_latency");
         choicePref(L.t("Renderizador"), L.t("DXVK é o padrão e o mais testado. Vulkan 1.1 nativo (vk2) é experimental: pode ficar mais leve ou mais pesado, só medindo."),
                 new String[]{L.t("DXVK (padrão)"), L.t("Vulkan 1.1 nativo (vk2, experimental)")}, new String[]{"", "vk2"}, "gfx_renderer");
         choicePref(L.t("Compilar shaders (vk2)"), L.t("O vk2 grava os shaders que o jogo usa e, nas próximas vezes, os compila nas threads auxiliares durante o carregamento (menos engasgo). 'Antes de entrar' espera acabar no primeiro quadro. A primeira execução só aprende."),
@@ -329,20 +336,9 @@ public final class SettingsActivity extends Activity {
                 "fsr_fill", true);
     }
 
-    /** Resolução do jogo para a escala: altura = escala x lado menor da tela, 16:9, pares (vk2_fsr_internal_res, em C). */
+    /** Resolução do jogo para a escala do FSR (ver GameConfigIni.fsrResolution). */
     private String fsrResolution(float scale) {
-        android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
-        getWindowManager().getDefaultDisplay().getRealMetrics(dm);
-        int shortSide = Math.min(dm.widthPixels, dm.heightPixels);
-        scale = Math.max(0.25f, Math.min(1f, scale));
-        int h = evenRound(shortSide * (double) scale);
-        int w = evenRound(h * 16.0 / 9.0);
-        return w + "x" + h;
-    }
-
-    private static int evenRound(double v) {
-        long n = (long) Math.floor(v / 2.0 + 0.5) * 2;
-        return n < 2 ? 2 : (int) n;
+        return GameConfigIni.fsrResolution(this, scale);
     }
 
     private void buildControls() {
@@ -504,10 +500,13 @@ public final class SettingsActivity extends Activity {
             });
             c.addView(sw);
         }
-        long bk = ModInstaller.backupSize(this);
-        note(L.t("Pasta dos mods: ") + ModManager.modsDir(this).getAbsolutePath()
-                + "\n" + L.t("Backup dos originais: ") + ModInstaller.backupDir(this).getAbsolutePath()
-                + (bk > 0 ? " (" + GameStorage.formatSize(bk) + ")" : ""));
+        final String where = L.t("Pasta dos mods: ") + ModManager.modsDir(this).getAbsolutePath()
+                + "\n" + L.t("Backup dos originais: ") + ModInstaller.backupDir(this).getAbsolutePath();
+        final TextView whereView = note(where);
+        new Thread(() -> {   // o tamanho do backup percorre a pasta inteira: fora da thread de UI
+            long bk = ModInstaller.backupSize(this);
+            if (bk > 0) runOnUiThread(() -> whereView.setText(where + " (" + GameStorage.formatSize(bk) + ")"));
+        }, "re5-backup-size").start();
     }
 
     private void pickMod() {
@@ -530,11 +529,24 @@ public final class SettingsActivity extends Activity {
             showTab(tab);
             return;
         }
-        if (!ModInstaller.pending(this)) {
-            if (onOk != null) onOk.run();
-            showTab(tab);
-            return;
-        }
+        // A conferência percorre os arquivos dos mods ligados (segundos com a dublagem): fora da thread de UI.
+        ModProgressDialog check = new ModProgressDialog(this, L.t("Conferindo os mods…"));
+        check.indeterminate();
+        ModInstaller.pendingAsync(this, pending -> {
+            check.dismiss();
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (!pending) {
+                    if (onOk != null) onOk.run();
+                    showTab(tab);
+                    return;
+                }
+                applyMods(onFail, onOk);
+            });
+        });
+    }
+
+    private void applyMods(Runnable onFail, Runnable onOk) {
         ModProgressDialog pd = new ModProgressDialog(this, L.t("Passando os arquivos do mod para o jogo…"));
         ModInstaller.apply(this, new ModInstaller.Callback() {
             @Override public void onProgress(String title, int permille, String file) { pd.update(title, permille, file); }
@@ -645,10 +657,10 @@ public final class SettingsActivity extends Activity {
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(L.t("Apagar os saves do jogo"))
                 .setMessage(L.t("Isso apaga os saves que estão no jogo e não dá para desfazer. A pasta externa não é apagada."))
-                .setPositiveButton(L.t("Apagar"), (d, w) -> {
+                .setPositiveButton(L.t("Apagar"), (d, w) -> new Thread(() -> {   // apagar muitos arquivos: fora da thread de UI
                     for (File r : SaveSync.roots(this)) GameStorage.deleteTree(r);
-                    showTab(tab);
-                })
+                    runOnUiThread(() -> { if (!isFinishing() && !isDestroyed()) showTab(tab); });
+                }, "re5-delete-saves").start())
                 .setNegativeButton(L.t("Cancelar"), null).show();
     }
 
@@ -693,15 +705,16 @@ public final class SettingsActivity extends Activity {
                 .setTitle(L.t("Apagar caches?"))
                 .setMessage(L.t("Shaders, pipelines e texturas convertidas serão refeitos no próximo arranque (a primeira partida fica mais lenta). O jogo e os saves não são tocados."))
                 .setNegativeButton(L.t("Cancelar"), null)
-                .setPositiveButton(L.t("Apagar"), (d, w) -> {
+                .setPositiveButton(L.t("Apagar"), (d, w) -> new Thread(() -> {   // milhares de arquivos: fora da thread de UI
                     long freed = 0;
                     for (String n : new String[]{"vk2", "dxvk", "mesa"}) {
                         File f = new File(getCacheDir(), n);
                         freed += treeSize(f);
                         if (f.exists()) GameStorage.deleteTree(f);
                     }
-                    Toast.makeText(this, L.t("Caches apagados: ") + (freed >> 20) + " MB", Toast.LENGTH_LONG).show();
-                }).show();
+                    final long mb = freed >> 20;
+                    runOnUiThread(() -> Toast.makeText(this, L.t("Caches apagados: ") + mb + " MB", Toast.LENGTH_LONG).show());
+                }, "re5-clear-caches").start()).show();
     }
 
     private static long treeSize(File f) {
@@ -720,10 +733,11 @@ public final class SettingsActivity extends Activity {
         content.addView(t);
     }
 
-    private void note(String s) {
+    private TextView note(String s) {
         TextView t = text(s, 13, TEXT_DIM, false);
         t.setPadding(dp(4), dp(4), dp(4), dp(8));
         content.addView(t);
+        return t;
     }
 
     private LinearLayout card(String title, String desc) {
@@ -901,6 +915,15 @@ public final class SettingsActivity extends Activity {
             AlertDialog.Builder b = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                     .setTitle(L.t("Driver Vulkan customizado"))
                     .setSingleChoiceItems(names, selected, (d, w) -> {
+                        GpuDriverManager.DriverInfo pick = ids[w].isEmpty() ? null : GpuDriverManager.getSelected(this, ids[w]);
+                        String bad = pick == null ? null : pick.incompatibleReason();
+                        if (bad != null) {   // não deixa escolher driver de outra GPU
+                            d.dismiss();
+                            new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                                    .setTitle(L.t("Driver incompatível")).setMessage(bad)
+                                    .setPositiveButton("OK", null).show();
+                            return;
+                        }
                         prefs.edit().putString(GpuDriverManager.PREF_ID, ids[w]).apply();
                         if (!ids[w].isEmpty()) GpuDriverManager.unblock(this, ids[w]);   // escolher de novo = tentar de novo
                         d.dismiss();

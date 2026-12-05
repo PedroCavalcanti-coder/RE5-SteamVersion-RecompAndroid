@@ -1179,6 +1179,9 @@ Faltando (270/270): nenhum. `re5 --census --missing` em 2026-10-21: `imports: 27
 
 ## Launcher de PC: jogo + mods entram, zip pronto sai (2026-11-26) — PC: construção medida; **celular: não testado**
 
+> **Substituído em 04/12/2026** pelo desenho "só o código" (seção no fim deste arquivo): o zip único com jogo e mods
+> deixou de existir; o que vale do que está abaixo é o SDK, a construção e a equivalência com o Python.
+
 O jogador dá a pasta do jogo (`re5dx9.clean.exe` + `nativePC_MT`) e mods; o `scripts/pc_builder.py` (janela:
 `scripts/pc_launcher.py`) devolve UM zip com o jogo, `mods/<nome>/` e `re5pack/{manifest.json,libre5.so}`. Só o código
 traduzido é compilado no PC do jogador; o resto vem do SDK pré-compilado (`scripts/make_sdk.py`, 390 MB com o NDK r27).
@@ -1238,3 +1241,50 @@ README mostra captura do benchmark com arte da Capcom; clique na janela e constr
 - **App:** `AchievementsActivity` (X/70, barra, desbloqueadas com data primeiro, bloqueadas em cinza), cartão "Conquistas" no launcher, item no menu de configurações (vertical) e na lista lateral (horizontal). Títulos e descrições são nossos (`Achievements.java`), curtos; algumas descrições foram deduzidas do nome de API e podem não bater com a regra exata do jogo. Ícone `res/drawable/ic_trophy.xml` desenhado no projeto (âmbar/vermelho do launcher). Traduções en/es/zh/ru/ja em `scripts/android_i18n.py` (+116 chaves, só acrescentadas).
 - **Evidência:** `ctest -R steam` 3/3 (`build/host-tests`, MinGW GCC): `test_steam_api` cobre leitura do arquivo de uma sessão anterior, `SetAchievement`+`StoreStats` gravando, `ClearAchievement` tirando, `GetStat` persistido, 70 nomes de uma tabela falsa em `0x010CA1B8` e a pilha do stdcall.
 - **Não testado:** no aparelho (aviso, tela, JNI) e no jogo real (fim de capítulo desbloqueando de fato). O "Apagar os saves do jogo" do app apaga também as conquistas (mesma pasta).
+
+## Launcher de PC: só o código vai no zip; o APK o pede (2026-12-04) — PC: construção medida; **celular: não testado**
+
+Troca do "zip único com jogo e mods" por um zip pequeno com o que o APK não pode levar. O RE5Builder só pede o
+`re5dx9.clean.exe` (ou a pasta que o tem) e devolve `RE5-codigo.zip`: `re5pack/libre5.so`, `re5pack/manifest.json` e o exe de que o
+código veio. O jogo e os mods seguem pelos caminhos do app (game.rar/zip; Configurações > Mods com ▲▼ e backup). Base do APK:
+branch `hibrido4`; trabalho na branch `claude/codigo-pack`.
+
+| Item | Estado | Evidência |
+|---|---|---|
+| Construção real do modo "só o código" | **FEITO** (PC) | `pc_builder.py build --exe bin_input/re5dx9.clean.exe`: 23,6 min; 72.124 funções, **0 falhas de lift**, 1.587 `RECOMP_TODO`; 181 arquivos de janela; temporários apagados ao fim |
+| Zip | **FEITO** | **34,5 MB**: `libre5.so` 81,7 → 28,6 MB, exe 16,3 → 5,9 MB (deflate); manifesto com `abi: 1`, SHA-256 do exe e do `.so` |
+| Reprodutibilidade | **FEITO** | o `libre5.so` tem o mesmo SHA-256 (`fdd1ed91...`) e o mesmo tamanho (81.694.664 B) da construção de 26/11 |
+| Card "Código do jogo" no launcher + `PackManager.describe` + ABI | código pronto | Java compila (`compileDebugJavaWithJavac`, branch sobre `hibrido4`); **não visto no aparelho** |
+| ABI builder = app | **FEITO** | `PACK_ABI` (pc_builder.py) == `PackManager.ABI`: teste em `tests/python/test_pc_builder.py` (22 testes verdes) |
+| Removido | **FEITO** | zip único (jogo + mods), escolha de pasta do jogo e de mods na janela, `--game-dir`/`--mod`, ordem dos mods no manifesto, `PackManager.summary` |
+| `RE5Builder.exe` do desenho novo | **FEITO** | `dist/RE5Builder` na worktree: janela abre (título conferido), `re5-pipeline.exe` responde, `cpu.h` e `config/` dentro; clique na janela e construção por ele **não testados** |
+
+Pendências: textos novos em `assets/i18n/*.json`; APK `hibrido4` com o card (não gerado); origem do binário `unrar`; `LICENSE` na raiz.
+
+### Builder mais rápido e correções do app (2026-12-04)
+
+| Item | Estado | Evidência |
+|---|---|---|
+| Lift em fatias (`run_lift.py lift --shard I/N`, `--merge N`) | **FEITO** | 4 processos: **116 s** + junção (118 s no total) contra ~10 min sequenciais; **183 arquivos comparados, 0 diferentes** da saída sequencial, estatísticas iguais; pico de memória por processo 144-219 MB |
+| Regra de núcleos (`worker_count`/`pick_jobs`) | **FEITO** | quad = N-2, octa+ = N-1, limitado a 80% da RAM livre; 28 testes verdes. Compilação ainda sem medida de memória por processo (estimativa de 1000 MB) |
+| Cache do catálogo por exe | código pronto | o catálogo (~10 min, 1 núcleo) é reaproveitado na 2ª geração; **não medido** |
+| Travamento ao ligar mod / abrir o jogo | corrigido no código; **A54: não confirmado** | log do aparelho: 731 quadros pulados às 19:30 no launcher; causa: `ModInstaller.pending()` na thread de UI (plan com `resolveCase` listando pastas por arquivo). Agora assíncrono e com índice de pastas |
+| Lentidão do launcher | corrigido no código; **A54: não confirmado** | `PackManager.describe` calculava SHA-256 do exe a cada `refresh()` (agora em segundo plano e memorizado); varredura de tamanho com freio; apagar saves/caches em segundo plano |
+| 60 fps | opção religada; **A54: não confirmado** | log: vk2 pede "sem vsync" e cai em FIFO (Mali sem IMMEDIATE). Configurações > Gráficos: "Sincronia vertical (vk2)" e "Quadros em voo (vk2)" -> `RE5VK2_PRESENT`/`RE5VK2_LATENCY` |
+
+## Release 0.2 e auditoria do que vai ao GitHub (2026-12-04)
+
+Versão `0.2` (`versionCode 2`); APK `re5_port_0.2.apk` (15 MB) e `RE5Builder_0.2_windows-x64.zip` (141 MB) são anexos do release, nunca do git
+(`release/` e `dist/` ficam no `.gitignore`).
+
+| Verificação | Resultado | Como |
+|---|---|---|
+| Arquivos do jogo/derivados no histórico de `HEAD` e nas 4 branches do remoto | **nenhum** | nomes (`re5dx9`, `nativePC`, `libre5`, `.arc`, `.exe`, `bin_input/`, `generated/src/`, dumps, Steamless, `re5_logger`, `emu_unpack`, seeds) em todos os objetos alcançáveis |
+| Executáveis por CONTEÚDO (MZ/PE, ELF) em blobs > 100 KB fora de `third_party/` | só `android/app/src/main/assets/unrar` (ELF, UnRAR; 0 strings do jogo) | `git cat-file --batch-check` + leitura dos 4 primeiros bytes de 53 blobs (HEAD) e 37 (remoto) |
+| Binários rastreados (LFS) | `libdxvk_d3d9.so` (DXVK), 4 `libhook_*` (libadrenotools), `libunrar.so`: **0 strings** `re5dx9`/`capcom`/`resident evil`/`nativePC`/`mtframework` | `strings` |
+| Código gerado pelo tradutor | **nenhum** | `RE5_COV(0x` só em `scripts/run_lift.py` (o modelo); `generated/` só tem README e o stub |
+| Segredos (tokens, chaves, keystores, caminhos pessoais) | **nenhum** | `git grep` |
+| Conteúdo dos anexos | **sem arquivo do jogo** | zip do RE5Builder: sem `nativePC`/`re5dx9`/`.arc`/`libre5`; APK: sem `libre5.so` nem exe |
+
+Ressalvas que seguem abertas: origem/licença do binário `unrar`; `tools/nfsu2-reference` (projeto de terceiros, sem arquivo de licença próprio, com capturas de outro jogo);
+listas de endereços do jogo em `config/*.txt` e nos docs (metadados, sem código); falta `LICENSE` na raiz (o README diz MIT); `catalog_seeds.txt` (endereços) vai dentro do SDK do RE5Builder.

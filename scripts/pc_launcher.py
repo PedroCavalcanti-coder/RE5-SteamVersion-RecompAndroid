@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Launcher de PC: o jogador dá o jogo e os mods; sai um zip pronto para o celular.
+"""Launcher de PC: o jogador dá o executável do jogo; sai um zip com o código traduzido.
 
     python scripts/pc_launcher.py
 
 A janela só chama scripts/pc_builder.py; toda a lógica (validação, limpeza segura, etapas,
-pacote) fica lá, onde os testes a cobrem.
+pacote) fica lá, onde os testes a cobrem. O zip é pequeno: no celular o app o pede no card
+"Código do jogo" e o extrai na pasta do jogo. O jogo e os mods entram pelo app, como sempre.
 """
 import os
 import queue
@@ -20,15 +21,14 @@ import re5common as rc
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("RE5 Recompiled - preparar o jogo para o celular")
-        self.geometry("780x640")
+        self.title("RE5 Recompiled - gerar o código do jogo para o celular")
+        self.geometry("780x560")
         self.q = queue.Queue()
         self.cancel_flag = threading.Event()
         self.worker = None
-        self.game = tk.StringVar()
+        self.exe = tk.StringVar()
         self.out = tk.StringVar()
         self.keep = tk.BooleanVar(value=False)
-        self.mods = []
         self.sdk = pb.find_sdk()
         self._ui()
         self.after(100, self._pump)
@@ -38,28 +38,21 @@ class App(tk.Tk):
         f = ttk.Frame(self, padding=10)
         f.pack(fill="both", expand=True)
 
-        ttk.Label(f, text="1. Pasta do jogo (com re5dx9.clean.exe e a pasta nativePC_MT):").pack(anchor="w")
+        ttk.Label(f, text="1. Executável do jogo sem proteção (re5dx9.clean.exe) ou a pasta que o tem:").pack(anchor="w")
         r = ttk.Frame(f); r.pack(fill="x")
-        ttk.Entry(r, textvariable=self.game).pack(side="left", fill="x", expand=True)
-        ttk.Button(r, text="Escolher...", command=self._pick_game).pack(side="left", padx=4)
-        self.game.trace_add("write", lambda *_: self._on_game())
+        ttk.Entry(r, textvariable=self.exe).pack(side="left", fill="x", expand=True)
+        ttk.Button(r, text="Arquivo...", command=self._pick_exe).pack(side="left", padx=4)
+        ttk.Button(r, text="Pasta...", command=self._pick_dir).pack(side="left")
+        self.exe.trace_add("write", lambda *_: self._on_exe())
 
-        ttk.Label(f, text="2. Mods (opcional; pasta descompactada com nativePC_MT dentro). Se dois mods trazem o\n"
-                          "    mesmo arquivo, vale o que está mais acima. No celular dá para mudar isso depois.").pack(anchor="w", pady=(10, 0))
-        r = ttk.Frame(f); r.pack(fill="x")
-        self.modbox = tk.Listbox(r, height=4)
-        self.modbox.pack(side="left", fill="x", expand=True)
-        rb = ttk.Frame(r); rb.pack(side="left", padx=4)
-        ttk.Button(rb, text="Adicionar...", command=self._add_mod).pack(fill="x")
-        ttk.Button(rb, text="Remover", command=self._del_mod).pack(fill="x", pady=2)
-        ttk.Button(rb, text="Subir", command=lambda: self._move_mod(-1)).pack(fill="x")
-        ttk.Button(rb, text="Descer", command=lambda: self._move_mod(1)).pack(fill="x", pady=2)
-
-        ttk.Label(f, text="3. Salvar o pacote (.zip) em:").pack(anchor="w", pady=(10, 0))
+        ttk.Label(f, text="2. Salvar o zip do código em:").pack(anchor="w", pady=(10, 0))
         r = ttk.Frame(f); r.pack(fill="x")
         ttk.Entry(r, textvariable=self.out).pack(side="left", fill="x", expand=True)
         ttk.Button(r, text="Escolher...", command=self._pick_out).pack(side="left", padx=4)
         self.out.trace_add("write", lambda *_: self._refresh())
+
+        ttk.Label(f, text="3. Copie o zip para o celular. No app, use \"Código do jogo\" e escolha o arquivo.\n"
+                          "    O jogo e os mods continuam sendo importados pelo app, como antes.").pack(anchor="w", pady=(10, 0))
 
         self.status = tk.Text(f, height=6, wrap="word", state="disabled", background="#f4f4f4")
         self.status.pack(fill="x", pady=8)
@@ -70,7 +63,7 @@ class App(tk.Tk):
         self.log = tk.Text(f, height=10, wrap="none", state="disabled")
         self.log.pack(fill="both", expand=True, pady=6)
         b = ttk.Frame(f); b.pack(fill="x")
-        self.go = ttk.Button(b, text="Gerar pacote", command=self._start)
+        self.go = ttk.Button(b, text="Gerar o código", command=self._start)
         self.go.pack(side="left")
         self.stop = ttk.Button(b, text="Cancelar", command=self.cancel_flag.set, state="disabled")
         self.stop.pack(side="left", padx=6)
@@ -78,55 +71,26 @@ class App(tk.Tk):
         ttk.Button(b, text="Apagar temporários", command=self._clean).pack(side="right")
 
     # ---- entradas
-    def _pick_game(self):
-        d = filedialog.askdirectory(title="Pasta do jogo")
+    def _pick_exe(self):
+        p = filedialog.askopenfilename(title="Executável do jogo", filetypes=[("Executável", "*.exe"), ("Todos", "*.*")])
+        if p:
+            self.exe.set(os.path.normpath(p))
+
+    def _pick_dir(self):
+        d = filedialog.askdirectory(title="Pasta que tem o re5dx9.clean.exe")
         if d:
-            self.game.set(os.path.normpath(d))
+            self.exe.set(os.path.normpath(d))
 
-    def _on_game(self):
-        g = self.game.get().strip()
-        if g and not self.out.get().strip():
-            self.out.set(os.path.join(os.path.dirname(os.path.normpath(g)), "RE5-android.zip"))
+    def _on_exe(self):
+        e = self.exe.get().strip()
+        if e and not self.out.get().strip():
+            base = e if os.path.isdir(e) else os.path.dirname(e)
+            self.out.set(os.path.join(os.path.dirname(os.path.normpath(base)) or base, "RE5-codigo.zip"))
         self._refresh()
-
-    def _add_mod(self):
-        d = filedialog.askdirectory(title="Pasta do mod")
-        if not d:
-            return
-        d = os.path.normpath(d)
-        try:
-            pb.validate_mod(d)
-        except pb.BuilderError as e:
-            messagebox.showerror("RE5 Recompiled", str(e))
-            return
-        if d not in self.mods:
-            self.mods.append(d)
-            self.modbox.insert("end", d)
-        self._refresh()
-
-    def _del_mod(self):
-        for i in reversed(self.modbox.curselection()):
-            self.modbox.delete(i)
-            del self.mods[i]
-        self._refresh()
-
-    def _move_mod(self, delta):
-        sel = self.modbox.curselection()
-        if not sel:
-            return
-        i = sel[0]
-        j = i + delta
-        if j < 0 or j >= len(self.mods):
-            return
-        self.mods[i], self.mods[j] = self.mods[j], self.mods[i]
-        self.modbox.delete(0, "end")
-        for m in self.mods:
-            self.modbox.insert("end", m)
-        self.modbox.selection_set(j)
 
     def _pick_out(self):
-        f = filedialog.asksaveasfilename(title="Salvar o pacote", defaultextension=".zip",
-                                         filetypes=[("Zip", "*.zip")], initialfile="RE5-android.zip")
+        f = filedialog.asksaveasfilename(title="Salvar o zip do código", defaultextension=".zip",
+                                         filetypes=[("Zip", "*.zip")], initialfile="RE5-codigo.zip")
         if f:
             self.out.set(os.path.normpath(f))
 
@@ -142,24 +106,24 @@ class App(tk.Tk):
     def _problems(self):
         """(linhas de status, pode_gerar)"""
         lines, ok = [], True
-        game = self.game.get().strip()
-        if not game:
-            return ["Escolha a pasta do jogo."], False
+        exe = self.exe.get().strip()
+        if not exe:
+            return ["Escolha o executável do jogo."], False
         try:
-            info = pb.validate_game(game)
-            lines.append(f"Jogo: ok ({info['build']}, SHA-256 {info['sha256'][:12]}...)")
+            info = pb.validate_exe(exe)
+            lines.append(f"Executável: ok ({info['build']}, SHA-256 {info['sha256'][:12]}...)")
             if info["warning"]:
                 lines.append("Aviso: " + info["warning"])
         except pb.BuilderError as e:
-            lines.append(f"Jogo: {e}")
+            lines.append(f"Executável: {e}")
             ok = False
         out = self.out.get().strip()
         if not out:
-            lines.append("Escolha onde salvar o pacote.")
+            lines.append("Escolha onde salvar o zip.")
             ok = False
         else:
             try:
-                pb.check_out_zip(out, game, self.mods)
+                pb.check_out_zip(out, exe)
             except pb.BuilderError as e:
                 lines.append(str(e))
                 ok = False
@@ -190,13 +154,12 @@ class App(tk.Tk):
         self.go.configure(state="disabled")
         self.stop.configure(state="normal")
         self._say(self.log, "", replace=True)
-        self.worker = threading.Thread(target=self._work, args=(self.game.get().strip(), out, list(self.mods)),
-                                       daemon=True)
+        self.worker = threading.Thread(target=self._work, args=(self.exe.get().strip(), out), daemon=True)
         self.worker.start()
 
-    def _work(self, game, out, mods):
+    def _work(self, exe, out):
         try:
-            pb.build(game, out, self.sdk, mods, keep_work=self.keep.get(),
+            pb.build(exe, out, self.sdk, keep_work=self.keep.get(),
                      log=lambda s: self.q.put(("log", s)),
                      progress=lambda step, frac: self.q.put(("prog", (step, frac))),
                      cancel=self.cancel_flag.is_set)
@@ -231,10 +194,13 @@ class App(tk.Tk):
         if self.worker and self.worker.is_alive():
             messagebox.showinfo("RE5 Recompiled", "Espere terminar ou cancele.")
             return
+        e = self.exe.get().strip()
+        protect = (e if os.path.isdir(e) else os.path.dirname(e)) if e else None
         try:
-            gone = pb.remove_work_dir(pb.default_work_dir(), self.game.get().strip() or None)
-        except pb.BuilderError as e:
-            messagebox.showerror("RE5 Recompiled", str(e))
+            gone = pb.remove_work_dir(pb.default_work_dir(), protect or None)
+            gone = pb.remove_cache() or gone      # o catálogo guardado para a próxima geração
+        except pb.BuilderError as err:
+            messagebox.showerror("RE5 Recompiled", str(err))
             return
         messagebox.showinfo("RE5 Recompiled", "Temporários apagados." if gone else "Nada a apagar.")
 

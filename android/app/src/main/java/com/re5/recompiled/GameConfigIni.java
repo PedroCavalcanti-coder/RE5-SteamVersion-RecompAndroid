@@ -81,4 +81,44 @@ public final class GameConfigIni {
             return false;
         }
     }
+
+    /** Resolução do jogo para a escala do FSR: altura = escala x lado menor da tela, 16:9, pares (vk2_fsr_internal_res, em C). */
+    public static String fsrResolution(android.content.Context c, float scale) {
+        android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+        ((android.view.WindowManager) c.getSystemService(android.content.Context.WINDOW_SERVICE))
+                .getDefaultDisplay().getRealMetrics(dm);
+        int shortSide = Math.min(dm.widthPixels, dm.heightPixels);
+        scale = Math.max(0.25f, Math.min(1f, scale));
+        int h = evenRound(shortSide * (double) scale);
+        int w = evenRound(h * 16.0 / 9.0);
+        return w + "x" + h;
+    }
+
+    private static int evenRound(double v) {
+        long n = (long) Math.floor(v / 2.0 + 0.5) * 2;
+        return n < 2 ? 2 : (int) n;
+    }
+
+    /**
+     * Com o FSR ligado e uma escala escolhida, grava a Resolution do config.ini a CADA abertura do jogo. A resolução vem
+     * desse arquivo, não do vk2: gravar só ao escolher a escala deixava o jogo em outra (a do config.ini, até o padrão
+     * 1280x720) se a "Resolução interna" fosse mexida depois ou o jogo recriasse o arquivo.
+     */
+    public static void applyFsrResolution(android.content.Context c, File gameDir, android.content.SharedPreferences prefs) {
+        if (!prefs.getBoolean("fsr_enabled", false)) return;
+        String s = prefs.getString("fsr_scale", "");
+        if (s == null || s.isEmpty()) return;
+        float scale;
+        try {
+            scale = Float.parseFloat(s);
+        } catch (NumberFormatException e) {
+            return;
+        }
+        GameConfigIni ini = new GameConfigIni(gameDir);
+        if (!ini.exists()) return;   // o jogo cria o arquivo na primeira abertura
+        String want = fsrResolution(c, scale);
+        if (want.equals(ini.get("DISPLAY", "Resolution", ""))) return;
+        ini.set("DISPLAY", "Resolution", want);
+        ini.save();
+    }
 }

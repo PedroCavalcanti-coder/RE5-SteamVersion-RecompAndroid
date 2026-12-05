@@ -25,7 +25,7 @@ import java.util.Set;
  * (mods/<nome>/nativePC_MT/...). O launcher lista as pastas, cada uma com uma chave; as ligadas vão para o runtime
  * em RE5_MODS (ver runtime/src/core/vfs.c) e o arquivo do mod vence o do jogo, sem tocar no original. Quando duas
  * pastas têm o mesmo arquivo, vale a que vem antes na lista: o jogador sobe e desce os mods no card (a ordem fica
- * guardada); sem escolha dele, vale a ordem do pacote do PC e, depois, a alfabética. Um mod.json opcional dentro da
+ * guardada); sem escolha dele, vale a ordem alfabética. Um mod.json opcional dentro da
  * pasta ({"descricao": "...", "autores": "..."}) aparece no launcher.
  */
 public final class ModManager {
@@ -73,15 +73,11 @@ public final class ModManager {
 
     private static final String ORDER = "mods_order";
 
-    /** A ordem que vale: a que o jogador escolheu; sem escolha, a do pacote do PC; o resto, alfabética no fim. */
+    /** A ordem que vale: a que o jogador escolheu; os mods sem posição ficam no fim, em ordem alfabética. */
     private static File[] byPriority(Context c, File[] alphabetical) {
         List<String> order = new ArrayList<>();
         String saved = prefs(c).getString(ORDER, "");
         if (!saved.isEmpty()) order.addAll(Arrays.asList(saved.split("\n")));
-        else {
-            PackManager.Pack p = PackManager.read(GameStorage.gameDir(c));
-            if (p != null) order.addAll(p.mods);
-        }
         List<File> out = new ArrayList<>();
         for (String name : order)
             for (File d : alphabetical)

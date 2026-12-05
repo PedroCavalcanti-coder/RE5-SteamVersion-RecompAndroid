@@ -142,6 +142,7 @@ public class GameActivity extends SDLActivity {
         gameDir = getIntent().getStringExtra("GAME_DIR");
         if (gameDir == null) gameDir = GameStorage.gameDir(this).getAbsolutePath();
         GameStorage.provisionCleanFromAssets(this, new File(gameDir));
+        LanIdentity.ensureOwned(this, new File(gameDir));   // ID de jogador LAN próprio desta instalação (pasta copiada = ID repetido)
         TouchConfig.export(this, new File(gameDir, "touch_layout.cfg"));   // layout/opções do toque nativo (runtime C)
 
         super.onCreate(savedInstanceState);
@@ -168,10 +169,23 @@ public class GameActivity extends SDLActivity {
         /* hibrido4: sem limite por padrão, como o hibrido3 (45/32 fps no A54). A integração punha 60 quando o
          * usuário nunca escolheu; quem quiser poupar bateria escolhe 30/45/60 em Configurações > Gráficos. */
         setenvPref(prefs, "gfx_fps_cap", "RE5_FPS_CAP");
+        setenvPref(prefs, "gfx_present", "RE5VK2_PRESENT");   // "" = como o jogo pedir; fifo | mailbox | immediate (vk2)
+        setenvPref(prefs, "gfx_latency", "RE5VK2_LATENCY");   // quadros em voo do vk2 (1 a 3)
+        // ID de jogador LAN próprio desta instalação, FIXO (o save do jogo fica em userdata/<ID>): aparelhos com a pasta copiada
+        // não ficam com o mesmo ID, que fazia cada um descartar o anúncio do outro. O RE5_STEAM_ID vence o do arquivo
+        // (steam_lan.c, load_identity). Quem quiser outro põe RE5_STEAM_ID=<n> no re5_env.txt (Avançado).
+        boolean fixedId = false;
+        for (String f : envFlags()) fixedId |= f.startsWith("RE5_STEAM_ID=") || f.startsWith("RE5_LAN_STEAM_ID=");
+        if (!fixedId) {
+            long lanId = LanIdentity.stableId(this, new File(gameDir));
+            try { nativeSetenv("RE5_STEAM_ID", String.valueOf(lanId)); } catch (Throwable ignored) {}
+            Log.i(TAG, "ID de jogador LAN desta instalação: #" + lanId);
+        }
         setenvPref(prefs, "gfx_renderer", "RE5_GFX");               // "" = DXVK (padrão); "vk2" = Vulkan 1.1 nativo
         setenvPref(prefs, "gfx_precompile", "RE5VK2_PRECOMPILE");   // "" = segundo plano; "wait" = antes de entrar; "0" = desligada
         // FSR 1.0 (só no vk2): launcher, aba Gráficos. A escala já foi gravada como Resolution no config.ini;
         // RE5VK2_FSR_SCALE só deixa o vk2 conferir isso no log.
+        GameConfigIni.applyFsrResolution(this, new File(gameDir), prefs);   // a resolução do jogo vem do config.ini
         if (prefs.getBoolean("fsr_enabled", false)) {
             try { nativeSetenv("RE5VK2_FSR", "1"); } catch (Throwable ignored) {}
             setenvPref(prefs, "fsr_sharp", "RE5VK2_FSR_SHARP");   // "" = padrão (0,6); "0" = sem RCAS
@@ -492,6 +506,13 @@ public class GameActivity extends SDLActivity {
             if (drv == null) {
                 Log.w(TAG, "driver Vulkan customizado '" + id + "' ausente ou inválido: usando o do sistema");
                 toastLong(L.t("O driver de GPU escolhido não está mais instalado ou ficou inválido; o jogo usa o driver do sistema."));
+                return;
+            }
+            String bad = drv.incompatibleReason();
+            if (bad != null) {   // driver de outra GPU: o jogo fecharia ao iniciar; usa o do sistema e limpa a escolha
+                Log.w(TAG, "driver Vulkan customizado '" + id + "' recusado: " + bad);
+                toastLong(bad + " " + L.t("O jogo usa o driver do sistema."));
+                prefs.edit().remove(GpuDriverManager.PREF_ID).apply();
                 return;
             }
             File tmpDir = new File(getCacheDir(), "adrenotools_tmp");

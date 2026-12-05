@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
-"""Núcleo do launcher de PC: traduz e compila o jogo e devolve o pacote pronto.
+"""Núcleo do launcher de PC: traduz e compila o jogo e devolve o zip do código traduzido.
 
-    python scripts/pc_builder.py build --game-dir D --sdk S --out pacote.zip [--mod PASTA ...]
+    python scripts/pc_builder.py build --exe re5dx9.clean.exe --sdk S --out RE5-codigo.zip
     python scripts/pc_builder.py check --sdk S
     python scripts/pc_builder.py clean
 
-O jogador dá a pasta do jogo (re5dx9.clean.exe + nativePC_MT) e, se quiser, pastas de mods.
-O builder devolve UM zip com tudo: o jogo, os mods em mods/<nome>/ e o código traduzido já
-compilado (re5pack/libre5.so). No celular basta pôr o zip: o launcher extrai e liga os mods.
+O jogador dá só o executável do jogo sem proteção (ou a pasta que o tem). O builder devolve UM zip
+pequeno com o que o APK não pode levar: o código traduzido já compilado (re5pack/libre5.so), o
+manifesto e o próprio executável de que ele foi gerado. No celular o app extrai esse zip na pasta do
+jogo; o jogo (nativePC_MT) e os mods entram pelos caminhos de sempre e não passam por aqui.
 
-Modelo legal (docs/PLANO_APP_ANDROID.md, seção 1): nada derivado do jogo é distribuído. O
-código traduzido nasce aqui, na máquina de quem tem o jogo; o lixo da tradução (dezenas de
-milhões de linhas de C, objetos, catálogo) é apagado ao fim. Os arquivos do jogador nunca são
-alterados: o zip é um arquivo novo, fora da pasta do jogo.
+Modelo legal (docs/PLANO_APP_ANDROID.md, seção 1): nada derivado do jogo é distribuído. O código
+traduzido nasce aqui, na máquina de quem tem o jogo; o lixo da tradução (dezenas de milhões de linhas
+de C, objetos, catálogo) é apagado ao fim. Os arquivos do jogador nunca são alterados: o zip é um
+arquivo novo, fora da pasta do executável.
 
-O SDK (scripts/make_sdk.py) traz tudo que NÃO deriva do jogo já compilado, com o compilador.
-Aqui só o código do jogo é compilado e ligado a ele; não há CMake, Ninja nem Python no PC
-do jogador além do que vai dentro do executável do launcher.
+O SDK (scripts/make_sdk.py) traz tudo que NÃO deriva do jogo já compilado, com o compilador. Aqui só o
+código do jogo é compilado e ligado a ele; não há CMake, Ninja nem Python no PC do jogador além do que
+vai dentro do executável do launcher.
 """
 import argparse
 import concurrent.futures
@@ -34,9 +35,12 @@ import re5common as rc
 
 MARKER = ".re5-builder-workdir"
 CLEAN_EXE = "re5dx9.clean.exe"
-GAME_DATA = "nativePC_MT"
 PACK_DIR = "re5pack"
 PACK_FORMAT = 1
+# Contrato entre o libre5.so do pacote e o app (funções nativas chamadas pelo Java, formato do manifesto).
+# Tem que ser igual a PackManager.ABI no app (tests/python/test_pc_builder.py confere). Suba os dois juntos
+# quando uma mudança no app ou no runtime quebrar libre5.so antigos.
+PACK_ABI = 1
 SDK_VERSION = 2
 STEPS = ("catalogo", "lift", "compilar", "ligar", "empacotar", "limpar")
 
@@ -100,30 +104,30 @@ def _chmod_retry(func, path, _exc):
     func(path)
 
 
-# ---------------------------------------------------------------- o jogo e os mods do jogador
+# ---------------------------------------------------------------- o executável do jogador
 
-def find_clean_exe(game_dir):
+def find_clean_exe(path):
+    """O executável: o próprio arquivo, ou o re5dx9.clean.exe dentro da pasta informada."""
+    if os.path.isfile(path):
+        return path
     for name in (CLEAN_EXE, os.path.join("bin_input", CLEAN_EXE)):
-        p = os.path.join(game_dir, name)
+        p = os.path.join(path, name)
         if os.path.isfile(p):
             return p
     return None
 
 
-def validate_game(game_dir):
-    """Confere a pasta do jogo. Devolve {exe, sha256, build, game_data, known, warning}."""
-    if not os.path.isdir(game_dir):
-        raise BuilderError(f"pasta do jogo não existe: {game_dir}")
-    exe = find_clean_exe(game_dir)
+def validate_exe(path):
+    """Confere o executável. Devolve {exe, sha256, build, known, warning}; BuilderError se não serve."""
+    if not os.path.exists(path):
+        raise BuilderError(f"não existe: {path}")
+    exe = find_clean_exe(path)
     if not exe:
         raise BuilderError(
-            f"não achei {CLEAN_EXE} em {game_dir}. O builder precisa do executável do jogo sem a "
+            f"não achei {CLEAN_EXE} em {path}. O builder precisa do executável do jogo sem a "
             "camada de proteção; este projeto não distribui a ferramenta que o produz.")
     if rc.is_lfs_pointer(exe):
         raise BuilderError(f"{exe} é um ponteiro do Git LFS, não o executável.")
-    data = os.path.join(game_dir, GAME_DATA)
-    if not os.path.isdir(data):
-        raise BuilderError(f"não achei a pasta {GAME_DATA} em {game_dir}: o jogo está incompleto.")
     sha = rc.sha256_file(exe)
     build = next((b for b in rc.load_known_builds() if b["sha256"].lower() == sha.lower()), None)
     if build is not None:
@@ -131,8 +135,7 @@ def validate_game(game_dir):
             raise BuilderError(
                 f"{exe} é a versão '{build['name']}', que ainda tem camada de proteção: o tradutor "
                 "só aceita o executável sem proteção.")
-        return {"exe": exe, "sha256": sha, "build": build["name"], "game_data": data,
-                "known": True, "warning": None}
+        return {"exe": exe, "sha256": sha, "build": build["name"], "known": True, "warning": None}
     # Executável que não é o de referência: não se recusa pelo SHA-256. O que decide é o
     # mesmo portão de sempre (recon): código ainda empacotado/criptografado não é traduzido.
     import recon
@@ -144,48 +147,23 @@ def validate_game(game_dir):
         raise BuilderError(
             f"{exe} ainda tem camada de proteção ({', '.join(r['layers']) or 'não identificada'}): "
             "o tradutor só aceita código sem proteção.")
-    return {"exe": exe, "sha256": sha, "build": "desconhecida", "game_data": data, "known": False,
+    return {"exe": exe, "sha256": sha, "build": "desconhecida", "known": False,
             "warning": f"Executável diferente do de referência (SHA-256 {sha[:12]}...). Segue sem "
                        "garantia: o jogo pode abortar com o endereço de uma função que não existe "
                        "nesta versão. O projeto não verifica a origem do arquivo."}
 
 
-def validate_mod(path):
-    """Um mod é uma pasta com nativePC_MT/ dentro (mods/<nome>/nativePC_MT/...)."""
-    if not os.path.isdir(path):
-        raise BuilderError(f"mod não é uma pasta: {path}")
-    if not os.path.isdir(os.path.join(path, GAME_DATA)):
-        raise BuilderError(f"o mod {os.path.basename(os.path.normpath(path))} não tem a pasta "
-                           f"{GAME_DATA} dentro: cada mod imita a pasta do jogo.")
-    name = os.path.basename(os.path.normpath(path))
-    if not name or any(c in name for c in '\\/:*?"<>|;'):
-        raise BuilderError(f"nome de mod inválido: {name!r} (sem ; nem caracteres de caminho).")
-    return name
-
-
-def check_out_zip(out_zip, game_dir, mods=()):
-    """O zip é um arquivo novo; nunca dentro do jogo (entraria no próprio pacote) nem sobre ele."""
+def check_out_zip(out_zip, exe_path=None):
+    """O zip é um arquivo novo: não pode ser uma pasta, nem ficar onde estaria sobre o executável."""
     out = os.path.abspath(out_zip)
     if os.path.isdir(out):
         raise BuilderError(f"{out_zip} é uma pasta; informe o nome do .zip.")
-    for d in (game_dir, *mods):
-        if _inside(out, d):
-            raise BuilderError(f"o zip não pode ficar dentro de {d}.")
+    if exe_path and os.path.isfile(exe_path) and _real(out) == _real(exe_path):
+        raise BuilderError("o zip não pode ter o mesmo caminho do executável.")
     parent = os.path.dirname(out) or "."
     if not os.path.isdir(parent):
         raise BuilderError(f"a pasta {parent} não existe.")
     return out
-
-
-def tree_size(path):
-    total = 0
-    for r, _d, fs in os.walk(path):
-        for n in fs:
-            try:
-                total += os.path.getsize(os.path.join(r, n))
-            except OSError:
-                pass
-    return total
 
 
 # ---------------------------------------------------------------- SDK
@@ -255,6 +233,53 @@ def find_sdk(source_root=None):
 
 # ---------------------------------------------------------------- execução
 
+# ---------------------------------------------------------------- núcleos e memória
+
+def worker_count(cores=None):
+    """Quantos processos em paralelo: quad-core usa todos menos 2; de octa-core para cima, todos menos 1
+    (sobra CPU para o sistema e para a própria janela). Nunca menos de 1."""
+    n = cores or os.cpu_count() or 4
+    return max(1, n - 2) if n <= 4 else n - 1
+
+
+def available_ram():
+    """Bytes de RAM livres, ou None se não der para saber."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("sullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            st = MEMORYSTATUSEX()
+            st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))
+            return int(st.ullAvailPhys)
+        return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def pick_jobs(per_job_mb, cores=None, limit=None, ram=None):
+    """Processos em paralelo para um passo que gasta ~per_job_mb cada: a regra de núcleos, limitada pelo que cabe
+    em 80% da RAM livre (compilar com todos os núcleos já derrubou o compilador por falta de memória)."""
+    w = worker_count(cores)
+    if limit:
+        w = min(w, limit)
+    ram = available_ram() if ram is None else ram
+    if ram:
+        w = min(w, max(1, int(ram * 0.8 // (per_job_mb * 2 ** 20))))
+    return max(1, w)
+
+
+# Consumo medido por processo (ver docs/STATUS.md): tradução e compilação de uma janela de 64 KiB de código x86.
+LIFT_MB_PER_PROC = 300     # pico medido: 144-219 MB por processo (4 fatias)
+CC_MB_PER_PROC = 1000
+
+
 class Runner:
     """Roda comandos mandando cada linha para `log`; `cancel()` verdadeiro mata tudo."""
 
@@ -306,6 +331,35 @@ def script_cmd(name):
     if getattr(sys, "frozen", False):      # o exe da janela não tem console: o de console roda os scripts
         return [os.path.join(os.path.dirname(sys.executable), "re5-pipeline.exe"), "--script", name]
     return [sys.executable, "-u", os.path.join(rc.REPO, "scripts", name)]
+
+
+def lift_game(base_cmd, jobs, run, env, progress, log):
+    """Traduz o catálogo. Com jobs > 1, em fatias: N processos, cada um com as janelas de posição I, I+N, ...
+    (run_lift.py --shard I/N) e depois a junção (--merge N), que dá a mesma saída da tradução sequencial."""
+    if jobs <= 1:
+        run.run(base_cmd, env=env)
+        return
+    log(f"Traduzindo em {jobs} processos...")
+    done, lock = [0], threading.Lock()
+
+    def one(i):
+        run.run([*base_cmd, "--shard", f"{i}/{jobs}"], env=env, quiet=True)
+        with lock:
+            done[0] += 1
+            progress(done[0] / (jobs + 1))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
+        futs = [ex.submit(one, i) for i in range(jobs)]
+        try:
+            for f in futs:
+                f.result()
+        except BaseException:
+            run.kill_all()
+            for f in futs:
+                f.cancel()
+            raise
+    log("Juntando as fatias...")
+    run.run([*base_cmd, "--merge", str(jobs)], env=env)
 
 
 def compile_game(sdk, gensrc, objdir, jobs, run, progress):
@@ -365,30 +419,13 @@ def link_game(sdk, objs, out_file, work, run):
 
 # ---------------------------------------------------------------- empacotamento
 
-def _zip_tree(zf, src, arc_prefix, done, total, progress, cancel):
-    for root, _dirs, files in os.walk(src):
-        for fn in sorted(files):
-            p = os.path.join(root, fn)
-            rel = os.path.relpath(p, src).replace("\\", "/")
-            if cancel():
-                raise BuilderError("cancelado pelo usuário.")
-            zf.write(p, f"{arc_prefix}/{rel}" if arc_prefix else rel)
-            done[0] += os.path.getsize(p)
-            progress(done[0], total)
-
-
-def make_pack(out_zip, info, mods, so_file, sdk, log, progress=lambda d, t: None, cancel=lambda: False):
-    """Grava o zip do jogador: jogo + mods + re5pack/{manifest.json, libre5.so}. Sem compressão
-    (os .arc do jogo já são comprimidos); zip64 porque passa de 4 GB."""
+def make_code_pack(out_zip, info, so_file, sdk, log=print, cancel=lambda: False):
+    """Grava o zip do código: re5pack/{manifest.json, libre5.so} e o executável de que ele veio.
+    Comprimido (código e exe comprimem bem): fica na casa de dezenas de MB."""
     part = out_zip + ".part"
-    mod_names = [validate_mod(m) for m in mods]
-    if len(set(n.lower() for n in mod_names)) != len(mod_names):
-        raise BuilderError("dois mods com o mesmo nome.")
-    total = tree_size(info["game_data"]) + os.path.getsize(info["exe"]) + os.path.getsize(so_file) \
-        + sum(tree_size(m) for m in mods)
-    done = [0]
     manifest = {
         "format": PACK_FORMAT,
+        "abi": PACK_ABI,
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "target": sdk["target"],
         "exe": CLEAN_EXE,
@@ -398,21 +435,16 @@ def make_pack(out_zip, info, mods, so_file, sdk, log, progress=lambda d, t: None
         "lib_sha256": rc.sha256_file(so_file),
         "lib_size": os.path.getsize(so_file),
         "sdk_version": sdk["sdk_version"],
-        "mods": mod_names,                 # ordem de prioridade: o PRIMEIRO vence (RE5_MODS)
-        "mods_priority": "first_wins",
     }
     try:
-        with zipfile.ZipFile(part, "w", zipfile.ZIP_STORED, allowZip64=True) as zf:
+        with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True) as zf:
             zf.writestr(f"{PACK_DIR}/manifest.json", json.dumps(manifest, indent=2))
+            if cancel():
+                raise BuilderError("cancelado pelo usuário.")
             zf.write(so_file, manifest["lib"])
-            done[0] += os.path.getsize(so_file)
+            if cancel():
+                raise BuilderError("cancelado pelo usuário.")
             zf.write(info["exe"], CLEAN_EXE)
-            done[0] += os.path.getsize(info["exe"])
-            log("Copiando o jogo para o pacote...")
-            _zip_tree(zf, info["game_data"], GAME_DATA, done, total, progress, cancel)
-            for name, path in zip(mod_names, mods):
-                log(f"Copiando o mod {name}...")
-                _zip_tree(zf, path, f"mods/{name}", done, total, progress, cancel)
         os.replace(part, out_zip)
     finally:
         if os.path.exists(part):
@@ -420,34 +452,60 @@ def make_pack(out_zip, info, mods, so_file, sdk, log, progress=lambda d, t: None
     return manifest
 
 
+# ---------------------------------------------------------------- cache do catálogo
+
+def default_cache_dir():
+    return os.path.join(os.path.dirname(default_work_dir()), "cache")
+
+
+def catalog_cache_key(info, sdk):
+    """O catálogo só depende do exe, das sementes e do código que o gera: mesma chave, mesmo catálogo."""
+    h = hashlib.sha256(info["sha256"].encode())
+    h.update(b"known" if info["known"] else b"unknown")
+    seeds = os.path.join(sdk["_dir"], sdk["catalog_seeds"]) if sdk.get("catalog_seeds") else None
+    if seeds and os.path.isfile(seeds) and info["known"]:
+        h.update(rc.sha256_file(seeds).encode())
+    pc = rc.PCRECOMP
+    for p in (os.path.join(rc.REPO, "scripts", "run_lift.py"),
+              os.path.join(pc, "tools", "disasm", "disasm32.py"), os.path.join(pc, "tools", "pe", "pe_analyze.py")):
+        if os.path.isfile(p):
+            h.update(rc.sha256_file(p).encode())
+    return h.hexdigest()[:24]
+
+
+def remove_cache():
+    """Apaga o cache do catálogo (6-7 MB por exe)."""
+    d = default_cache_dir()
+    if not os.path.isdir(d):
+        return False
+    for n in os.listdir(d):
+        if n.startswith("catalog-") and n.endswith(".json"):
+            os.remove(os.path.join(d, n))
+    return True
+
+
 # ---------------------------------------------------------------- o pipeline
 
-def build(game_dir, out_zip, sdk_dir, mods=(), work_dir=None, keep_work=False, jobs=None,
+def build(exe_path, out_zip, sdk_dir, work_dir=None, keep_work=False, jobs=None,
           log=print, progress=lambda step, frac: None, cancel=lambda: False):
-    """Traduz, compila e empacota. Devolve o manifesto do pacote."""
+    """Traduz, compila e empacota o código. Devolve o manifesto do pacote."""
     sdk = load_sdk(sdk_dir)
     if not sdk["target"].startswith("android"):
         raise BuilderError("este builder monta o pacote do Android; o alvo do SDK é " + sdk["target"])
     bad = [f"{n}: {d}" for n, ok_, d in check_sdk(sdk_dir) if not ok_]
     if bad:
         raise BuilderError("o ambiente não está inteiro: " + "; ".join(bad))
-    info = validate_game(game_dir)
+    info = validate_exe(exe_path)
     if info["warning"]:
         log("[aviso] " + info["warning"])
-    mods = [os.path.abspath(m) for m in mods]
-    for m in mods:
-        validate_mod(m)
-    out_zip = check_out_zip(out_zip, game_dir, mods)
+    out_zip = check_out_zip(out_zip, info["exe"])
     work_dir = work_dir or default_work_dir()
-    w = make_work_dir(work_dir, game_dir)
-    # espaço: trabalho (~3 GB) na pasta de trabalho; o pacote ~ jogo + mods + 150 MB onde ele vai
-    need_zip = tree_size(info["game_data"]) + sum(tree_size(m) for m in mods) + 300 * 2 ** 20
-    free = shutil.disk_usage(os.path.dirname(out_zip) or ".").free
-    if free < need_zip:
-        raise BuilderError(f"falta espaço para o pacote: precisa de {need_zip / 2**30:.1f} GB, há "
-                           f"{free / 2**30:.1f} GB livres em {os.path.dirname(out_zip)}.")
+    protect = os.path.dirname(os.path.abspath(info["exe"]))      # a pasta do executável pode ser a do jogo
+    w = make_work_dir(work_dir, protect)
     if shutil.disk_usage(w).free < 4 * 2 ** 30:
         raise BuilderError("falta espaço para o trabalho da tradução (precisa de uns 4 GB livres).")
+    if shutil.disk_usage(os.path.dirname(out_zip) or ".").free < 300 * 2 ** 20:
+        raise BuilderError("falta espaço para o pacote (precisa de uns 300 MB livres).")
 
     run = Runner(log, cancel)
     catalog = os.path.join(w, "catalog.json")
@@ -460,20 +518,31 @@ def build(game_dir, out_zip, sdk_dir, mods=(), work_dir=None, keep_work=False, j
     try:
         progress("catalogo", 0.0)
         log(f"== 1/5 Catálogo de funções ({info['build']}) ==")
-        base = [*script_cmd("run_lift.py"), "catalog", "--exe", info["exe"], "--out", catalog]
-        run.run(base, env=env)
-        seeds = os.path.join(sdk["_dir"], sdk["catalog_seeds"]) if sdk.get("catalog_seeds") else None
-        if seeds and os.path.isfile(seeds) and info["known"]:
-            log("Acrescentando as entradas conhecidas da versão de referência...")
-            run.run([*base, "--add-seeds", seeds], env=env)
-            run.run([*base, "--fix-labels"], env=env)
-        elif not info["known"]:
-            log("[aviso] versão desconhecida: sem as entradas extras da versão de referência.")
+        cache = os.path.join(default_cache_dir(), f"catalog-{catalog_cache_key(info, sdk)}.json")
+        if os.path.isfile(cache):
+            log("Catálogo já gerado antes para este executável: reaproveitado (\"Apagar temporários\" o remove).")
+            shutil.copy2(cache, catalog)
+        else:
+            base = [*script_cmd("run_lift.py"), "catalog", "--exe", info["exe"], "--out", catalog]
+            run.run(base, env=env)
+            seeds = os.path.join(sdk["_dir"], sdk["catalog_seeds"]) if sdk.get("catalog_seeds") else None
+            if seeds and os.path.isfile(seeds) and info["known"]:
+                log("Acrescentando as entradas conhecidas da versão de referência...")
+                run.run([*base, "--add-seeds", seeds], env=env)
+                run.run([*base, "--fix-labels"], env=env)
+            elif not info["known"]:
+                log("[aviso] versão desconhecida: sem as entradas extras da versão de referência.")
+            try:
+                os.makedirs(os.path.dirname(cache), exist_ok=True)
+                shutil.copy2(catalog, cache)
+            except OSError as e:
+                log(f"[aviso] não consegui guardar o catálogo para a próxima vez: {e}")
         progress("lift", 0.0)
         log("== 2/5 Tradução x86 -> C ==")
         lift = [*script_cmd("run_lift.py"), "lift", "--exe", info["exe"], "--catalog", catalog, "--out", gensrc]
+        lift_jobs = min(jobs, pick_jobs(LIFT_MB_PER_PROC)) if jobs else pick_jobs(LIFT_MB_PER_PROC)
         try:
-            run.run(lift, env=env)
+            lift_game(lift, lift_jobs, run, env, lambda f: progress("lift", f), log)
         except BuilderError:
             # run_lift sai com 1 se alguma função não traduziu (esperado, ver STATUS.md): vale o que
             # estiver no dispatch.
@@ -483,25 +552,26 @@ def build(game_dir, out_zip, sdk_dir, mods=(), work_dir=None, keep_work=False, j
                 "se alguma for chamada.")
         progress("compilar", 0.0)
         log("== 3/5 Compilando o código do jogo ==")
-        j = jobs or max(1, min(6, os.cpu_count() or 4))
+        j = min(jobs, pick_jobs(CC_MB_PER_PROC)) if jobs else pick_jobs(CC_MB_PER_PROC)
+        log(f"Compilando com {j} processos (de {os.cpu_count() or '?'} núcleos).")
         objs = compile_game(sdk, gensrc, objdir, j, run, lambda d, t: progress("compilar", d / t))
         progress("ligar", 0.0)
         log("== 4/5 Ligando ao runtime ==")
         link_game(sdk, objs, so_file, w, run)
         progress("empacotar", 0.0)
         log("== 5/5 Montando o pacote ==")
-        manifest = make_pack(out_zip, info, mods, so_file, sdk, log,
-                             lambda d, t: progress("empacotar", d / t), cancel)
+        manifest = make_code_pack(out_zip, info, so_file, sdk, log, cancel)
         ok = True
         log(f"Pronto em {(time.time() - t0) / 60:.1f} min: {out_zip} "
-            f"({os.path.getsize(out_zip) / 2**30:.2f} GB). Copie este arquivo para o celular.")
+            f"({os.path.getsize(out_zip) / 2**20:.0f} MB). No celular, abra o app e use "
+            "\"Código do jogo\" para escolher este arquivo.")
         return manifest
     finally:
         progress("limpar", 0.0)
         if ok and not keep_work:
             log("Apagando os arquivos temporários da tradução...")
             try:
-                remove_work_dir(w, game_dir)
+                remove_work_dir(w, protect)
             except BuilderError as e:
                 log(f"[aviso] {e}")
         elif not ok:
@@ -527,16 +597,15 @@ def main():
     c = sub.add_parser("check")
     c.add_argument("--sdk")
     b = sub.add_parser("build")
-    b.add_argument("--game-dir", required=True)
+    b.add_argument("--exe", required=True, help="re5dx9.clean.exe (ou a pasta que o tem)")
     b.add_argument("--sdk")
-    b.add_argument("--out", required=True, help="o .zip a gerar")
-    b.add_argument("--mod", action="append", default=[], help="pasta de um mod (repetível)")
+    b.add_argument("--out", required=True, help="o .zip do código a gerar")
     b.add_argument("--work-dir")
     b.add_argument("--keep-work", action="store_true")
     b.add_argument("--jobs", type=int)
     cl = sub.add_parser("clean")
     cl.add_argument("--work-dir")
-    cl.add_argument("--game-dir")
+    cl.add_argument("--protect-dir", help="pasta que nunca deve ser tocada (a do jogo)")
     a = ap.parse_args()
     try:
         if a.cmd == "check":
@@ -549,10 +618,12 @@ def main():
             sdk = a.sdk or find_sdk()
             if not sdk:
                 raise BuilderError("não achei o SDK (use --sdk).")
-            build(a.game_dir, a.out, sdk, a.mod, a.work_dir, a.keep_work, a.jobs)
+            build(a.exe, a.out, sdk, a.work_dir, a.keep_work, a.jobs)
             return 0
         if a.cmd == "clean":
-            print("apagado." if remove_work_dir(a.work_dir or default_work_dir(), a.game_dir) else "nada a apagar.")
+            gone = remove_work_dir(a.work_dir or default_work_dir(), a.protect_dir)
+            gone = remove_cache() or gone
+            print("apagado." if gone else "nada a apagar.")
             return 0
     except BuilderError as e:
         print(f"[!] {e}", file=sys.stderr)

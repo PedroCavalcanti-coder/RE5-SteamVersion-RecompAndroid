@@ -56,6 +56,7 @@ import java.util.Locale;
  */
 public final class LauncherActivity extends Activity {
     private static final int REQUEST_ARCHIVE_PICK = 1001;
+    private static final int REQUEST_CODE_PICK = 1005;     // zip do código gerado no PC (RE5Builder)
     private static final int REQUEST_STORAGE_PERMISSION = 1002;
     private static final int REQUEST_NOTIFICATIONS = 1003;
 
@@ -74,7 +75,8 @@ public final class LauncherActivity extends Activity {
     private TextView statusChip;
     private TextView rowState, rowSize, rowWhere, rowDevice, achievementsCount;
     private TextView summaryView;
-    private View migrateCard, installCard, permCard, rarCleanCard, progressCard, filesActions;
+    private View migrateCard, installCard, permCard, rarCleanCard, progressCard, filesActions, codeCard;
+    private TextView codeState;
     private TextView migrateText, installRarButton, rarCleanText, progressTitle, progressDetail;
     private ProgressBar progressBar;
     private TextView progressPercent;
@@ -139,7 +141,7 @@ public final class LauncherActivity extends Activity {
             int got = Achievements.unlockedCount(Achievements.unlocked(dir));
             achievementsCount.setText(got + "/" + Achievements.count() + " " + L.t("desbloqueadas"));
         }
-        rowState.setText(installed ? L.t("Instalados"): GameStorage.hasData(dir) ? L.t("Falta o re5dx9.exe") : L.t("Não instalados"));
+        rowState.setText(installed ? L.t("Instalados"): GameStorage.hasData(dir) ? L.t("Falta o código do jogo (re5dx9.clean.exe)") : L.t("Não instalados"));
         rowState.setTextColor(installed ? GREEN : AMBER);
         rowWhere.setText(L.t("Pasta do app — apagada junto ao desinstalar"));
         rowDevice.setText(Build.MANUFACTURER.substring(0, 1).toUpperCase(Locale.ROOT) + Build.MANUFACTURER.substring(1)
@@ -160,6 +162,13 @@ public final class LauncherActivity extends Activity {
         installRarButton.setVisibility(rarExists ? View.VISIBLE : View.GONE);
         if (rarExists) installRarButton.setText(L.t("Extrair Download/game.rar (") + GameStorage.formatSize(rar.length()) + ")");
 
+        // Código do jogo (zip gerado no PC): sempre à mostra fora da extração, com o estado dele
+        PackManager.describeAsync(dir, (text, ok) -> main.post(() -> {   // confere SHA-256 fora da thread de UI
+            codeState.setText(text);
+            codeState.setTextColor(ok ? GREEN : AMBER);
+        }));
+        codeCard.setVisibility(!busy ? View.VISIBLE : View.GONE);
+
         permCard.setVisibility(!perm && !installed && !busy ? View.VISIBLE : View.GONE);
 
         rarCleanCard.setVisibility(installed && rarExists && !busy ? View.VISIBLE : View.GONE);
@@ -175,12 +184,22 @@ public final class LauncherActivity extends Activity {
         else setChip(L.t("FALTAM ARQUIVOS"), AMBER);
     }
 
+    private long sizeAt;
+    private boolean sizeBusy;
+
     private void updateSize(File dir) {
         rowSize.setText(gameSize < 0 ? L.t("calculando…") : GameStorage.formatSize(gameSize));
+        // Percorrer o jogo todo (dezenas de milhares de arquivos) a cada refresh() disputava a E/S com a própria tela:
+        // uma varredura por vez, e só de novo se o tamanho for desconhecido ou tiver mais de 1 minuto.
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (sizeBusy || (gameSize >= 0 && now - sizeAt < 60_000)) return;
+        sizeBusy = true;
         new Thread(() -> {
             long s = GameStorage.sizeOf(dir);
             main.post(() -> {
                 gameSize = s;
+                sizeAt = android.os.SystemClock.elapsedRealtime();
+                sizeBusy = false;
                 rowSize.setText(s == 0 ? "—" : GameStorage.formatSize(s));
             });
         }, "re5-size").start();
@@ -202,6 +221,7 @@ public final class LauncherActivity extends Activity {
     }
 
     private void setBusy(boolean b, String title) {
+        if (!b) gameSize = -1;   // terminou uma extração, cópia ou exclusão: o tamanho mudou
         busy = b;
         if (b) {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -223,20 +243,37 @@ public final class LauncherActivity extends Activity {
             Toast.makeText(this, L.t("Espere: os arquivos dos mods ainda estão sendo passados."), Toast.LENGTH_SHORT).show();
             return;
         }
-        if (ModInstaller.pending(this)) {   // mod ligado que ainda não está no jogo: passa antes de abrir, com a barra
-            ModProgressDialog pd = new ModProgressDialog(this, L.t("Passando os arquivos do mod para o jogo…"));
-            ModInstaller.apply(this, new ModInstaller.Callback() {
-                @Override public void onProgress(String title, int permille, String file) { pd.update(title, permille, file); }
-                @Override public void onDone(String error) {
-                    pd.dismiss();
-                    main.post(() -> {
-                        if (error != null) Toast.makeText(LauncherActivity.this, error, Toast.LENGTH_LONG).show();
-                        else launchGame();
-                    });
-                }
+        // Conferir se há mod a passar para o jogo percorre os arquivos dos mods ligados (segundos com a dublagem):
+        // fora da thread de UI, com uma janela só quando há mod ligado.
+        boolean anyEnabled = false;
+        for (ModManager.Mod m : ModManager.list(this)) anyEnabled |= m.enabled;
+        final ModProgressDialog check = anyEnabled ? new ModProgressDialog(this, L.t("Conferindo os mods…")) : null;
+        if (check != null) check.indeterminate();
+        ModInstaller.pendingAsync(this, pending -> {
+            if (check != null) check.dismiss();
+            main.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (pending) applyModsThenLaunch(); else launchGameChecked();
             });
-            return;
-        }
+        });
+    }
+
+    /** Mod ligado que ainda não está no jogo: passa antes de abrir, com a barra. */
+    private void applyModsThenLaunch() {
+        ModProgressDialog pd = new ModProgressDialog(this, L.t("Passando os arquivos do mod para o jogo…"));
+        ModInstaller.apply(this, new ModInstaller.Callback() {
+            @Override public void onProgress(String title, int permille, String file) { pd.update(title, permille, file); }
+            @Override public void onDone(String error) {
+                pd.dismiss();
+                main.post(() -> {
+                    if (error != null) Toast.makeText(LauncherActivity.this, error, Toast.LENGTH_LONG).show();
+                    else launchGameChecked();
+                });
+            }
+        });
+    }
+
+    private void launchGameChecked() {
         File dir = GameStorage.gameDir(this);
         new Thread(() -> {   /* extração opcional do asset de teste + hash de 16 MB fora da thread de UI */
             SaveSync.pull(this);   // pasta externa de saves (se escolhida): traz o que for mais novo antes de jogar
@@ -380,10 +417,19 @@ public final class LauncherActivity extends Activity {
         startActivityForResult(intent, REQUEST_ARCHIVE_PICK);
     }
 
+    /** O zip do código gerado no PC: pequeno, extraído na pasta do jogo pelo mesmo serviço do jogo. */
+    private void openCodePicker() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        startActivityForResult(intent, REQUEST_CODE_PICK);
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQUEST_ARCHIVE_PICK && resultCode == RESULT_OK && data != null && data.getData() != null) {
+        if ((requestCode == REQUEST_ARCHIVE_PICK || requestCode == REQUEST_CODE_PICK) && resultCode == RESULT_OK
+                && data != null && data.getData() != null) {
             try {   // o serviço lê o arquivo mesmo depois que esta activity some
                 getContentResolver().takePersistableUriPermission(data.getData(), Intent.FLAG_GRANT_READ_URI_PERMISSION);
             } catch (SecurityException ignored) {
@@ -668,6 +714,17 @@ public final class LauncherActivity extends Activity {
         installRarButton = button("", RED, TEXT, v -> startExtraction(null, GameStorage.downloadedRar().getAbsolutePath()));
         inst.addView(installRarButton, buttonLp());
         inst.addView(button(L.t("Escolher arquivo…"), SURFACE_2, TEXT, v -> openArchivePicker()), buttonLp());
+
+        // Código do jogo (gerado no PC a partir do executável do jogador)
+        LinearLayout code = card(body);
+        codeCard = code;
+        code.addView(cardTitle(L.t("Código do jogo"), TEXT));
+        code.addView(text(L.t("O código do jogo é gerado no PC, do seu executável, com o RE5Builder. Escolha o .zip que ele ")
+                + L.t("gerou: o app o extrai na pasta do jogo. O jogo e os mods continuam sendo importados como antes."),
+                13, TEXT_DIM, false));
+        codeState = text("", 13, AMBER, false);
+        code.addView(codeState);
+        code.addView(button(L.t("Escolher o zip do código…"), SURFACE_2, TEXT, v -> openCodePicker()), buttonLp());
 
         // Arquivos do jogo
         LinearLayout info = card(body);

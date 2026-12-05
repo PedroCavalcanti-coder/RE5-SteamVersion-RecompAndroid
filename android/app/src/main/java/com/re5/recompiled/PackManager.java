@@ -2,7 +2,6 @@ package com.re5.recompiled;
 
 import android.content.Context;
 
-import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
@@ -11,28 +10,32 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Locale;
 
 /**
- * Pacote do PC: o zip que o builder do PC devolve (jogo + mods + código traduzido já compilado).
- * Ao extrair para a pasta do jogo ele deixa {@code re5pack/manifest.json} e {@code re5pack/libre5.so}
- * (o jogo traduzido do exe do próprio jogador, ligado ao runtime). O app não leva nada do jogo:
- * este arquivo é o que o jogador gerou da cópia dele.
+ * Código do jogo gerado no PC: o zip pequeno que o RE5Builder devolve a partir do re5dx9.clean.exe do jogador.
+ * Ao ser extraído na pasta do jogo (pelo card "Código do jogo" do launcher) ele deixa {@code re5pack/manifest.json},
+ * {@code re5pack/libre5.so} (o jogo traduzido, ligado ao runtime) e o próprio re5dx9.clean.exe de que o código
+ * veio. O jogo (nativePC_MT) e os mods entram pelos caminhos de sempre e não passam por aqui. O app não leva nada
+ * do jogo: este arquivo é o que o jogador gerou da cópia dele.
  *
  * <p>O armazenamento externo não deixa carregar biblioteca nativa, então o {@code libre5.so} é copiado
  * para a área interna do app (somente leitura, exigência do Android 14 para código carregado).
  * Sem pacote, o app usa o {@code libre5.so} do próprio APK (builds de desenvolvimento).
+ *
+ * <p>{@link #ABI} é o contrato entre o libre5.so do pacote e este app (as funções nativas que o Java chama).
+ * Tem que ser igual a PACK_ABI em scripts/pc_builder.py (tests/python/test_pc_builder.py confere). Suba os dois
+ * juntos quando uma mudança aqui ou no runtime quebrar libre5.so já gerados: o jogador gera o zip de novo.
  */
 public final class PackManager {
     public static final String DIR = "re5pack";
     public static final int FORMAT = 1;
+    public static final int ABI = 1;
 
     private PackManager() {}
 
     public static final class Pack {
         public int format;
+        public int abi;
         public String target = "";
         public String exeName = GameStorage.CLEAN_EXE_NAME;
         public String exeSha256 = "";
@@ -40,7 +43,19 @@ public final class PackManager {
         public String libPath = "";
         public String libSha256 = "";
         public long libSize;
-        public final List<String> mods = new ArrayList<>();
+    }
+
+    /** SHA-256 já calculados, por caminho+tamanho+data: hashear 16 MB (exe) ou 80 MB (.so) a cada olhada era o que travava a tela. */
+    private static final java.util.Map<String, String> SHA_MEMO = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static String shaOf(File f) {
+        String key = f.getAbsolutePath() + "|" + f.length() + "|" + f.lastModified();
+        String h = SHA_MEMO.get(key);
+        if (h == null) {
+            h = GameStorage.sha256(f);
+            if (!"?".equals(h)) SHA_MEMO.put(key, h);
+        }
+        return h;
     }
 
     public static File manifestFile(File gameDir) {
@@ -59,6 +74,7 @@ public final class PackManager {
             JSONObject j = new JSONObject(bo.toString("UTF-8"));
             Pack p = new Pack();
             p.format = j.optInt("format", 0);
+            p.abi = j.optInt("abi", 0);
             p.target = j.optString("target", "");
             p.exeName = j.optString("exe", GameStorage.CLEAN_EXE_NAME);
             p.exeSha256 = j.optString("exe_sha256", "");
@@ -66,8 +82,6 @@ public final class PackManager {
             p.libPath = j.optString("lib", DIR + "/libre5.so");
             p.libSha256 = j.optString("lib_sha256", "");
             p.libSize = j.optLong("lib_size", -1);
-            JSONArray m = j.optJSONArray("mods");
-            if (m != null) for (int i = 0; i < m.length(); i++) p.mods.add(m.getString(i));
             return p;
         } catch (Exception e) {
             return null;
@@ -79,12 +93,15 @@ public final class PackManager {
         if (p.format != FORMAT)
             return L.t("O pacote foi feito por uma versão do launcher de PC que este app não entende (formato ")
                     + p.format + L.t("). Gere o pacote de novo com a versão atual.");
+        if (p.abi != ABI)
+            return L.t("O código do jogo foi gerado para outra versão do app (ABI ") + p.abi + L.t(", este app usa ")
+                    + ABI + L.t("). Gere o zip de novo no RE5Builder da versão atual e escolha-o em \"Código do jogo\".");
         if (!"android-arm64".equals(p.target))
             return L.t("O pacote não é para Android ARM64: ") + p.target;
         File exe = new File(gameDir, p.exeName);
         if (!exe.isFile())
             return L.t("O pacote não trouxe o ") + p.exeName + L.t(". Gere o pacote de novo.");
-        String h = GameStorage.sha256(exe);
+        String h = shaOf(exe);
         if (!p.exeSha256.equalsIgnoreCase(h))
             return L.t("O executável da pasta do jogo não é o mesmo a partir do qual o pacote foi gerado.")
                     + "\n\nSHA-256: " + h + "\n" + L.t("do pacote: ") + p.exeSha256
@@ -116,7 +133,7 @@ public final class PackManager {
         File dst = installedLib(c, p);
         if (dst.isFile() && dst.length() == p.libSize) return null;          // já copiado
         File src = new File(gameDir, p.libPath);
-        if (!p.libSha256.equalsIgnoreCase(GameStorage.sha256(src)))
+        if (!p.libSha256.equalsIgnoreCase(shaOf(src)))
             return L.t("O libre5.so do pacote está corrompido (SHA-256 não confere). Extraia o pacote de novo.");
         File[] old = nativeDir(c).listFiles();
         if (old != null) for (File o : old) o.delete();                       // versões antigas
@@ -147,8 +164,30 @@ public final class PackManager {
         return f.isFile() ? f.getAbsolutePath() : null;
     }
 
-    public static String summary(Pack p) {
-        return String.format(Locale.getDefault(), L.t("Pacote do PC: %d mod(s)%s"), p.mods.size(),
-                p.exeKnownBuild ? "" : L.t(" · executável diferente do de referência"));
+    public interface DescribeResult {
+        /** Chamado da thread de trabalho. */
+        void done(String text, boolean ok);
+    }
+
+    /** {@link #describe} numa thread própria: lê arquivos e confere SHA-256, o que nunca pode ficar na thread de UI. */
+    public static void describeAsync(File gameDir, DescribeResult r) {
+        new Thread(() -> {
+            boolean[] ok = new boolean[1];
+            String text = describe(gameDir, ok);
+            r.done(text, ok[0]);
+        }, "re5-code-state").start();
+    }
+
+    /** Linha de estado do card "Código do jogo"; {@code ok[0]} diz se está tudo pronto para jogar. */
+    public static String describe(File gameDir, boolean[] ok) {
+        Pack p = read(gameDir);
+        if (p == null) {
+            ok[0] = false;
+            return L.t("Ainda não importado. Gere o código no PC com o RE5Builder e escolha o zip aqui.");
+        }
+        String err = check(gameDir, p);
+        ok[0] = err == null;
+        if (err != null) return err;
+        return L.t("Pronto") + (p.exeKnownBuild ? "" : " · " + L.t("executável diferente do de referência"));
     }
 }

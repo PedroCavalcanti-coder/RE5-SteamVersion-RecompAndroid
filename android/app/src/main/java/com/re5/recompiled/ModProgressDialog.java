@@ -66,6 +66,15 @@ final class ModProgressDialog {
         });
     }
 
+    /** Sem porcentagem: para conferências cuja duração não se sabe (barra girando, sem "0%"). */
+    void indeterminate() {
+        act.runOnUiThread(() -> {
+            if (dialog == null) return;
+            bar.setIndeterminate(true);
+            percent.setText("");
+        });
+    }
+
     void dismiss() {
         act.runOnUiThread(() -> {
             try {

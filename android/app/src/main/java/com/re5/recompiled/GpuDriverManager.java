@@ -76,6 +76,25 @@ public final class GpuDriverManager {
             return name + " (" + driverVersion + ")";
         }
 
+        /** Driver feito para GPU Adreno (Turnip, freedreno, Qualcomm)? Pelo nome, fabricante e biblioteca (vulkan.ad07xx.so). */
+        public boolean forAdreno() {
+            String s = (name + " " + vendor + " " + libraryName + " " + description).toLowerCase(java.util.Locale.ROOT);
+            return s.contains("turnip") || s.contains("adreno") || s.contains("freedreno") || s.contains("qualcomm")
+                    || s.matches("(?s).*vulkan\\.ad\\d+.*");
+        }
+
+        /**
+         * null se o driver serve neste aparelho; senão o motivo. Um driver de Adreno numa Mali (ou o contrário) carrega,
+         * mas não acha adaptador: o DXVK diz "No adapters found" e o jogo fecha logo ao iniciar.
+         */
+        public String incompatibleReason() {
+            if (forAdreno() && !GpuInfo.isAdreno()) {
+                return L.t("Este driver é para GPU Adreno (Qualcomm) e este aparelho não tem uma: ele não acharia a GPU e o jogo fecharia ao iniciar. ")
+                        + L.t("Em GPU Mali use o driver do sistema.");
+            }
+            return null;
+        }
+
         public String driverPathWithSlash() {
             String p = dir.getAbsolutePath();
             return p.endsWith("/") ? p : p + "/";

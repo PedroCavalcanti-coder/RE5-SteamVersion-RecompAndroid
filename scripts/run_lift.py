@@ -12,6 +12,7 @@
 
     run_lift.py lift [--exe EXE] [--catalog work/catalog.json] [--out generated/src]
                      [--per-file N | --bytes-per-file 0x10000] [--prefix re5]
+                     [--shard I/N | --merge N]
         Faz o lift de cada função do catálogo com lift32_cpu e grava:
           <prefix>_NNNN.c           as funções de uma janela de endereços (lift.bytes_per_file)
                                     ou N por arquivo; só arquivos que mudaram são regravados
@@ -427,6 +428,26 @@ def cmd_lift(args, cfg):
             prev_files = json.load(f).get("file_cache", {})
     except (OSError, ValueError):
         prev_files = {}
+    # Em paralelo (scripts/pc_builder.py): N processos, cada um com `--shard I/N` (as janelas de posição I, I+N, ...),
+    # e no fim `--merge N`, que junta o que as fatias gravaram. O merge é uma execução comum em que toda janela
+    # "já está pronta" (o cache vem das fatias): emite re5_funcs.h, a tabela e as estatísticas, na ordem de sempre.
+    shard = None
+    if getattr(args, "shard", None):
+        si, sn = (int(x) for x in args.shard.split("/"))
+        if not (0 <= si < sn):
+            sys.exit("[!] --shard I/N pede 0 <= I < N")
+        shard = (si, sn)
+    merge_n = getattr(args, "merge", None)
+    if merge_n:
+        prev_files = {}
+        for k in range(merge_n):
+            sp = os.path.join(outdir, f"lift_shard_{k}.json")
+            if not os.path.exists(sp):
+                sys.exit(f"[!] falta {sp}: rode as {merge_n} fatias (--shard I/{merge_n}) antes do --merge.")
+            with open(sp, encoding="utf-8") as f:
+                d = json.load(f)
+            prev_files.update(d["file_cache"])
+            written.extend(d["written"])
     lift_dir = os.path.dirname(os.path.abspath(lift32_cpu.__file__))
     tool_hash = hashlib.sha256()
     for fn in sorted(os.listdir(lift_dir)) + [os.path.abspath(__file__)]:
@@ -477,7 +498,9 @@ def cmd_lift(args, cfg):
 
     t = time.time()
     done = reused = 0
-    for idx, fds in groups.items():
+    for pos, (idx, fds) in enumerate(groups.items()):
+        if shard and pos % shard[1] != shard[0]:
+            continue
         name = f"{prefix}_{idx:04d}.c"
         key = hashlib.sha256(tool_hash.digest() + repr((direct, spin_pause, call_ic)).encode() + repr(
             [(fd["address"], fd["size"], fd["address"] in overrides, fd["address"] in excluded,
@@ -544,6 +567,12 @@ def cmd_lift(args, cfg):
         failures.extend(ffail)
     n_files = len(groups)
 
+    if shard:      # fatia: só as janelas dela; funcs.h, a tabela e as estatísticas são do --merge
+        with open(os.path.join(outdir, f"lift_shard_{shard[0]}.json"), "w", encoding="utf-8") as f:
+            json.dump({"file_cache": file_cache, "written": written}, f)
+        print(f"[*] fatia {shard[0] + 1}/{shard[1]}: {done} funções refeitas em {time.time() - t:.0f}s")
+        return 0
+
     emit(f"{prefix}_funcs.h",
          "/* GERADO por scripts/run_lift.py - não edite. */\n#pragma once\n#include \"cpu.h\"\n" +
          "".join(f"void L_{va:08X}(CPU *c);\n" for va in lifted))
@@ -601,6 +630,8 @@ def main():
             p.add_argument("--prefix", default="re5")
             p.add_argument("--no-tail-calls", action="store_true",
                            help="força lift.tail_calls = false (A/B; use com --out para não sobrescrever)")
+            p.add_argument("--shard", help="I/N: só as janelas de posição I, I+N, ... (grava lift_shard_I.json)")
+            p.add_argument("--merge", type=int, help="N: junta as N fatias e emite funcs.h, a tabela e as estatísticas")
     args = ap.parse_args()
     cfg = rc.load_config()
     return {"catalog": cmd_catalog, "lift": cmd_lift}[args.cmd](args, cfg) or 0
