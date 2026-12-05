@@ -1288,3 +1288,21 @@ Versão `0.2` (`versionCode 2`); APK `re5_port_0.2.apk` (15 MB) e `RE5Builder_0.
 
 Ressalvas que seguem abertas: origem/licença do binário `unrar`; `tools/nfsu2-reference` (projeto de terceiros, sem arquivo de licença próprio, com capturas de outro jogo);
 listas de endereços do jogo em `config/*.txt` e nos docs (metadados, sem código); falta `LICENSE` na raiz (o README diz MIT); `catalog_seeds.txt` (endereços) vai dentro do SDK do RE5Builder.
+
+## Suporte ao RecompLauncher (2026-12-05) — só Windows; **não testado dentro do RecompLauncher**
+
+Seguindo `docs/ADD-SUPPORT.md` do elripalda/RecompLauncher. O RE5Builder entra como o programa que o launcher inicia: o jogador escolhe o
+`re5dx9.clean.exe`, o launcher abre `RE5Builder.exe --game={input:game}` e o `RE5-codigo.zip` cai em `{data}/output`.
+
+| Item | Estado | Evidência |
+|---|---|---|
+| `recomplauncher.json` na raiz e no topo do zip do release | **FEITO** | validado contra o schema oficial (`jsonschema`, 0 erros; os 3 exemplos oficiais também passam); `tests/python/test_recomplauncher_json.py` (9 testes) |
+| `--game <exe ou pasta>` no RE5Builder | **FEITO** | janela abre com `--game=` e sem argumento; `game_arg` testado |
+| Escrever só em `{install}`/`{data}` | **FEITO** | com `RECOMPLAUNCHER_DATA` o trabalho, o cache e o zip ficam em `{data}/work`, `{data}/cache`, `{data}/output`; 6 testes; antes iam para `%LOCALAPPDATA%` |
+| Autoatualização | **não existe** | `grep` de rede/atualização nos scripts do pacote: vazio |
+| Selo "Get it on RecompLauncher" | **FEITO** | README pt e en, apontando para recomplauncher.com (o projeto **não está no catálogo** `pc-catalog-web.json`) |
+| Zip `RE5Builder_0.2_windows-x64.zip` com o JSON no topo | **FEITO** | `build_exe.py --zip 0.2`; SHA-256 nas notas do release |
+
+Não testado: o fluxo dentro do RecompLauncher de verdade (Easy Setup, Play, o botão da pasta); caminhos de Linux e Mac (não há build); `dumps`/`check`
+(não há CRC32 nem IDs verificáveis em Redump/No-Intro para esse executável, então ficaram de fora). Padrões da seção "Recomp Standards" ainda não atendidos:
+sem build de jogo para PC (Windows/Linux/Mac), sem config legível em arquivo (o RE5Builder não tem configuração), sem Recomp Achievements.

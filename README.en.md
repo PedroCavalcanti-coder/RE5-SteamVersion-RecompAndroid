@@ -2,6 +2,8 @@
 
 [Português (BR)](README.md) · **English**
 
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 [![Platform](https://img.shields.io/badge/Platform-Android%20ARM64-blue.svg)](#how-to-install-android)
 [![Graphics](https://img.shields.io/badge/Graphics-Direct3D%209%20%E2%86%92%20Vulkan%20(vk2%20%2F%20DXVK)-orange.svg)](#graphics)
 [![Version](https://img.shields.io/badge/Version-0.2-green.svg)](https://github.com/PedroCavalcanti-coder/RE5-SteamVersion-RecompAndroid/releases)
@@ -65,6 +67,10 @@ You need **your own legally purchased copy of *Resident Evil 5: Gold Edition* (S
 6. Tap **JOGAR** (play).
 
 > Updated the app? If the card warns about "another app version (ABI)", generate `RE5-codigo.zip` again with the current RE5Builder.
+
+**RecompLauncher (optional, Windows only):** RE5Builder ships with a `recomplauncher.json`. In [RecompLauncher](https://recomplauncher.com),
+install this project, pick your `re5dx9.clean.exe` and press Play: RE5Builder opens with it already chosen, and `RE5-codigo.zip` lands in the
+*Open the generated code folder* button's folder. This generates the code **for the Android app**; the native PC game is not part of the release yet. There is no Linux or Mac support.
 
 **Tips**
 

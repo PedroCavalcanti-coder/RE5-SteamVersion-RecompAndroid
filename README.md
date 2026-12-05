@@ -2,6 +2,8 @@
 
 **Português (BR)** · [English](README.en.md)
 
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 [![Plataforma](https://img.shields.io/badge/Plataforma-Android%20ARM64-blue.svg)](#como-instalar-android)
 [![Gráficos](https://img.shields.io/badge/Gr%C3%A1ficos-Direct3D%209%20%E2%86%92%20Vulkan%20(vk2%20%2F%20DXVK)-orange.svg)](#gráficos)
 [![Versão](https://img.shields.io/badge/Vers%C3%A3o-0.2-green.svg)](https://github.com/PedroCavalcanti-coder/RE5-SteamVersion-RecompAndroid/releases)
@@ -67,6 +69,10 @@ nenhum arquivo do jogo.
 6. Toque em **JOGAR**.
 
 > Atualizou o app? Se o card avisar de "outra versão do app (ABI)", gere o `RE5-codigo.zip` de novo no RE5Builder da versão atual.
+
+**RecompLauncher (opcional, só Windows):** o RE5Builder já vem com o `recomplauncher.json`. No [RecompLauncher](https://recomplauncher.com),
+instale este projeto, escolha o seu `re5dx9.clean.exe` e toque em Play: o RE5Builder abre com ele escolhido e o `RE5-codigo.zip` cai na pasta
+*Open the generated code folder*. Isso gera o código **para o app Android**; o jogo nativo de PC ainda não faz parte do release. Não há suporte a Linux nem Mac.
 
 **Dicas**
 
