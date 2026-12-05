@@ -40,6 +40,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sdk", help="pasta do SDK a copiar para dist/RE5Builder/sdk/<alvo>")
     ap.add_argument("--out", default=os.path.join(rc.REPO, "dist"))
+    ap.add_argument("--zip", metavar="VERSAO", help="também gera release/RE5Builder_<VERSAO>_windows-x64.zip (anexo do release)")
     a = ap.parse_args()
     pc = os.path.join(rc.REPO, "tools", "pcrecomp")
     files = [os.path.join(pc, m) for m in PCRECOMP_MODULES] + [os.path.join(rc.REPO, f) for f in SCRIPT_FILES]
@@ -103,7 +104,23 @@ COLLECT(exe_gui, gui.binaries, gui.datas, exe_cli, cli.binaries, cli.datas, name
         shutil.copytree(a.sdk, dst)
         print(f"[*] SDK copiado para {dst}")
     shutil.copy2(os.path.join(rc.REPO, "THIRD_PARTY_NOTICES.txt"), os.path.join(dist, "THIRD_PARTY_NOTICES.txt"))
+    # RecompLauncher: o recomplauncher.json vai no TOPO do pacote, ao lado do programa (só o arquivo do release conta)
+    shutil.copy2(os.path.join(rc.REPO, "recomplauncher.json"), os.path.join(dist, "recomplauncher.json"))
+    leia = os.path.join(rc.REPO, "scripts", "release", "LEIA-ME.txt")
+    if os.path.isfile(leia):
+        shutil.copy2(leia, os.path.join(dist, "LEIA-ME.txt"))
     shutil.rmtree(os.path.join(a.out, "_work"), ignore_errors=True)
+    if a.zip:
+        import zipfile
+        rel = os.path.join(rc.REPO, "release")
+        os.makedirs(rel, exist_ok=True)
+        zpath = os.path.join(rel, f"RE5Builder_{a.zip}_windows-x64.zip")
+        with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True) as z:
+            for r, _d, fs in os.walk(dist):
+                for n in fs:
+                    p = os.path.join(r, n)
+                    z.write(p, os.path.join("RE5Builder", os.path.relpath(p, dist)))
+        print(f"[*] {zpath}  ({os.path.getsize(zpath) / 1e6:.0f} MB)")
     total = sum(os.path.getsize(os.path.join(r, n)) for r, _d, fs in os.walk(dist) for n in fs)
     print(f"[*] {os.path.join(dist, 'RE5Builder.exe')}  ({total / 1e6:.0f} MB no total)")
 

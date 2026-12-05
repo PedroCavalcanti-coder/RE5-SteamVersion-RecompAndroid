@@ -72,4 +72,4 @@ build/sdk-out/
 dist/
 
 # Arquivos de release (APK e RE5Builder zipado): vão para a página de Releases, nunca para o git
-release/
+/release/

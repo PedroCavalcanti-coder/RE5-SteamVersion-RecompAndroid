@@ -65,6 +65,15 @@ class RecompLauncherJson(unittest.TestCase):
         for proibido in ("nativePC_MT", ".arc", "prod.keys"):
             self.assertNotIn(proibido, texto)
 
+    def test_o_pacote_leva_o_arquivo_no_topo(self):
+        build_exe = open(os.path.join(ROOT, "scripts", "build_exe.py"), encoding="utf-8").read()
+        self.assertIn('os.path.join(dist, "recomplauncher.json")', build_exe)
+
+    def test_o_nome_do_zip_diz_sistema_e_processador(self):
+        # o launcher escolhe o arquivo do PC pelas palavras do nome (windows, x64)
+        build_exe = open(os.path.join(ROOT, "scripts", "build_exe.py"), encoding="utf-8").read()
+        self.assertIn("windows-x64.zip", build_exe)
+
     def test_acoes_apontam_para_pastas_declaradas(self):
         j = load()
         for a in j.get("actions", []):

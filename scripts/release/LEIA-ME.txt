@@ -1,0 +1,36 @@
+RE5Builder 0.2 - gera o código do Resident Evil 5 para o celular
+=================================================================
+
+O que ele faz
+  Lê o SEU executável do jogo (re5dx9.clean.exe, sem a camada de proteção da Steam) e gera um zip pequeno,
+  RE5-codigo.zip (~35 MB), com o código do jogo já compilado para Android. Nada do jogo é enviado a lugar nenhum e
+  seus arquivos nunca são alterados. Os arquivos temporários (~1 GB) são apagados no fim.
+
+O que você precisa
+  - Windows 10/11 x64, ~4 GB livres e ~15 a 25 minutos (a segunda vez é bem mais rápida: o catálogo fica em cache).
+  - O re5dx9.clean.exe de uma cópia sua do Resident Evil 5 Gold Edition (Steam, build de 13/02/2023).
+    Este projeto não fornece esse arquivo nem ensina a obtê-lo. Outras versões funcionam com um aviso, sem garantia.
+
+Como usar
+  1. Mantenha esta pasta inteira (RE5Builder.exe, re5-pipeline.exe, _internal e sdk).
+  2. Abra RE5Builder.exe. Se o Windows mostrar "editor desconhecido" (o programa não é assinado):
+     Mais informações > Executar assim mesmo.
+  3. Em "1", escolha o re5dx9.clean.exe (ou a pasta que o tem).
+  4. Em "2", escolha onde salvar o RE5-codigo.zip.
+  5. Clique em "Gerar o código" e espere. O log mostra cada etapa.
+  6. Copie o RE5-codigo.zip para o celular. No app (re5_port_0.2.apk), card "Código do jogo" > "Escolher o zip do código...".
+  O jogo (pasta nativePC_MT) e os mods entram pelo próprio app: veja o README do projeto.
+
+Pelo RecompLauncher (opcional, Windows)
+  Este programa já vem com o recomplauncher.json: no RecompLauncher, instale "RE5 Port", escolha o seu re5dx9.clean.exe
+  e toque em Play; o RE5Builder abre com ele escolhido, e o RE5-codigo.zip cai na pasta "Open the generated code folder".
+  Observação: isso gera o código para o app Android; o jogo nativo de PC ainda não faz parte do release.
+
+Botões
+  Cancelar              para tudo e não deixa zip pela metade.
+  Apagar temporários    remove a pasta de trabalho e o catálogo guardado em cache.
+  Manter temporários    só para diagnóstico.
+
+Licenças
+  Veja THIRD_PARTY_NOTICES.txt (SDL2, DXVK, FAudio, FFmpeg, capstone, pefile, Python, NDK/LLVM e outros).
+  Projeto de fãs, sem ligação com a Capcom. Resident Evil é marca da Capcom Co., Ltd.

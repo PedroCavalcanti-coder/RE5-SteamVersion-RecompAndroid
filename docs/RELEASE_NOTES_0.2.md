@@ -14,7 +14,7 @@ com a Capcom. Não traz nenhum arquivo do jogo nem código derivado dele**: voc�
 | Arquivo | Para quê | SHA-256 |
 |---|---|---|
 | `re5_port_0.2.apk` | o app Android (15 MB) | `02dabba846d01059454c86d7440b4833e76b114315cc79752fc7c5223a14f11b` |
-| `RE5Builder_0.2_windows-x64.zip` | o gerador do código, para Windows (141 MB; já inclui o compilador) | `df109e5fb2e5ac5daf8debb26325a4fa08dad6b4eb8c2c2c9dc4a8b611e0daa3` |
+| `RE5Builder_0.2_windows-x64.zip` | o gerador do código, para Windows (141 MB; já inclui o compilador) | `54029d53b4d5e8cea42b16aa9f487f1ad35e954a675cd5f92e07a9a2b6023bf4` |
 
 ## O que você precisa ter
 
