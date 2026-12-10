@@ -288,7 +288,7 @@ class RecompLauncher(unittest.TestCase):
         self.assertEqual(pb.data_root(), os.path.abspath(data))
         for p in (pb.default_work_dir(), pb.default_cache_dir(), pb.default_output_zip()):
             self.assertTrue(pb._inside(p, data), p)
-        self.assertTrue(pb.default_output_zip().endswith("RE5-codigo.zip"))
+        self.assertTrue(pb.default_output_zip().endswith("RE5-jogo-decompilado.zip"))
         self.assertNotIn("..", pb.default_work_dir())
 
     def test_caches_em_data_cache(self):
@@ -339,3 +339,74 @@ class Sdk(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EtapaDoRecompLauncher(unittest.TestCase):
+    """pc_builder prepare: linhas 'progress', 'Already built', 'wrong-input' e a cópia guardada (keeps_copy)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = self.tmp.name
+        self.sdk = {"sdk_version": 2, "commit": "abc"}
+        self.orig = (pb.validate_exe, pb.load_sdk, pb.load_ref_pages, pb.build)
+        pb.load_sdk = lambda _s: self.sdk
+        pb.load_ref_pages = lambda _s: None
+        self.builds = []
+
+        def fake_build(exe, out, sdk, jobs=None, log=print, progress=None):
+            self.builds.append(exe)
+            progress("lift", 0.5)
+            with open(out, "w") as f:
+                f.write("zip")
+        pb.build = fake_build
+        pb.validate_exe = lambda p, _r=None: {"exe": p, "sha256": "AA" if p.endswith(".exe") else "x", "build": "b",
+                                     "known": True, "warning": None}
+
+    def tearDown(self):
+        pb.validate_exe, pb.load_sdk, pb.load_ref_pages, pb.build = self.orig
+        self.tmp.cleanup()
+
+    def run_prepare(self, game):
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc_ = pb.prepare(game, os.path.join(self.d, "out", "z.zip"), "sdk", os.path.join(self.d, "keep"))
+        return rc_, buf.getvalue()
+
+    def test_linha_de_progresso_fica_na_faixa_do_passo(self):
+        self.assertEqual(pb.prepare_line("lift", 0.0), "progress 0.100 Decompilando o executável (x86 -> C)")
+        self.assertEqual(pb.prepare_line("lift", 1.0)[:14], "progress 0.450")
+        self.assertEqual(pb.prepare_line("compilar", 2.0)[:14], "progress 0.900")
+
+    def test_sem_copia_pede_o_executavel(self):
+        rc_, out = self.run_prepare(None)
+        self.assertEqual(rc_, 2)
+        self.assertTrue(out.startswith("wrong-input game "))
+
+    def test_executavel_errado_volta_para_a_escolha(self):
+        def bad(_p, _r=None):
+            raise pb.BuilderError("não achei re5dx9.clean.exe")
+        pb.validate_exe = bad
+        rc_, out = self.run_prepare(os.path.join(self.d, "x"))
+        self.assertEqual(rc_, 2)
+        self.assertIn("wrong-input game não achei", out)
+
+    def test_constroi_guarda_a_copia_e_depois_ja_esta_pronto(self):
+        exe = os.path.join(self.d, "re5dx9.clean.exe")
+        with open(exe, "wb") as f:
+            f.write(b"MZ")
+        rc_, out = self.run_prepare(exe)
+        self.assertEqual(rc_, 0)
+        self.assertIn("progress 0.275 Decompilando", out)
+        self.assertTrue(os.path.isfile(os.path.join(self.d, "keep", "re5dx9.clean.exe")))
+        self.assertTrue(os.path.isfile(os.path.join(self.d, "out", "z.zip.build.json")))
+        # nova versão do launcher roda de novo, sem a cópia: mesmo SDK e exe guardado -> nada a fazer
+        rc_, out = self.run_prepare(None)
+        self.assertEqual((rc_, out.strip()), (0, "progress 1 Already built"))
+        self.assertEqual(len(self.builds), 1)
+        # SDK novo (release nova): refaz a partir da cópia guardada
+        self.sdk = {"sdk_version": 2, "commit": "def"}
+        rc_, out = self.run_prepare(None)
+        self.assertEqual(rc_, 0)
+        self.assertEqual(self.builds[-1], os.path.join(self.d, "keep", "re5dx9.clean.exe"))

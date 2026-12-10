@@ -133,11 +133,11 @@ public final class GameStorage {
     }
 
     public static boolean isInstalled(File dir) {
-        return hasData(dir) && hasExe(dir);
+        return hasData(dir);      // o executável/código é conferido à parte (card "Código do jogo" e ao jogar)
     }
 
     public static boolean isInstalled(Context ctx, File dir) {
-        return hasData(dir) && (hasExe(dir) || hasCleanAsset(ctx));
+        return hasData(dir);
     }
 
     public static long sizeOf(File f) {

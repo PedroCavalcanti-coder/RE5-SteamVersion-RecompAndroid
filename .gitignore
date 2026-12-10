@@ -73,3 +73,8 @@ dist/
 
 # Arquivos de release (APK e RE5Builder zipado): vão para a página de Releases, nunca para o git
 /release/
+
+# Recomp Achievements: o SDK vendorizado entra (a regra sdk/ acima é para os SDKs gerados)
+!third_party/recomp-achievements/sdk/
+# cache de texturas convertido dos dados do jogo
+re5_texcache/

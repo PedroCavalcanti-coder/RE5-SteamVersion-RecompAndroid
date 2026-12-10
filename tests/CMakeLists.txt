@@ -150,6 +150,10 @@ add_test(NAME vk2_tbdr COMMAND test_vk2_tbdr)
 add_executable(test_vk2_layout unit/test_vk2_layout.c "${RE5_VK2_DIR}/vk2_layout.c")
 target_include_directories(test_vk2_layout PRIVATE "${RE5_VK_INC}")
 add_test(NAME vk2_layout COMMAND test_vk2_layout)
+# Modo de apresentação por RE5VK2_PRESENT (vsync desligado = MAILBOX no Android).
+add_executable(test_vk2_present_mode unit/test_vk2_present_mode.c)
+target_include_directories(test_vk2_present_mode PRIVATE "${RE5_VK_INC}")
+add_test(NAME vk2_present_mode COMMAND test_vk2_present_mode)
 # Tradutor SM3 -> SPIR-V. Com o spirv-val em RE5_SPIRV_VAL, cada SPIR-V passa pelo validador da Khronos.
 add_executable(test_vk2_dxso unit/test_vk2_dxso.c "${RE5_VK2_DIR}/vk2_dxso.c")
 add_test(NAME vk2_dxso COMMAND test_vk2_dxso)

@@ -161,7 +161,7 @@ add_library(re5_runtime STATIC
     src/win32/xinput1_3.c
     "${RE5_D3D9_METHODS}"
 )
-target_link_libraries(re5_runtime PUBLIC re5_cpu SDL2-static)
+target_link_libraries(re5_runtime PUBLIC re5_cpu SDL2-static rl_achievements)
 # d3d9.h: no Windows o do MinGW/SDK; fora dele o da DXVK native (que também
 # traz os tipos do Windows que ele usa). Privado: o código gerado não o vê.
 add_library(re5_d3d9_headers INTERFACE)

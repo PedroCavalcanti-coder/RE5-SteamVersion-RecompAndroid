@@ -1232,6 +1232,13 @@ void re5_user32_handle_event(const SDL_Event *e)
     case SDL_WINDOWEVENT:
         on_window_event(&ev.window, find_sdl(ev.window.windowID));
         break;
+    case SDL_DISPLAYEVENT:
+        /* Rotação da tela (no Android, sensorLandscape: paisagem <-> paisagem invertida). Só o registro:
+         * marca o instante no logcat para scripts/android_rotation_probe.py. */
+        if (ev.display.event == SDL_DISPLAYEVENT_ORIENTATION)
+            RE5_INFO("user32", "orientação da tela: %d (1 paisagem, 2 paisagem invertida, 3 retrato, 4 retrato invertido)",
+                     (int)ev.display.data1);
+        break;
     default:
         break;   /* SDL_QUIT: quem decide sair é o jogo (WM_CLOSE -> WM_DESTROY -> PostQuitMessage) */
     }

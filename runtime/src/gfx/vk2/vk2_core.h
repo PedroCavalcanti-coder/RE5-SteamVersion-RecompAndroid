@@ -263,6 +263,8 @@ struct vk_device {
         uint32_t idx;
         VkSemaphore wait;
         uint64_t ns;           /* tempo dentro do vkQueuePresentKHR na thread (RE5_FPS_LOG) */
+        uint32_t id;           /* presentID do VK_GOOGLE_display_timing (0 = sem medida) */
+        uint32_t subopt;       /* VK_SUBOPTIMAL_KHR devolvidos pelo present na thread (RE5_FPS_LOG) */
     } pq;
     D3DDEVICE_CREATION_PARAMETERS cp;
     D3DPRESENT_PARAMETERS pp;
@@ -471,6 +473,17 @@ struct vk_device {
         VkQueryPool pool;                     /* 2 timestamps por slot: começo e fim do envio */
         uint32_t valid_bits;
         float period;                         /* ns por tique do timestamp */
+        /* Apresentação (linha "apresentação por s"): VK_SUBOPTIMAL_KHR no acquire e no present (no Android
+         * a swapchain identidade em paisagem recebe um por quadro: o compositor gira a imagem), tempo da
+         * thread do jogo fora do Present (monta o quadro) e dentro dele, e o VK_GOOGLE_display_timing:
+         * quando cada quadro foi de fato para a tela e o período da tela. */
+        uint32_t subopt_acq, subopt_pres;
+        uint64_t game, in_present, last_exit;
+        int dt_on;
+        uint32_t dt_id;
+        uint64_t dt_last;                     /* actualPresentTime do último quadro lido */
+        PFN_vkGetRefreshCycleDurationGOOGLE dt_refresh;
+        PFN_vkGetPastPresentationTimingGOOGLE dt_past;
     } tm;
     /* RE5VK2_PASS_TIMING=1 (com RE5_FPS_LOG): timestamp antes de cada vkCmdBeginRenderPass e depois de
      * cada vkCmdEndRenderPass; lidos no fim do envio. Por segundo: GPU dentro dos passes, entre eles

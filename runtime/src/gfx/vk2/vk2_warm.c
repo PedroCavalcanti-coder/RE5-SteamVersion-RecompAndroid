@@ -17,7 +17,8 @@
  *                       apaga a pasta inteira);
  *   RE5VK2_CACHE_DIR    pasta dos arquivos (Android: cache do app).
  *
- * O manifesto só vale para a mesma GPU/driver e a mesma versão da chave (cabeçalho); senão recomeça.
+ * O manifesto só vale para a mesma GPU e a mesma versão da chave (cabeçalho); senão recomeça. Driver novo da mesma GPU
+ * mantém o manifesto (só o vk2.pcache depende do driver).
  * Primeira execução = aprende; da segunda em diante, compila tudo antes. Formato: cabeçalho + registros
  * [tipo u32][tamanho u32][carga]; um registro cortado no fim (processo morto) é descartado.
  */
@@ -307,11 +308,18 @@ void vk2_warm_start(vk_device *d)
         man_header h;
         memcpy(&h, buf, sizeof h);
         want.keysz = h.keysz;
-        if (h.magic == MAN_MAGIC && h.version == MAN_VERSION && !memcmp(&h.vendor, &want.vendor, sizeof h - offsetof(man_header, vendor)) &&
-            h.keysz == vk2_pipe_key_size())
+        /* Só a GPU (fabricante e modelo: os formatos da chave dependem dela) precisa bater. Driver novo (atualização
+         * do sistema, driver Adreno de terceiros) mantém o manifesto: o conteúdo é bytecode + declaração + estado, e quem
+         * depende da versão do driver é só o vk2.pcache, que o próprio driver confere. Antes o jogo voltava a aprender. */
+        if (h.magic == MAN_MAGIC && h.version == MAN_VERSION && h.vendor == want.vendor && h.device == want.device &&
+            h.keysz == vk2_pipe_key_size()) {
             keep = 1;
-        else
-            RE5_INFO(CH, "manifesto de shaders é de outra GPU/driver/versão: recomeçando");
+            if (h.driver != want.driver || memcmp(h.uuid, want.uuid, VK_UUID_SIZE))
+                RE5_INFO(CH, "manifesto de shaders de outro driver (0x%X -> 0x%X): mantido, os pipelines são recompilados",
+                         h.driver, want.driver);
+        } else {
+            RE5_INFO(CH, "manifesto de shaders é de outra GPU/versão: recomeçando");
+        }
     }
     want.keysz = (uint32_t)vk2_pipe_key_size();
 

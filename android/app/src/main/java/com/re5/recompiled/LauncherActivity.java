@@ -57,6 +57,7 @@ import java.util.Locale;
 public final class LauncherActivity extends Activity {
     private static final int REQUEST_ARCHIVE_PICK = 1001;
     private static final int REQUEST_CODE_PICK = 1005;     // zip do código gerado no PC (RE5Builder)
+    private static final int REQUEST_EXE_PICK = 1006;      // re5dx9.clean.exe para gerar o código aqui (BuildService)
     private static final int REQUEST_STORAGE_PERMISSION = 1002;
     private static final int REQUEST_NOTIFICATIONS = 1003;
 
@@ -76,7 +77,7 @@ public final class LauncherActivity extends Activity {
     private TextView rowState, rowSize, rowWhere, rowDevice, achievementsCount;
     private TextView summaryView;
     private View migrateCard, installCard, permCard, rarCleanCard, progressCard, filesActions, codeCard;
-    private TextView codeState;
+    private TextView codeState, progressCancel;
     private TextView migrateText, installRarButton, rarCleanText, progressTitle, progressDetail;
     private ProgressBar progressBar;
     private TextView progressPercent;
@@ -102,11 +103,13 @@ public final class LauncherActivity extends Activity {
         setContentView(buildScreen());
         refresh();
         watchExtraction();
+        watchBuild();
     }
 
     @Override
     protected void onPause() {
         main.removeCallbacks(extractPoll);   // tela fora de vista: sem timer; o serviço segue e o onResume religa
+        main.removeCallbacks(buildPoll);
         super.onPause();
     }
 
@@ -115,6 +118,7 @@ public final class LauncherActivity extends Activity {
         super.onResume();
         refresh();
         watchExtraction();
+        watchBuild();
         if (SaveSync.externalDir(this) != null) new Thread(() -> SaveSync.push(this), "re5-save-push").start();   // o jogo pode ter gravado
         String launchedAt = GameSession.consumeLaunch(this);
         if (launchedAt != null) reportLastRun(launchedAt);
@@ -141,7 +145,7 @@ public final class LauncherActivity extends Activity {
             int got = Achievements.unlockedCount(Achievements.unlocked(dir));
             achievementsCount.setText(got + "/" + Achievements.count() + " " + L.t("desbloqueadas"));
         }
-        rowState.setText(installed ? L.t("Instalados"): GameStorage.hasData(dir) ? L.t("Falta o código do jogo (re5dx9.clean.exe)") : L.t("Não instalados"));
+        rowState.setText(installed ? L.t("Instalados") : L.t("Não instalados"));
         rowState.setTextColor(installed ? GREEN : AMBER);
         rowWhere.setText(L.t("Pasta do app — apagada junto ao desinstalar"));
         rowDevice.setText(Build.MANUFACTURER.substring(0, 1).toUpperCase(Locale.ROOT) + Build.MANUFACTURER.substring(1)
@@ -229,6 +233,7 @@ public final class LauncherActivity extends Activity {
             progressDetail.setText("");
             progressPercent.setText("");
             progressBar.setIndeterminate(true);
+            progressCancel.setVisibility(BuildService.state.running ? View.VISIBLE : View.GONE);
         } else {
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         }
@@ -278,13 +283,15 @@ public final class LauncherActivity extends Activity {
         new Thread(() -> {   /* extração opcional do asset de teste + hash de 16 MB fora da thread de UI */
             SaveSync.pull(this);   // pasta externa de saves (se escolhida): traz o que for mais novo antes de jogar
             GameStorage.provisionCleanFromAssets(this, dir);
-            String err = GameStorage.checkCleanExe(dir);
+            String data = GameCheck.messageOrNull(dir);    // dados do jogo primeiro: a mensagem diz o que falta
+            String err = data != null ? data : GameStorage.checkCleanExe(dir);
             if (err == null) err = PackManager.prepare(this, dir);   // copia o libre5.so do pacote do PC para a área interna
             final String fErr = err;
+            final String fTitle = data != null ? L.t("Jogo incompleto") : L.t("Executável do jogo");
             main.post(() -> {
                 if (fErr == null) startGame(dir);
                 else new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                        .setTitle(L.t("Executável do jogo"))
+                        .setTitle(fTitle)
                         .setMessage(fErr)
                         .setPositiveButton(L.t("Fechar"), null)
                         .show();
@@ -436,6 +443,8 @@ public final class LauncherActivity extends Activity {
             }
             startExtraction(data.getData(), null);
         }
+        if (requestCode == REQUEST_EXE_PICK && resultCode == RESULT_OK && data != null && data.getData() != null)
+            startBuild(data.getData());
         if (requestCode == REQUEST_SETTINGS && resultCode == RESULT_OK && data != null
                 && data.getBooleanExtra(SettingsActivity.RESULT_OPEN_LAN, false)) {
             showLanDialog();
@@ -488,13 +497,24 @@ public final class LauncherActivity extends Activity {
         File target = GameStorage.gameDir(this);
         if (error != null) {
             alert(L.t("Erro na extração"), error + L.t("\n\nToque em extrair de novo: o que já foi extraído é aproveitado."));
-        } else if (GameStorage.isInstalled(target)) {
-            Toast.makeText(this, L.t("Jogo instalado."), Toast.LENGTH_LONG).show();
-            if (uri != null) offerDeleteArchive(uri);
         } else {
-            alert(L.t("Arquivo incompleto"), L.t("A extração terminou, mas não encontrei ")
-                    + GameStorage.DATA_DIR_NAME + "/ e " + GameStorage.EXE_NAME
-                    + L.t(" na pasta do jogo. O arquivo tem a pasta do jogo completa?"));
+            new Thread(() -> {   // conta os .arc e confere as pastas fora da thread de UI
+                GameCheck.Result r = GameCheck.check(target);
+                boolean codeOnly = !r.hasData && PackManager.read(target) != null;   // era o zip do código do PC
+                String problem = codeOnly ? null : GameCheck.messageOrNull(target);
+                main.post(() -> {
+                    if (codeOnly) {
+                        Toast.makeText(this, L.t("Jogo decompilado importado."), Toast.LENGTH_LONG).show();
+                        if (uri != null) offerDeleteArchive(uri);
+                    } else if (problem == null) {
+                        Toast.makeText(this, L.t("Jogo instalado."), Toast.LENGTH_LONG).show();
+                        if (uri != null) offerDeleteArchive(uri);
+                    } else {
+                        alert(r.hasData ? L.t("Jogo incompleto") : L.t("Arquivo sem os dados do jogo"), problem);
+                    }
+                    refresh();
+                });
+            }, "re5-game-check").start();
         }
     }
 
@@ -604,6 +624,83 @@ public final class LauncherActivity extends Activity {
                 .show();
     }
 
+    // ------------------------------------------------------------------ gerar o código no celular
+
+    /** Explica o que é o re5dx9.clean.exe e o que a geração custa, antes de pedir o arquivo. */
+    private void confirmBuild() {
+        if (ExtractService.state.running) {
+            Toast.makeText(this, L.t("Espere a extração terminar."), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String msg = L.t("O port roda a decompilação do executável limpo da sua cópia original: o app decompila o re5dx9.clean.exe aqui e compila o resultado para o celular. O re5dx9.clean.exe é o executável do Resident Evil 5 da Steam sem a proteção de cópia. O app não remove essa proteção e não indica como fazer isso.")
+                + "\n\n" + L.t("A geração leva tempo (pode passar de uma hora), usa uns 4 GB livres enquanto roda e esquenta o aparelho: deixe-o na tomada. Pode sair do app; o progresso fica na notificação.");
+        AlertDialog.Builder b = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(L.t("Decompilar o jogo no celular"))
+                .setMessage(msg)
+                .setPositiveButton(L.t("Escolher o re5dx9.clean.exe…"), (d, w) -> openExePicker())
+                .setNegativeButton(L.t("Cancelar"), null);
+        if (BuildService.hasPartial(this))
+            b.setNeutralButton(L.t("Continuar a anterior"), (d, w) -> startBuild(null));
+        b.show();
+    }
+
+    private void openExePicker() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        startActivityForResult(intent, REQUEST_EXE_PICK);
+    }
+
+    private void startBuild(Uri exe) {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFICATIONS);
+        if (!BuildService.start(this, exe)) {
+            String err = BuildService.state.error;
+            if (BuildService.state.running || err == null)
+                Toast.makeText(this, L.t("Já há um trabalho em andamento."), Toast.LENGTH_SHORT).show();
+            else
+                alert(L.t("Erro ao decompilar o jogo"), err);
+        }
+        watchBuild();
+    }
+
+    private final Runnable buildPoll = new Runnable() {
+        @Override
+        public void run() {
+            BuildService.State st = BuildService.state;
+            if (st.running) {
+                if (!busy) setBusy(true, st.title);
+                progressCancel.setVisibility(View.VISIBLE);
+                setIfChanged(progressTitle, st.step > 0
+                        ? st.title + "  (" + st.step + "/" + BuildProgress.STEPS.length + ")" : st.title);
+                if (st.permille > 0) {
+                    progressBar.setIndeterminate(false);
+                    progressBar.setProgress(st.permille);
+                    setIfChanged(progressPercent, (st.permille / 10) + "%");
+                }
+                long min = (android.os.SystemClock.elapsedRealtime() - st.startedAt) / 60000;
+                setIfChanged(progressDetail, st.detail + "\n" + min + " " + L.t("min decorridos"));
+                main.postDelayed(this, 1000);
+                return;
+            }
+            if (st.finished && !st.reported) {
+                st.reported = true;
+                setBusy(false, null);
+                if (st.error != null) alert(L.t("Erro ao decompilar o jogo"), st.error);
+                else Toast.makeText(LauncherActivity.this, L.t("Jogo decompilado pronto."), Toast.LENGTH_LONG).show();
+            } else if (busy && !ExtractService.state.running) {
+                setBusy(false, null);
+            }
+        }
+    };
+
+    private void watchBuild() {
+        main.removeCallbacks(buildPoll);
+        BuildService.State st = BuildService.state;
+        if (st.running || (st.finished && !st.reported)) main.post(buildPoll);
+    }
+
     private void alert(String title, String msg) {
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(title).setMessage(msg).setPositiveButton(L.t("OK"), null).show();
@@ -688,6 +785,12 @@ public final class LauncherActivity extends Activity {
         progressDetail = text("", 12, TEXT_DIM, false);
         progressDetail.setMaxLines(4);
         prog.addView(progressDetail);
+        progressCancel = button(L.t("Cancelar"), SURFACE_2, TEXT, v -> {
+            BuildService.cancel();
+            progressCancel.setText(L.t("Cancelando…"));
+        });
+        progressCancel.setVisibility(View.GONE);
+        prog.addView(progressCancel, buttonLp());
         prog.setVisibility(View.GONE);
 
         // Mover de /sdcard/re5
@@ -718,13 +821,17 @@ public final class LauncherActivity extends Activity {
         // Código do jogo (gerado no PC a partir do executável do jogador)
         LinearLayout code = card(body);
         codeCard = code;
-        code.addView(cardTitle(L.t("Código do jogo"), TEXT));
-        code.addView(text(L.t("O código do jogo é gerado no PC, do seu executável, com o RE5Builder. Escolha o .zip que ele ")
-                + L.t("gerou: o app o extrai na pasta do jogo. O jogo e os mods continuam sendo importados como antes."),
+        code.addView(cardTitle(L.t("Jogo decompilado"), TEXT));
+        boolean canBuild = BuilderTools.available(this);
+        code.addView(text(canBuild
+                ? L.t("O port não traz o jogo: ele roda a decompilação do executável limpo (re5dx9.clean.exe) da sua cópia, compilada para o celular. Decompile aqui no celular ou escolha o .zip gerado no PC pelo RE5Builder. Os arquivos do jogo e os mods continuam sendo importados como antes.")
+                : L.t("O port não traz o jogo: ele roda a decompilação do executável limpo (re5dx9.clean.exe) da sua cópia, compilada para o celular. Ela é feita no PC, com o RE5Builder. Escolha o .zip que ele ")
+                        + L.t("gerou: o app o extrai na pasta do jogo. O jogo e os mods continuam sendo importados como antes."),
                 13, TEXT_DIM, false));
         codeState = text("", 13, AMBER, false);
         code.addView(codeState);
-        code.addView(button(L.t("Escolher o zip do código…"), SURFACE_2, TEXT, v -> openCodePicker()), buttonLp());
+        if (canBuild) code.addView(button(L.t("Decompilar aqui no celular…"), RED, TEXT, v -> confirmBuild()), buttonLp());
+        code.addView(button(L.t("Escolher o zip do jogo decompilado…"), SURFACE_2, TEXT, v -> openCodePicker()), buttonLp());
 
         // Arquivos do jogo
         LinearLayout info = card(body);
@@ -876,12 +983,12 @@ public final class LauncherActivity extends Activity {
     private void updateSummary() {
         if (summaryView == null) return;
         android.content.SharedPreferences p = getSharedPreferences(ControlsOptions.PREFS, MODE_PRIVATE);
-        boolean vk2 = "vk2".equals(p.getString("gfx_renderer", ""));
+        boolean vk2 = !"dxvk".equals(p.getString("gfx_renderer", ""));
         String tm = p.getString("touch_mode", "");
         String ctl = "off".equals(tm) ? L.t("sem controles na tela") : L.t("controles na tela");
         boolean lan = p.getBoolean("lan_enabled", true);
         String net = !lan ? L.t("LAN desligada") : "LAN" + (p.getBoolean("lan_bluetooth", true) ? " + Bluetooth" : "");
-        summaryView.setText((vk2 ? "Vulkan (vk2)" : "DXVK") + " · " + ctl + " · " + net);
+        summaryView.setText((vk2 ? "Vulkan 1.1" : "DXVK") + " · " + ctl + " · " + net);
     }
 
     private static final int SURFACE_2 = 0xFF22252B;

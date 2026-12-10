@@ -80,6 +80,11 @@ public final class SettingsActivity extends Activity {
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
         prefs = getSharedPreferences(ControlsOptions.PREFS, MODE_PRIVATE);
+        // 2026-12-09: Vulkan 1.1 (vk2) virou o padrão ("" agora é ele; "dxvk" é a DXVK) e o vsync ficou com
+        // "Desligada" ("off": IMMEDIATE ou, no Android, MAILBOX). Valores antigos fora das listas viram os novos.
+        if ("vk2".equals(prefs.getString("gfx_renderer", ""))) prefs.edit().putString("gfx_renderer", "").apply();
+        String pm = prefs.getString("gfx_present", "");
+        if ("mailbox".equals(pm) || "immediate".equals(pm)) prefs.edit().putString("gfx_present", "off").apply();
         ini = new GameConfigIni(GameStorage.gameDir(this));
         tab = getIntent().getIntExtra(EXTRA_TAB, TAB_MENU);
         fromMenu = tab == TAB_MENU;   // veio da engrenagem: na vertical, voltar leva ao menu
@@ -263,18 +268,21 @@ public final class SettingsActivity extends Activity {
                 resVals, resVals, "DISPLAY", "Resolution", res);
         choicePref(L.t("Limite de FPS"), L.t("Segura o jogo num ritmo fixo: menos calor e bateria, quadro mais estável."),
                 new String[]{L.t("Sem limite"), L.t("30 FPS"), L.t("45 FPS"), L.t("60 FPS")}, new String[]{"", "30", "45", "60"}, "gfx_fps_cap");
-        choicePref(L.t("Sincronia vertical (vk2)"),
-                L.t("O jogo pede \"sem vsync\", mas se o driver do aparelho não oferece o modo imediato a tela cai em FIFO (vsync) e o FPS ")
-                        + L.t("prende na taxa da tela (60). Mailbox tenta passar disso; em alguns aparelhos (Mali) pode travar o quadro. Só vale no vk2."),
-                new String[]{L.t("Como o jogo pedir"), L.t("Ligada (FIFO)"), L.t("Mailbox"), L.t("Imediato")},
-                new String[]{"", "fifo", "mailbox", "immediate"}, "gfx_present");
-        choicePref(L.t("Quadros em voo (vk2)"), L.t("Mais quadros = mais FPS e mais atraso de entrada. Só vale no vk2."),
+        choicePref(L.t("Taxa da tela"),
+                L.t("Máxima (120 Hz onde houver): o quadro aparece assim que fica pronto, em vez de esperar o próximo 1/60 s, e o FPS pode passar de 60. Gasta um pouco mais de bateria. 60 Hz = como antes."),
+                new String[]{L.t("Máxima do aparelho"), "60 Hz", L.t("O sistema escolhe")}, new String[]{"", "60", "0"}, "gfx_refresh");
+        choicePref(L.t("Sincronia vertical (Vulkan 1.1)"),
+                L.t("Desligada: o quadro vai para a tela assim que fica pronto e o FPS pode passar da taxa da tela. No Android isso usa o modo Mailbox (o Android não tem o modo imediato); ")
+                        + L.t("se o quadro travar no seu aparelho, volte para 'Como o jogo pedir'. Ligada: o FPS prende na taxa da tela. Só vale no Vulkan 1.1."),
+                new String[]{L.t("Como o jogo pedir"), L.t("Ligada (FIFO)"), L.t("Desligada")},
+                new String[]{"", "fifo", "off"}, "gfx_present");
+        choicePref(L.t("Quadros em voo (Vulkan 1.1)"), L.t("Mais quadros = mais FPS e mais atraso de entrada. Só vale no Vulkan 1.1."),
                 new String[]{L.t("Padrão (2)"), "1", "2", "3"}, new String[]{"", "1", "2", "3"}, "gfx_latency");
-        choicePref(L.t("Renderizador"), L.t("DXVK é o padrão e o mais testado. Vulkan 1.1 nativo (vk2) é experimental: pode ficar mais leve ou mais pesado, só medindo."),
-                new String[]{L.t("DXVK (padrão)"), L.t("Vulkan 1.1 nativo (vk2, experimental)")}, new String[]{"", "vk2"}, "gfx_renderer");
-        choicePref(L.t("Compilar shaders (vk2)"), L.t("O vk2 grava os shaders que o jogo usa e, nas próximas vezes, os compila nas threads auxiliares durante o carregamento (menos engasgo). 'Antes de entrar' espera acabar no primeiro quadro. A primeira execução só aprende."),
+        choicePref(L.t("Renderizador"), L.t("Vulkan 1.1 é o padrão e o que mais dá FPS. DXVK fica como alternativa se algo desenhar errado no seu aparelho."),
+                new String[]{L.t("Vulkan 1.1 (padrão)"), L.t("DXVK")}, new String[]{"", "dxvk"}, "gfx_renderer");
+        choicePref(L.t("Compilar shaders (Vulkan 1.1)"), L.t("O Vulkan 1.1 grava os shaders que o jogo usa e, nas próximas vezes, os compila nas threads auxiliares durante o carregamento (menos engasgo). 'Antes de entrar' espera acabar no primeiro quadro. A primeira execução só aprende."),
                 new String[]{L.t("Em segundo plano"), L.t("Antes de entrar no jogo"), L.t("Desligado")}, new String[]{"", "wait", "0"}, "gfx_precompile");
-        action(L.t("Apagar caches de shaders e texturas"), L.t("Apaga o cache de shaders/pipelines (DXVK e vk2), a lista de pré-compilação e o cache de texturas ETC2. Não toca no jogo nem nos saves. O próximo arranque recompila e demora mais."),
+        action(L.t("Apagar caches de shaders e texturas"), L.t("Apaga o cache de shaders/pipelines (Vulkan 1.1 e DXVK), a lista de pré-compilação e o cache de texturas ETC2. Não toca no jogo nem nos saves. O próximo arranque recompila e demora mais."),
                 this::confirmClearCaches);
         disabledRow(L.t("OpenGL ES 3.x (RE5_GFX=gl)"),
                 L.t("Sem tradutor Direct3D 9 para GLES integrado. Para testar, informe RE5_D3D9_LIB em Avançado → re5_env.txt."));
@@ -298,17 +306,17 @@ public final class SettingsActivity extends Activity {
     private void buildFsr() {
         section(L.t("FSR 1.0 (AMD FidelityFX)"));
         note(L.t("O jogo desenha numa resolução menor e o FSR reescala para a tela: mais FPS com a imagem nítida. ")
-                + L.t("Só funciona no Vulkan 1.1 nativo (vk2): ao ligar, o renderizador muda para ele."));
+                + L.t("Só funciona no Vulkan 1.1: ao ligar, o renderizador muda para ele."));
         LinearLayout c = card(L.t("Usar FSR 1.0"), L.t("EASU (reescala) e RCAS (nitidez) no lugar do esticamento comum."));
         Switch sw = new Switch(this);
         sw.setChecked(prefs.getBoolean("fsr_enabled", false));
         sw.setOnCheckedChangeListener((b, on) -> {
             SharedPreferences.Editor e = prefs.edit().putBoolean("fsr_enabled", on);
-            boolean switched = on && !"vk2".equals(prefs.getString("gfx_renderer", ""));
-            if (switched) e.putString("gfx_renderer", "vk2");
+            boolean switched = on && "dxvk".equals(prefs.getString("gfx_renderer", ""));
+            if (switched) e.putString("gfx_renderer", "");
             e.apply();
             if (switched) {
-                Toast.makeText(this, L.t("Renderizador: Vulkan 1.1 nativo (vk2), que o FSR usa."), Toast.LENGTH_LONG).show();
+                Toast.makeText(this, L.t("Renderizador: Vulkan 1.1, que o FSR usa."), Toast.LENGTH_LONG).show();
                 showTab(tab);
             }
         });
@@ -346,7 +354,7 @@ public final class SettingsActivity extends Activity {
         String tm = prefs.getString("touch_mode", "");
         if (tm.isEmpty()) tm = "java";   // padrão: controles na tela (os do app); o nativo é experimental
         choice(L.t("Tipo de controle na tela"), L.t("Na tela: botões do app por cima do jogo (o padrão; funciona em qualquer renderizador). ")
-                        + L.t("Nativo (experimental): desenhado dentro do jogo, sem camada do Android (só na DXVK; no vk2 vale o da tela). ")
+                        + L.t("Nativo (experimental): desenhado dentro do jogo, sem camada do Android (só na DXVK; no Vulkan 1.1 vale o da tela). ")
                         + L.t("Nenhum: sem botões na tela, para quem joga com controle físico ou teclado."),
                 new String[]{L.t("Na tela (padrão)"), L.t("Nativo (experimental)"), L.t("Nenhum (só controle físico)")},
                 new String[]{"java", "native", "off"}, tm, v -> prefs.edit().putString("touch_mode", v).apply());
@@ -905,7 +913,7 @@ public final class SettingsActivity extends Activity {
         if (blocked) curLabel = curLabel + L.t(" (desativado)");
 
         LinearLayout c = card(L.t("Driver Vulkan customizado"),
-                L.t("Driver de GPU num .zip do AdrenoTools que você escolhe (Turnip/Qualcomm para Adreno, ou um driver para Mali). Vale no DXVK e no Vulkan 1.1 nativo; a troca vale na próxima vez que abrir o jogo."));
+                L.t("Driver de GPU num .zip do AdrenoTools que você escolhe (Turnip/Qualcomm para Adreno, ou um driver para Mali). Vale no Vulkan 1.1 e no DXVK; a troca vale na próxima vez que abrir o jogo."));
         TextView v = text(curLabel + "  ›", 13, TEXT_DIM, false);
         v.setMaxWidth(dp(150));
         v.setGravity(Gravity.END);

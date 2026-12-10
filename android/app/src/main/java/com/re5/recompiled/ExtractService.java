@@ -49,7 +49,7 @@ public class ExtractService extends Service {
     private volatile boolean bytesInPhase;   // a fase informa bytes (senão cai na porcentagem do onProgress)
 
     public static boolean start(Context ctx, Uri uri, String directPath) {
-        if (state.running) return false;
+        if (state.running || BuildService.state.running) return false;   // um trabalho pesado por vez
         state.running = true;
         state.finished = false;
         state.reported = false;

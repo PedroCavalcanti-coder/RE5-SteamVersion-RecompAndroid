@@ -56,6 +56,39 @@ static int ref_etc_rgb(const uint8_t *b, uint8_t out[16][3])
     return 1;
 }
 
+/* ETC2 RGB8_PUNCHTHROUGH_ALPHA1 (modo diferencial, opaque=0 ou 1). */
+static int ref_etc_rgb8a1(const uint8_t *b, uint8_t out[16][4])
+{
+    static const int tab[8][2] = {{2, 8}, {5, 17}, {9, 29}, {13, 42}, {18, 60}, {24, 80}, {33, 106}, {47, 183}};
+    int opq = (b[3] >> 1) & 1, flip = b[3] & 1;
+    int base[2][3];
+    for (int c = 0; c < 3; c++) {
+        int v = b[c] >> 3, d = b[c] & 7;
+        if (d >= 4) d -= 8;
+        int v1 = v + d;
+        if (v1 < 0 || v1 > 31) return 0; /* teria caído em T/H/Planar */
+        base[0][c] = (v << 3) | (v >> 2);
+        base[1][c] = (v1 << 3) | (v1 >> 2);
+    }
+    int t[2] = {b[3] >> 5, (b[3] >> 2) & 7};
+    unsigned msb = ((unsigned)b[4] << 8) | b[5], lsb = ((unsigned)b[6] << 8) | b[7];
+    for (int x = 0; x < 4; x++)
+        for (int y = 0; y < 4; y++) {
+            int i = x * 4 + y, sub = flip ? (y >= 2) : (x >= 2);
+            int sel = (int)(((msb >> i) & 1) << 1 | ((lsb >> i) & 1));
+            if (!opq && sel == 2) {
+                out[y * 4 + x][0] = out[y * 4 + x][1] = out[y * 4 + x][2] = out[y * 4 + x][3] = 0;
+                continue;
+            }
+            int a = tab[t[sub]][0], bb = tab[t[sub]][1];
+            int mod = opq ? (sel == 0 ? a : sel == 1 ? bb : sel == 2 ? -a : -bb)
+                          : (sel == 0 ? 0 : sel == 1 ? bb : -bb);
+            for (int c = 0; c < 3; c++) out[y * 4 + x][c] = (uint8_t)clamp255(base[sub][c] + mod);
+            out[y * 4 + x][3] = 255;
+        }
+    return 1;
+}
+
 /* EAC de 8 bits (alpha do ETC2 RGBA8). out[y*4+x]. */
 static void ref_eac(const uint8_t *b, uint8_t out[16])
 {
@@ -281,6 +314,37 @@ int main(void)
         CHECK_EQ_U32(re5_tex_cache_load(hash, sizeof back, back), 1);
         CHECK(memcmp(conv, back, sizeof conv) == 0);
         CHECK_EQ_U32(re5_tex_cache_load(hash, sizeof back - 8, back), 0); /* tamanho diferente: recusa */
+    }
+
+    /* 8. DXT1 -> ETC2 RGB8A1 (4 bpp, punchthrough alpha 1-bit e opaco) */
+    {
+        double err = 0;
+        int n = 0, ok = 1, alpha_bad = 0;
+        for (int k = 0; k < 4000; k++) {
+            uint8_t dxt[8], etc[8], out[16][4], ref[16][4];
+            rand_color_block(dxt, k & 1);
+            re5_dxt1_to_etc2_rgb8a1_block(dxt, etc);
+            ok &= ref_etc_rgb8a1(etc, out);
+            ref_dxt(1, dxt, ref);
+            for (int p = 0; p < 16; p++) {
+                if (out[p][3] != ref[p][3]) alpha_bad++;
+                if (ref[p][3])
+                    for (int c = 0; c < 3; c++, n++) err += abs((int)out[p][c] - (int)ref[p][c]);
+            }
+        }
+        CHECK(ok);
+        CHECK_EQ_U32(alpha_bad, 0);
+        printf("DXT1 -> ETC2 RGB8A1 (4 bpp): erro médio de cor %.2f\n", err / n);
+        CHECK(err / n < 12.0);
+        /* Superfície modo 11 (ETC2_R8G8B8A1) com passo de 8 bytes/bloco */
+        uint8_t src[4 * 8], dst[4 * 8];
+        for (int i = 0; i < 4; i++) rand_color_block(src + i * 8, 1);
+        re5_dxt_to_etc2_surface(11, 8, 8, src, 16, dst, 16);
+        for (int i = 0; i < 4; i++) {
+            uint8_t want[8];
+            re5_dxt1_to_etc2_rgb8a1_block(src + i * 8, want);
+            CHECK(memcmp(dst + i * 8, want, 8) == 0);
+        }
     }
 
     CHECK_DONE();

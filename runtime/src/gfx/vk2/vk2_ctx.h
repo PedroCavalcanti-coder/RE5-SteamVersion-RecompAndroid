@@ -60,6 +60,7 @@ typedef struct {
     uint32_t api_version;        /* min(instância, device) */
     VkPhysicalDeviceFeatures features;   /* os que ligaram */
     int image_format_list;       /* VkImageFormatListCreateInfo válido (1.2 ou VK_KHR_image_format_list) */
+    int display_timing;          /* VK_GOOGLE_display_timing ligada (só com RE5_FPS_LOG, se o driver tiver) */
 } vk2_device;
 
 /* RE5VK2_GPU=<índice> escolhe a GPU na lista (log mostra todas); sem ele: discreta, depois integrada.

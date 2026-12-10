@@ -37,6 +37,7 @@
 
 #include "re5/runtime.h"
 #include "re5/steam_lan.h"
+#include "rl_achievements.h"
 
 #define APP_ID       21690u
 #define VT_SIZE      80u
@@ -202,6 +203,7 @@ static void call_method(uint32_t obj, uint32_t slot, int argc, const uint32_t *a
 static void s_RunCallbacks(CPU *c)
 {
     (void)c;
+    rl_ach_frame();   /* mensagens do RecompLauncher (lista, quiet); barato sem lista de memória */
     steam_lan_poll();
     re5_lan_event evt;
     while (steam_lan_pop_event(&evt)) {
@@ -614,6 +616,7 @@ static int g_stats_loaded;
 #define STATS_FILE REMOTE_DIR "\\conquistas.txt"
 
 static void mkdir_p(const char *path);
+static void rl_start(void);
 
 static stat_entry *stat_find(const char *name, int create)
 {
@@ -662,6 +665,7 @@ static void stats_load(void)
     uint32_t na = 0;
     for (uint32_t i = 0; i < g_nstats; i++) na += g_stats[i].achievement != 0;
     RE5_INFO("steam_api", "conquistas: %u desbloqueadas, %u estatísticas (%s)", na, g_nstats, path);
+    rl_start();
 }
 
 /* Grava num .tmp e troca: o jogo pode ser fechado a qualquer momento. 0 = ok. */
@@ -707,6 +711,25 @@ static void ach_table_load(void)
             re5_fatal("steam_api", "tabela de conquistas: entrada %u (0x%08X) não é um nome ACH_", i, p);
         g_ach_names[i - 1] = s;
     }
+}
+
+/* ---- Recomp Achievements (RecompLauncher) ----
+ * Lista de eventos no site do RecompLauncher (docs/recomplauncher_conquistas.json): cada conquista é o evento com o
+ * nome de API do jogo (ACH_...). Aberto pelo RecompLauncher (RL_SESSION no intent, que o LauncherActivity repassa ao
+ * GameActivity; no PC no ambiente), a biblioteca conecta ao launcher; fora dele toda chamada é nula. As já
+ * desbloqueadas antes desta sessão vão como "earlier" (o launcher as guarda, sem contar como Ranked). */
+#define RL_RECOMP_ID "re5-steamversion-recompandroid"
+
+static void rl_start(void)
+{
+    static int started;
+    if (started) return;
+    started = 1;
+    rl_ach_set_info(RL_RECOMP_ID, "0.3");
+    int on = rl_ach_init("", NULL, NULL);
+    RE5_INFO("steam_api", "Recomp Achievements: %s", on ? "conectado ao RecompLauncher" : "sem RecompLauncher (nada a enviar)");
+    for (uint32_t i = 0; i < g_nstats; i++)
+        if (g_stats[i].achievement) rl_ach_event_earlier(g_stats[i].name);
 }
 
 /* Conquistas desbloqueadas desde o último StoreStats: o aviso sai quando o jogo grava, como na Steam. */
@@ -792,6 +815,7 @@ static void s_SetAchievement(CPU *c)
         RE5_INFO("steam_api", "conquista desbloqueada: %s", s->name);
         s->achievement = 1;
         s->unlock_time = (uint32_t)time(NULL);
+        rl_ach_event(s->name);
         if (g_nach_new < sizeof g_ach_new / sizeof g_ach_new[0])
             snprintf(g_ach_new[g_nach_new++], sizeof g_ach_new[0], "%s", s->name);
     }
@@ -824,7 +848,9 @@ static void s_StoreStats(CPU *c)
     if (!ok) RE5_ERROR("steam_api", "StoreStats: não consegui gravar %s", STATS_FILE);
     uint32_t d[4] = {(uint32_t)game_id(), 0, ok ? 1u : 2u, 0};
     post_callback(1102, d, sizeof d, 0);
-    for (uint32_t i = 0; i < g_nach_new; i++) ach_notify(g_ach_new[i]);
+    /* o RecompLauncher mostra o aviso dele quando pede (quiet): o nosso não aparece em dobro */
+    if (!rl_ach_quiet_toasts())
+        for (uint32_t i = 0; i < g_nach_new; i++) ach_notify(g_ach_new[i]);
     g_nach_new = 0;
     ret_bool(c, ok);
 }

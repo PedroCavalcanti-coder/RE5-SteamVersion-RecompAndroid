@@ -94,6 +94,12 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- Geração do código do jogo no celular: horas de trabalho, segue com o app fora da tela (BuildService). -->
+        <service
+            android:name=".BuildService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
         <!-- Mostra a pasta do jogo (Android/data/.../files/game) no app Arquivos. -->
         <provider
             android:name=".GameFilesProvider"

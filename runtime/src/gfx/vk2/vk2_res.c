@@ -384,8 +384,11 @@ int vk2_image_create(vk_device *d, vk_image *im, VkImageType type, const vk_form
         /* D24S8 não existe na AMD: D32F+S8, como a DXVK */
         if (vf == VK_FORMAT_D24_UNORM_S8_UINT && format_ok(d, VK_FORMAT_D32_SFLOAT_S8_UINT, need)) {
             vf = VK_FORMAT_D32_SFLOAT_S8_UINT;
+        } else if (vf == VK_FORMAT_BC1_RGBA_UNORM_BLOCK && format_ok(d, VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK, need)) {
+            /* Mali / mobile sem BC: ETC2 RGB8A1 tem os mesmos 4 bpp (8 bytes/bloco) do DXT1 e preserva o alpha 1-bit */
+            vf = VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK;
         } else if (vf == VK_FORMAT_BC1_RGBA_UNORM_BLOCK && format_ok(d, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, need)) {
-            /* Mali / mobile sem BC: transcodificação direta para ETC2 RGBA8 EAC (preserva o alpha 1-bit de folhas/cabelos) */
+            /* Fallback 8 bpp se RGB8A1 não estiver disponível */
             vf = VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK;
         } else if (vf == VK_FORMAT_BC1_RGBA_UNORM_BLOCK && format_ok(d, VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, need)) {
             /* Fallback para GPUs mobile que só tenham ETC2 RGB8 */
@@ -595,9 +598,18 @@ static int upload_cb_on(void)
 static int etc2_target(const vk_image *im)
 {
     const vk_format *f = im->fmt;
-    return (im->vkf == VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK || im->vkf == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK) &&
+    return (im->vkf == VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK ||
+            im->vkf == VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK ||
+            im->vkf == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK) &&
            (f->d3d == D3DFMT_DXT1 || f->d3d == D3DFMT_DXT2 || f->d3d == D3DFMT_DXT3 || f->d3d == D3DFMT_DXT4 ||
             f->d3d == D3DFMT_DXT5);
+}
+
+static int etc2_encode_mode(const vk_image *im)
+{
+    if (im->vkf == VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK) return 11;
+    const vk_format *f = im->fmt;
+    return (f->d3d == D3DFMT_DXT1) ? 1 : (f->d3d == D3DFMT_DXT2 || f->d3d == D3DFMT_DXT3) ? 3 : 5;
 }
 
 static uint8_t *etc2_encode(const vk_image *im, uint32_t level, uint32_t w, uint32_t h, uint32_t depth,
@@ -608,7 +620,7 @@ static uint8_t *etc2_encode(const vk_image *im, uint32_t level, uint32_t w, uint
     uint32_t row = (w + f->bw - 1) / f->bw * bb, rows = (h + f->bh - 1) / f->bh;
     uint8_t *out = malloc((size_t)row * rows * depth);
     if (!out) re5_fatal("vk2", "sem memória");
-    int mode = (f->d3d == D3DFMT_DXT1) ? 1 : (f->d3d == D3DFMT_DXT2 || f->d3d == D3DFMT_DXT3) ? 3 : 5;
+    int mode = etc2_encode_mode(im);
     for (uint32_t s = 0; s < depth; s++) {
         uint8_t *dst_slice = out + (size_t)s * rows * row;
         const uint8_t *src_slice = data + (size_t)s * slice;
@@ -630,6 +642,7 @@ static void upload(vk_device *d, vk_image *im, uint32_t layer, uint32_t level, u
     const vk_format *f = im->fmt;
     uint32_t bw = f->bw, bh = f->bh;
     int is_etc2_target = (im->vkf == VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK ||
+                          im->vkf == VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK ||
                           im->vkf == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK);
     int is_dxt_source = (f->d3d == D3DFMT_DXT1 || f->d3d == D3DFMT_DXT2 || f->d3d == D3DFMT_DXT3 ||
                          f->d3d == D3DFMT_DXT4 || f->d3d == D3DFMT_DXT5);
@@ -651,7 +664,7 @@ static void upload(vk_device *d, vk_image *im, uint32_t layer, uint32_t level, u
     if (is_etc2_target && is_dxt_source && pre) {
         memcpy(p, pre, (size_t)row * rows * depth);
     } else if (is_etc2_target && is_dxt_source) {
-        int mode = (f->d3d == D3DFMT_DXT1) ? 1 : (f->d3d == D3DFMT_DXT2 || f->d3d == D3DFMT_DXT3) ? 3 : 5;
+        int mode = etc2_encode_mode(im);
         for (uint32_t s = 0; s < depth; s++) {
             uint8_t *dst_slice = p + (size_t)s * rows * row;
             const uint8_t *src_slice = data + (size_t)s * slice;

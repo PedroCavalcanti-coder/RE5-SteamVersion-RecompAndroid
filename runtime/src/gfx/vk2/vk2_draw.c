@@ -2557,8 +2557,15 @@ static void prepare(vk_device *d, D3DPRIMITIVETYPE pt)
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
         d->bound_pipe = pipe;
         /* Religa os vertex buffers a cada troca de pipeline: a Mali r38 perdia o binding >0 (cabecas com 2
-         * streams). RE5VK2_REBIND_VB=0 volta ao cache. */
-        { static int rb = -1; if (rb < 0) { const char *e = getenv("RE5VK2_REBIND_VB"); rb = !(e && *e == '0'); } if (rb) d->vb_valid = 0; }
+         * streams). Só na ARM (vendorID 0x13B5): nas outras (Adreno) é trabalho de driver à toa por troca de pipeline.
+         * RE5VK2_REBIND_VB=0 desliga, =1 liga em qualquer GPU. */
+        static int rb = -1;
+        if (rb < 0) {
+            const char *e = getenv("RE5VK2_REBIND_VB");
+            rb = e && (*e == '0' || *e == '1') ? *e == '1' : d->props.vendorID == 0x13B5u;
+            RE5_INFO("vk2", "religar vertex buffers a cada pipeline (bug da Mali r38): %s (RE5VK2_REBIND_VB=0|1)", rb ? "sim" : "não");
+        }
+        if (rb) d->vb_valid = 0;
     }
     set_dynamic(d, pt);
 

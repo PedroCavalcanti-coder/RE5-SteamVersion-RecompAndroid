@@ -1,0 +1,80 @@
+# Builds and tests the library on every change, and on a version tag (v1.2.0) puts ready-made
+# downloads on the release: Windows, Linux, macOS and Android.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x64, os: windows-latest, args: '-A x64' }
+          - { name: linux-x64, os: ubuntu-latest, args: '' }
+          - { name: macos-universal, os: macos-latest, args: '"-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"' }
+          - { name: android-arm64-v8a, os: ubuntu-latest, android: true }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        shell: bash
+        run: |
+          if [ "${{ matrix.android }}" = "true" ]; then
+            cmake -S sdk -B build -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24
+          else
+            cmake -S sdk -B build -DCMAKE_BUILD_TYPE=Release -DRL_ACH_TESTS=ON -DRL_ACH_SAMPLES=ON -DRL_ACH_RETROACHIEVEMENTS=ON ${{ matrix.args }}
+          fi
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Test
+        if: ${{ !matrix.android }}
+        shell: bash
+        run: |
+          bin=build; [ -d build/Release ] && bin=build/Release
+          ./$bin/test_rules
+          ./$bin/test_ra
+          if [ -x ./$bin/test_reconnect_win.exe ]; then ./$bin/test_reconnect_win.exe; fi
+          if [ "$RUNNER_OS" != "Windows" ]; then
+            python3 sdk/tests/fake_launcher.py ./$bin/test_channel
+            python3 sdk/tests/fake_launcher.py ./$bin/test_channel --tcp
+            for t in test_testmode; do [ -x ./$bin/$t ] && ./$bin/$t; done
+            if [ -x ./$bin/test_reconnect ]; then python3 sdk/tests/fake_launcher_reconnect.py ./$bin/test_reconnect; fi
+          fi
+      - name: Package
+        shell: bash
+        run: |
+          cmake --install build --config Release --prefix pkg/rl-achievements
+          cp -r samples examples pkg/rl-achievements/
+          cd pkg && cmake -E tar cf ../rl-achievements-${{ matrix.name }}.zip --format=zip rl-achievements
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rl-achievements-${{ matrix.name }}
+          path: rl-achievements-${{ matrix.name }}.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Put the downloads on the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes "Ready-made library for Windows, Linux, macOS and Android. Unzip, add include/ to your include path and link lib/."
+          gh release upload "$GITHUB_REF_NAME" out/*.zip -R "$GITHUB_REPOSITORY" --clobber

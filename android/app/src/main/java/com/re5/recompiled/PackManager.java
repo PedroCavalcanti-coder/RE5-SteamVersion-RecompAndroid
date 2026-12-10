@@ -94,8 +94,8 @@ public final class PackManager {
             return L.t("O pacote foi feito por uma versão do launcher de PC que este app não entende (formato ")
                     + p.format + L.t("). Gere o pacote de novo com a versão atual.");
         if (p.abi != ABI)
-            return L.t("O código do jogo foi gerado para outra versão do app (ABI ") + p.abi + L.t(", este app usa ")
-                    + ABI + L.t("). Gere o zip de novo no RE5Builder da versão atual e escolha-o em \"Código do jogo\".");
+            return L.t("O jogo decompilado foi gerado para outra versão do app (ABI ") + p.abi + L.t(", este app usa ")
+                    + ABI + L.t("). Gere o zip de novo no RE5Builder da versão atual e escolha-o em \"Jogo decompilado\".");
         if (!"android-arm64".equals(p.target))
             return L.t("O pacote não é para Android ARM64: ") + p.target;
         File exe = new File(gameDir, p.exeName);
@@ -105,10 +105,10 @@ public final class PackManager {
         if (!p.exeSha256.equalsIgnoreCase(h))
             return L.t("O executável da pasta do jogo não é o mesmo a partir do qual o pacote foi gerado.")
                     + "\n\nSHA-256: " + h + "\n" + L.t("do pacote: ") + p.exeSha256
-                    + "\n\n" + L.t("O código do jogo só funciona com o executável de que foi traduzido. Gere o pacote de novo.");
+                    + "\n\n" + L.t("O jogo decompilado só funciona com o executável de que foi decompilado. Decompile de novo.");
         File lib = new File(gameDir, p.libPath);
         if (!lib.isFile() || (p.libSize >= 0 && lib.length() != p.libSize))
-            return L.t("O código traduzido do jogo (libre5.so) está faltando ou incompleto. Extraia o pacote de novo.");
+            return L.t("O jogo decompilado (libre5.so) está faltando ou incompleto. Extraia o pacote de novo.");
         return null;
     }
 
@@ -145,7 +145,7 @@ public final class PackManager {
             while ((r = in.read(buf)) != -1) out.write(buf, 0, r);
         } catch (IOException e) {
             tmp.delete();
-            return L.t("Não foi possível copiar o código do jogo: ") + e.getMessage();
+            return L.t("Não foi possível copiar o jogo decompilado: ") + e.getMessage();
         }
         if (!tmp.renameTo(dst)) {
             tmp.delete();
@@ -183,7 +183,7 @@ public final class PackManager {
         Pack p = read(gameDir);
         if (p == null) {
             ok[0] = false;
-            return L.t("Ainda não importado. Gere o código no PC com o RE5Builder e escolha o zip aqui.");
+            return L.t("Ainda não há jogo decompilado. Decompile aqui no celular ou no PC com o RE5Builder.");
         }
         String err = check(gameDir, p);
         ok[0] = err == null;

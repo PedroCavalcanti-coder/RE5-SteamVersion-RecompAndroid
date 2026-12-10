@@ -33,7 +33,7 @@ extern "C" {
 #endif
 
 #define RE5_TEX_CACHE_MAGIC 0x32435445u /* "ETC2" little-endian */
-#define RE5_TEX_CACHE_VERSION 5u /* 5: hash por palavras (o de bytes era ~10x mais lento); 4: sinal do ETC2 e EAC refeitos */
+#define RE5_TEX_CACHE_VERSION 6u /* 6: DXT1 -> ETC2 RGB8A1 (4 bpp); 5: hash por palavras (o de bytes era ~10x mais lento) */
 
 typedef struct {
     uint32_t magic;

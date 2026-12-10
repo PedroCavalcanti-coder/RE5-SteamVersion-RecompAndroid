@@ -25,6 +25,8 @@ set(SDL_STATIC ON CACHE BOOL "" FORCE)
 set(SDL_SHARED OFF CACHE BOOL "" FORCE)
 set(SDL_TEST OFF CACHE BOOL "" FORCE)
 add_subdirectory(third_party/SDL2 EXCLUDE_FROM_ALL)
+# Recomp Achievements (RecompLauncher): conquistas do jogo no launcher. Sem RL_SESSION toda chamada é nula.
+add_subdirectory(third_party/recomp-achievements/sdk EXCLUDE_FROM_ALL)
 
 if(ANDROID AND CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
     add_subdirectory(third_party/libadrenotools EXCLUDE_FROM_ALL)

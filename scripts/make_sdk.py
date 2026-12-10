@@ -139,6 +139,27 @@ def copy_ndk_subset(tc, out):
     return ver
 
 
+def build_is_current(ninja_dry_run_output):
+    """A saída de `cmake --build <dir> -- -n` (simulação do Ninja) diz que não há nada a refazer?"""
+    return "no work to do" in ninja_dry_run_output
+
+
+def check_build_current(bd):
+    """O SDK copia as bibliotecas do build sem recompilar. Em 12/2026 o SDK do RE5Builder (e o da release 0.2)
+    saiu com o runtime de 26/11 porque o build não foi refeito antes: faltavam as correções de dias (o fim de
+    capítulo abortava no ISteamUserStats011::#15). Agora: build atrasado em relação ao código = recusa."""
+    r = subprocess.run(["cmake", "--build", bd, "--", "-n"], capture_output=True, text=True, errors="replace")
+    if r.returncode != 0 or not build_is_current(r.stdout + r.stderr):
+        pend = [ln for ln in r.stdout.splitlines() if ln.startswith("[")]
+        sys.exit(f"[!] o build {bd} está atrasado em relação ao código ({len(pend)} passos por refazer, ex.: "
+                 f"{pend[0] if pend else r.stderr.strip()[:200]}). Rode `cmake --build {bd}` antes, ou use --allow-stale.")
+
+
+def git_commit():
+    r = subprocess.run(["git", "-C", rc.REPO, "describe", "--always", "--dirty"], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--target", required=True, choices=["android-arm64", "windows-x64"])
@@ -147,8 +168,13 @@ def main():
     ap.add_argument("--toolchain", help="raiz do toolchain LLVM a incluir (NDK prebuilt/windows-x86_64)")
     ap.add_argument("--dxvk-dir", default=os.path.join(rc.REPO, "build", "dxvk"))
     ap.add_argument("--seeds", default=os.path.join(rc.REPO, "config", "catalog_seeds.txt"))
+    ap.add_argument("--exe", default=os.path.join(rc.REPO, "bin_input", "re5dx9.clean.exe"),
+                    help="executável de referência: só os hashes por página do código vão para o SDK")
+    ap.add_argument("--allow-stale", action="store_true", help="aceita build atrasado em relação ao código (não use em release)")
     a = ap.parse_args()
     bd = os.path.abspath(a.build_dir)
+    if not a.allow_stale:
+        check_build_current(bd)
     android = a.target.startswith("android")
     output = "libre5.so" if android else "re5.exe"
 
@@ -215,7 +241,7 @@ def main():
 
     meta = {"sdk_version": SDK_VERSION, "target": a.target, "cc": os.path.basename(cc),
             "cc_flags": cflags, "include": inc_rel, "link": tpl, "output": output,
-            "runtime_dlls": [], "dxvk": []}
+            "runtime_dlls": [], "dxvk": [], "commit": git_commit()}
 
     if a.toolchain:
         ver = copy_ndk_subset(a.toolchain, a.out)
@@ -236,6 +262,11 @@ def main():
     if os.path.isfile(a.seeds):
         shutil.copy2(a.seeds, os.path.join(a.out, "catalog_seeds.txt"))
         meta["catalog_seeds"] = "catalog_seeds.txt"
+    if os.path.isfile(a.exe):
+        import code_identity
+        with open(os.path.join(a.out, "code_pages.json"), "w", encoding="utf-8") as f:
+            json.dump(code_identity.page_hashes(a.exe), f)
+        meta["code_pages"] = "code_pages.json"
 
     with open(os.path.join(a.out, "sdk.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)

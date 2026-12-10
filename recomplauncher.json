@@ -7,7 +7,7 @@
     {
       "id": "game",
       "label": "Your re5dx9.clean.exe: the unprotected executable of your own copy of Resident Evil 5: Gold Edition (Steam build of 2023-02-13), or the folder that has it.",
-      "help": "RE5Builder turns it into RE5-codigo.zip, the game code for the Android app. This project does not provide this file.",
+      "help": "RE5Builder turns it into RE5-jogo-decompilado.zip, the decompiled game for the Android app. This project does not provide this file.",
       "formats": [
         { "type": "file", "extensions": ["exe"] },
         { "type": "folder" }
@@ -25,7 +25,7 @@
     {
       "id": "output",
       "label": "Open the generated code folder",
-      "help": "RE5-codigo.zip appears here when RE5Builder finishes: copy it to your phone and pick it in the app's \"Código do jogo\" card.",
+      "help": "RE5-jogo-decompilado.zip appears here when RE5Builder finishes: copy it to your phone and pick it in the app's \"Jogo decompilado\" card.",
       "open": "output"
     }
   ]

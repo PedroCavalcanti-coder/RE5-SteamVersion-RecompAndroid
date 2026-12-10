@@ -1306,3 +1306,71 @@ Seguindo `docs/ADD-SUPPORT.md` do elripalda/RecompLauncher. O RE5Builder entra c
 Não testado: o fluxo dentro do RecompLauncher de verdade (Easy Setup, Play, o botão da pasta); caminhos de Linux e Mac (não há build); `dumps`/`check`
 (não há CRC32 nem IDs verificáveis em Redump/No-Intro para esse executável, então ficaram de fora). Padrões da seção "Recomp Standards" ainda não atendidos:
 sem build de jogo para PC (Windows/Linux/Mac), sem config legível em arquivo (o RE5Builder não tem configuração), sem Recomp Achievements.
+
+## Gerar o código do jogo no celular (2026-12-07) — PC: caminho inteiro medido; **celular: não testado**
+
+O card "Código do jogo" ganha "Gerar aqui no celular…": o jogador escolhe o `re5dx9.clean.exe` e o app traduz e
+compila sem PC. O APK leva o tradutor e um compilador; o código do jogo continua nascendo no aparelho de quem tem
+o jogo (D7). O texto do app explica o que é o `re5dx9.clean.exe` e diz que o app não remove a proteção nem indica como.
+
+| Item | Estado | Evidência |
+|---|---|---|
+| Identidade pelo código, não pelo arquivo (`scripts/code_identity.py`) | **FEITO** | SHA-256 do `.text` (`0f0c2732…`, em `known_builds.json` como `code_sha256`) e hashes por página de 4 KB (2889 páginas, 58 KB). Clean de referência: 2889/2889 iguais; `re5dx9.exe.unpacked.exe` (Enigma): 0/2889. Despejo com ≥ 99% das páginas iguais usa as sementes do catálogo, menos as das páginas diferentes. `test_code_identity.py` (7 testes) |
+| `pc_builder.translate()` + retomada | **FEITO** | catálogo/lift/compilação/ligação separados do zip; marcadores `catalogo.ok`/`lift.ok` e `.o` gravado como `.o.part` → `.o`. Rodada interrompida (PC desligado no meio) retomou pulando o que estava pronto |
+| clang + lld 18.1.8 para aarch64-android | **FEITO** (compilado, **não executado em Android**) | `build_android_compiler.py host/llvm` com o NDK r27c no Windows: 2568 passos; depois do strip `libre5clang.so` 81 MB, `libre5lld.so` 43 MB, só libc/libm/libdl do sistema. Achado: com o NDK em caminho com espaço o CMake chama `CLANG_~1.EXE` e a ligação sai sem libc++; resolvido com `--driver-mode=g++` |
+| Python 3.14.9 oficial para Android + capstone 5.0.7 | **FEITO** (montado, **não executado em Android**) | `libre5py.so` (lançador de 4 KB, `Py_BytesMain`, RUNPATH `$ORIGIN`), `libpython3.14.so` 6 MB, `libcapstone.so` 2 MB (só x86) |
+| `builder_tools.zip` | **FEITO** | 36 MB: stdlib (18 MB), sysroot aarch64/API 29 (30 MB), headers e builtins/libunwind do clang, SDK do runtime (29 MB) com `code_pages.json`, scripts, `tools/pcrecomp` |
+| `device_builder.py` de ponta a ponta (no PC, com o clang do NDK no lugar do do aparelho) | **FEITO** | catálogo + lift (4 processos) + compilação (6) + ligação → `re5pack/{manifest.json, libre5.so}` na pasta do jogo; compilação+ligação 3,0 min; `libre5.so` 85,7 MB, `.text` 65,1 MB, **75.416 símbolos exportados (igual ao builder do PC)**; manifesto `format 1, abi 1, origin celular`. Achado e corrigido: caminhos relativos faziam o compilador não achar o `stdlib.h` (teste novo) |
+| App: `BuildService`, `BuilderTools`, `BuildProgress`, card e progresso | **código pronto** | `compileDebugJavaWithJavac` verde; `BuildProgressTest` 6/6; 38 frases novas em en/es/zh/ru/ja, nenhuma chave perdida |
+| APK com o gerador | **montado, não instalado** | `assembleDebug`: 140 MB; leva `lib/arm64-v8a/libre5{py,clang,lld}.so`, `libpython3.14.so`, `libcapstone.so`, `assets/builder_tools.zip` |
+| Python | **FEITO** | `unittest discover -s tests/python`: 159 testes, OK (1 pulado) |
+
+Não testado / pendente: **nada disso rodou num celular** (o clang/lld/Python de Android nunca executaram; o atalho
+`bin/ld.lld` → `libre5lld.so` por symlink e o `dlopen` dos módulos do Python em `filesDir` são as primeiras coisas a
+conferir); tempo e memória no aparelho (sem medida; estimativa de 1–3 h); o SDK no zip é o de 26/11 (`build/sdk-out`),
+anterior à release 0.2: para release, refazer o `make_sdk.py` a partir do runtime commitado; o APK de debug local
+também leva `assets/re5dx9.clean.exe` e `libre5.so` de desenvolvimento (ignorados pelo git) e **não pode ser distribuído**.
+Remontar as ferramentas: `python scripts/build_android_compiler.py all` (fontes em `work/toolchain-src/`).
+
+## Extração: confere os dados do jogo, não o executável (2026-12-07) — JVM: testes verdes; **celular: não testado**
+
+Jogadores mandavam o zip do jogo e recebiam "Arquivo incompleto… não encontrei nativePC_MT/ e re5dx9.exe" mesmo com o
+jogo inteiro: o app exigia o executável junto dos dados, e uma pasta a mais por fora ("Resident Evil 5/nativePC_MT/…")
+não era reconhecida (só uma pasta chamada `game/`).
+
+| Item | Estado | Evidência |
+|---|---|---|
+| `GameCheck` (dados do jogo) | **FEITO** | confere em `nativePC_MT`, sem diferença de maiúsculas (como a VFS): `Image/Archive`, `sound`, `system`, `etc`, `effect`, `pawn`, `stage`, `id`, `system/shader.arc`, e ≥ 1100 `.arc` em `Image/Archive` (a instalação da Steam tem 1152; abaixo disso a mensagem fala em download cortado). Mensagens dizem o que falta; sem `nativePC_MT`, lista o que veio no arquivo. Pasta de referência (`bin_input/game`) atende a tudo |
+| Arrumar o que veio | **FEITO** | pasta a mais por fora (até 3 níveis) sobe; conteúdo de `nativePC_MT` sem a pasta ganha a pasta; zip só do código (`re5pack/`) não é confundido com jogo incompleto. Vale para .zip e .rar |
+| Executável fora da extração | **FEITO** | `isInstalled` = dados do jogo; o código (clean ou pacote) é conferido no card "Código do jogo" e ao jogar (antes, os dados: "Jogo incompleto" com a lista) |
+| Testes | **FEITO** | `GameCheckTest` 9/9 (com `BuildProgressTest` 6 e `DriverPackageTest` 28: 43/43); `compileDebugJavaWithJavac` verde; 10 frases novas em en/es/zh/ru/ja, nenhuma chave perdida; Python 159 OK |
+
+Espaço em disco: o build cruzado do LLVM (`work/toolchain-src/build-android`, 16 GB) foi apagado; o clang/lld sem
+símbolos e os headers ficaram em `work/toolchain-src/android-bin/` (132 MB), de onde o `stage` remonta o APK sem
+recompilar o LLVM.
+
+## SDK atrasado no RE5Builder; vk2 com otimizações Mali/Adreno e 120 Hz (2026-12-09) — PC: testes verdes; **celular: não testado**
+
+- **Causa do aborto `ISteamUserStats011::#15` no vk2 (fim de capítulo)**: a correção (f9ed7951, 04/12) nunca chegou ao celular.
+  O SDK do RE5Builder (`build/sdk-out/android-arm64`, e o do zip da release 0.2) foi montado de `build/sdk-android`
+  sem recompilar: `libre5_runtime.a` de 26/11 00:02, sem `GetAchievementName`, sem FSR, sem conquistas. Os 16 commits
+  do runtime de 26/11 a 04/12 ficaram de fora de todo `RE5-codigo.zip` e da geração no celular (`builder_tools.zip`).
+  Agora `make_sdk.py` roda `cmake --build <dir> -- -n` e **recusa** build atrasado (`--allow-stale` para forçar);
+  `sdk.json` leva `commit`. Teste: `tests/python/test_make_sdk.py`. SDK, `builder_tools.zip` e APK refeitos hoje.
+- Fora deste branch: só `hibrido4-cpu1` (2 commits: lock próprio do D3D9, ADPF com duração de GPU) — o SDK velho
+  tinha parte disso; não foi juntado.
+- vk2 (todas com chave para voltar):
+  - DXT1 → ETC2 RGB8A1 (4 bpp, alpha de 1 bit) antes do RGBA8 (8 bpp); cache de texturas v6. Teste `dxt_to_etc2`:
+    erro médio de cor 6,94, alpha errado 0.
+  - `RE5VK2_RP_DEPS` padrão 0 no Android (dependências externas do passe tiradas; as barreiras por sub-recurso cobrem).
+  - `RE5VK2_REBIND_VB` padrão só na ARM (vendorID 0x13B5); Adreno volta ao cache de vertex buffers.
+  - Manifesto de shaders (`vk2.shaders`) mantido em driver novo da mesma GPU (antes recomeçava a aprender).
+- App: "Taxa da tela" (máxima do aparelho / 60 Hz / sistema) → `RE5_FRAME_RATE` + `preferredRefreshRate` (120 Hz no A54).
+- Investigação do pico de fps ao girar: `docs/INVESTIGACAO_ROTACAO_FPS.md` (reforço de clock do sistema, teto térmico).
+- Vulkan 1.1 (vk2) é o **padrão do APK** (pref `gfx_renderer`: "" = vk2, "dxvk" = DXVK; "vk2" salvo vira ""); a UI
+  diz só "Vulkan 1.1". Vsync com "Desligada" (`RE5VK2_PRESENT=off`: IMMEDIATE, senão MAILBOX, senão FIFO). O Android
+  não expõe IMMEDIATE, então desligado = MAILBOX, com o present na thread própria. Ordem em `vk2_present_mode.h`,
+  teste `vk2_present_mode`. "mailbox"/"immediate" salvos viram "off". **Não medido no A54** (risco: MAILBOX travava o
+  quadro na Mali antes da thread de apresentação).
+- Nome: "código do jogo" → **jogo decompilado** no app (6 idiomas), README (PT/EN), RE5Builder e LEIA-ME; zip
+  `RE5-jogo-decompilado.zip` (o app aceita qualquer nome).

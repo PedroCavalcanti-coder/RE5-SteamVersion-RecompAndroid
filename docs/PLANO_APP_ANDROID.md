@@ -22,11 +22,22 @@ a partir da cópia dele**. Duas formas:
   compila `libre5_game.so` para `arm64-v8a` com o NDK e gera um `.zip` com essa `.so`, os
   dados do jogo e um `manifest.json`. É esse zip que o app importa. Nada disso é
   distribuído por nós; o usuário faz uma vez.
-- **B (pesquisa, depois): tradução no próprio celular.** O app leva o lifter e um
-  compilador (Clang do NDK como `.so`, ou TinyCC, que compila em segundos mas gera código
-  ~2x mais lento) e traduz na primeira execução. Sem PC, mas o APK fica grande e a
-  primeira abertura leva de dezenas de minutos a horas (o build no PC de 16 threads leva
-  ~15 min).
+- **B: tradução no próprio celular** (código feito em 2026-12-07; ver `STATUS.md`). O app
+  leva o tradutor e um compilador e gera o código a partir do `re5dx9.clean.exe` que o
+  jogador escolhe no card "Código do jogo". Peças: clang/lld 18.1.8 compilados para
+  aarch64-android, Python 3.14 oficial para Android (python.org) com um lançador próprio,
+  capstone e pefile (`scripts/build_android_compiler.py`). Como o Android (targetSdk ≥ 29)
+  só executa programas que vieram no APK, os executáveis vão em `jniLibs` com nome
+  `lib*.so` (`libre5py.so`, `libre5clang.so`, `libre5lld.so`); stdlib, sysroot, headers, o
+  runtime pré-compilado (SDK) e os scripts vão em `assets/builder_tools.zip`. O
+  `BuildService` roda `scripts/device_builder.py`, que é o `pc_builder.translate` do PC, e
+  deixa `re5pack/` na pasta do jogo como o zip do PC deixaria. Leva horas e uns 4 GB; o
+  trabalho é retomável se o sistema matar o processo.
+
+  O APK não remove a proteção de cópia nem diz como; ele só explica o que é o
+  `re5dx9.clean.exe`. Como cada jogador faz o próprio despejo, o arquivo nunca tem o
+  mesmo SHA-256: o que identifica a versão é o código (`scripts/code_identity.py`: SHA-256
+  do `.text` e hashes por página de 4 KB, que não permitem reconstruir o código).
 
 O DRM: o pipeline precisa do exe sem a camada da Steam, e hoje isso sai do
 `tools/re5_logger` no PC do usuário. Isso fica fora do APK e fora do pacote (só a `.so`

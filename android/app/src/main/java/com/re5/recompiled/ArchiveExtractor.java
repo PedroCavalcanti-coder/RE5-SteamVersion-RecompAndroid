@@ -344,7 +344,7 @@ public class ArchiveExtractor {
         if (exitCode == 0 || exitCode == 1) {
             frontier.poll();
             callback.onBytes(total, total);
-            if (!wrapped) organizeExtractedFolder(targetDir);
+            organizeExtractedFolder(targetDir);
             callback.onSuccess(frontier.completedFiles(), archiveSize);
         } else {
             callback.onError(L.t("UnRAR falhou com código de saída: ") + exitCode + unrarHint(exitCode)
@@ -375,13 +375,10 @@ public class ArchiveExtractor {
         }
     }
 
+    /** Pasta a mais por fora ("game/", "Resident Evil 5/"...) ou nativePC_MT sem a pasta: GameCheck arruma. */
     private void organizeExtractedFolder(File targetDir) {
-        File subGame = new File(targetDir, "game");
-        if (subGame.exists() && subGame.isDirectory()) {
-            File[] files = subGame.listFiles();
-            if (files != null) for (File f : files) mergeInto(f, new File(targetDir, f.getName()));
-            GameStorage.deleteTree(subGame);
-        }
+        String what = GameCheck.normalize(targetDir);
+        if (what != null) Log.i(TAG, "pasta do jogo arrumada: " + what);
     }
 
     /** Move src para dest juntando pastas (renameTo falha se dest já existe: era a duplicação). */
@@ -494,7 +491,10 @@ public class ArchiveExtractor {
                 } else {
                     File parent = targetFile.getParentFile();
                     if (parent != null && !parent.exists()) parent.mkdirs();
-                    if (entry.getSize() >= 0 && targetFile.isFile() && targetFile.length() == entry.getSize()) {
+                    // Retomada: pula o que já tem o mesmo tamanho, mas nunca o pacote do jogo decompilado (re5pack/) nem
+                    // arquivo pequeno: o manifest.json novo tem o mesmo tamanho do velho e ficava o velho (lib_size errado).
+                    if (entry.getSize() >= (1 << 20) && !entryName.startsWith("re5pack/")
+                            && targetFile.isFile() && targetFile.length() == entry.getSize()) {
                         fileCount++;   // já extraído numa tentativa anterior
                         zis.closeEntry();
                         callback.onProgress(entryName, fileCount, permille);

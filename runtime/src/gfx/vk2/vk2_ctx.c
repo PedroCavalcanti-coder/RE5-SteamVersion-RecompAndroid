@@ -286,7 +286,7 @@ static int create_device(vk2_device *out)
     want.occlusionQueryPrecise = have.occlusionQueryPrecise;   /* D3DQUERYTYPE_OCCLUSION devolve contagem de pixels */
     uint32_t ne;
     VkExtensionProperties *ex = dev_exts(g.phys, &ne);
-    const char *names[3];
+    const char *names[4];
     uint32_t nn = 0;
     names[nn++] = "VK_KHR_swapchain";
     int fmt_list = g.props.apiVersion >= VK_API_VERSION_1_2;
@@ -294,6 +294,11 @@ static int create_device(vk2_device *out)
         names[nn++] = "VK_KHR_image_format_list";
         fmt_list = 1;
     }
+    /* Medida da apresentação (RE5_FPS_LOG): quando cada quadro foi de fato para a tela e o período da tela.
+     * Só com a medida ligada; sem ela o device nasce igual a antes. */
+    const char *fl = getenv("RE5_FPS_LOG");
+    int timing = fl && *fl && *fl != '0' && ex && has_ext(ex, ne, "VK_GOOGLE_display_timing");
+    if (timing) names[nn++] = "VK_GOOGLE_display_timing";
     free(ex);
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g.qfam,
@@ -322,6 +327,7 @@ static int create_device(vk2_device *out)
     out->api_version = g.props.apiVersion < VK_API_VERSION_1_1 ? g.props.apiVersion : VK_API_VERSION_1_1;
     out->features = want;
     out->image_format_list = fmt_list;
+    out->display_timing = timing;
     return 0;
 }
 
@@ -778,12 +784,18 @@ VkRenderPass vk2_render_pass(const vk2_pass *p)
     };
     /* RE5VK2_RP_DEPS=0: sem dependências explícitas externo<->passe. Elas ordenam a saída de cor de passes CONSECUTIVOS mesmo
      * quando os alvos são independentes, e a Mali (fragmento em fila própria) perde a sobreposição entre eles. As barreiras de
-     * imagem do device (vk2_img_transition, por sub-recurso, com "escrito" pendente) cobrem os hazards reais. Padrão 1 (como era). */
+     * imagem do device (vk2_img_transition, por sub-recurso, com "escrito" pendente) cobrem os hazards reais: o alvo é marcado
+     * escrito ao abrir o passe (vk2_draw.c) e o uso seguinte ganha barreira mesmo no mesmo layout. Padrão 0 no Android (Mali e
+     * Adreno são TBDR com fila de vértice/tiler própria; RE5VK2_RP_DEPS=1 volta), 1 no PC (como era). */
     static int rp_deps = -1;
     if (rp_deps < 0) {
         const char *e = getenv("RE5VK2_RP_DEPS");
+#if defined(__ANDROID__)
+        rp_deps = e && *e == '1';
+#else
         rp_deps = !(e && *e == '0');
-        RE5_INFO(CH, "dependências explícitas do passe: %s (RE5VK2_RP_DEPS=0 tira)", rp_deps ? "sim" : "não");
+#endif
+        RE5_INFO(CH, "dependências explícitas do passe: %s (RE5VK2_RP_DEPS=0 tira, =1 põe)", rp_deps ? "sim" : "não");
     }
     VkRenderPassCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = n,
                                  .pAttachments = att, .subpassCount = 1, .pSubpasses = &sub,

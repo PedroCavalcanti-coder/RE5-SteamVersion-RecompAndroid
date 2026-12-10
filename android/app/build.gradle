@@ -27,7 +27,17 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging true
+            useLegacyPackaging true     // os executáveis do gerador (libre5py/clang/lld.so) precisam estar extraídos
+            keepDebugSymbols += ['**/libre5clang.so', '**/libre5lld.so', '**/libre5py.so']   // já vêm sem símbolos
+        }
+    }
+
+    // Gerador de código no celular (scripts/build_android_compiler.py stage): os executáveis vão como
+    // jniLibs e o resto em assets/builder_tools.zip. Sem essa pasta o APK sai sem o gerador (só o zip do PC).
+    sourceSets {
+        main {
+            jniLibs.srcDirs += ['../../work/android-compiler/jniLibs']
+            assets.srcDirs += ['../../work/android-compiler/assets']
         }
     }
 }

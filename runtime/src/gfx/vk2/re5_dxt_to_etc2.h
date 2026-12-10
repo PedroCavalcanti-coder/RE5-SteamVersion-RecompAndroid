@@ -5,7 +5,7 @@
  * é VK_FALSE, mas textureCompressionETC2 é VK_TRUE obrigatório pela especificação Vulkan).
  *
  * Benefícios sobre descompressão para RGBA8:
- *  - DXT1 -> ETC2 RGB8: exatamente o mesmo tamanho (4 bits/pixel, 8 bytes por bloco 4x4).
+ *  - DXT1 -> ETC2 RGB8 / RGB8A1 (punchthrough): exatamente o mesmo tamanho (4 bits/pixel, 8 bytes por bloco 4x4).
  *  - DXT3/5 -> ETC2 RGBA8 (EAC): exatamente o mesmo tamanho (8 bits/pixel, 16 bytes por bloco 4x4).
  *  - Economia de 75% a 87.5% de memória VRAM e largura de banda de amostragem na GPU Mali.
  *  - Descompressão em silício nativo pelas TPUs do Mali, sem sobrecarga de Fragment Shaders.
@@ -394,6 +394,205 @@ static inline void re5_dxt3_alpha_to_eac(const uint8_t *dxt_a, uint8_t *eac)
     re5_eac_encode(a, eac);
 }
 
+static inline void re5_etc2_clamp_diff5(int v0, int v1, int *o0, int *od)
+{
+    int d = v1 - v0;
+    if (d > 3) {
+        int shift = (d - 3) >> 1;
+        v0 += shift;
+        if (v0 > 28) v0 = 28;
+        d = 3;
+    } else if (d < -4) {
+        int shift = (-4 - d) >> 1;
+        v0 -= shift;
+        if (v0 < 4) v0 = 4;
+        d = -4;
+    }
+    *o0 = v0;
+    *od = d;
+}
+
+/* Transcodifica um bloco de 8 bytes de DXT1 para 8 bytes de ETC2 RGB8_PUNCHTHROUGH_ALPHA1 (4 bpp).
+ * Mantem o mesmo tamanho do DXT1 (8 bytes/bloco) preservando o alpha de 1 bit (c0 <= c1, indice 3). */
+static inline void re5_dxt1_to_etc2_rgb8a1_block(const uint8_t *dxt, uint8_t *etc2)
+{
+    uint16_t c0 = (uint16_t)dxt[0] | ((uint16_t)dxt[1] << 8);
+    uint16_t c1 = (uint16_t)dxt[2] | ((uint16_t)dxt[3] << 8);
+    uint32_t indices = (uint32_t)dxt[4] | ((uint32_t)dxt[5] << 8) |
+                       ((uint32_t)dxt[6] << 16) | ((uint32_t)dxt[7] << 24);
+
+    uint8_t pal[4][3];
+    uint32_t r0 = (c0 >> 11) & 31, g0 = (c0 >> 5) & 63, b0 = c0 & 31;
+    uint32_t r1 = (c1 >> 11) & 31, g1 = (c1 >> 5) & 63, b1 = c1 & 31;
+    pal[0][0] = (uint8_t)((r0 << 3) | (r0 >> 2));
+    pal[0][1] = (uint8_t)((g0 << 2) | (g0 >> 4));
+    pal[0][2] = (uint8_t)((b0 << 3) | (b0 >> 2));
+    pal[1][0] = (uint8_t)((r1 << 3) | (r1 >> 2));
+    pal[1][1] = (uint8_t)((g1 << 2) | (g1 >> 4));
+    pal[1][2] = (uint8_t)((b1 << 3) | (b1 >> 2));
+    if (c0 > c1) {
+        for (int c = 0; c < 3; c++) {
+            pal[2][c] = (uint8_t)((2 * pal[0][c] + pal[1][c]) / 3);
+            pal[3][c] = (uint8_t)((pal[0][c] + 2 * pal[1][c]) / 3);
+        }
+    } else {
+        for (int c = 0; c < 3; c++) {
+            pal[2][c] = (uint8_t)((pal[0][c] + pal[1][c]) / 2);
+            pal[3][c] = pal[2][c];
+        }
+    }
+
+    uint8_t rgb[16][3];
+    uint8_t opq[16];
+    int has_trans = 0;
+    for (int p = 0; p < 16; p++) {
+        int idx = (int)((indices >> (p * 2)) & 3);
+        int is_t = (c0 <= c1) && (idx == 3);
+        opq[p] = (uint8_t)!is_t;
+        has_trans |= is_t;
+        rgb[p][0] = pal[idx][0];
+        rgb[p][1] = pal[idx][1];
+        rgb[p][2] = pal[idx][2];
+    }
+
+    int opaque_bit = has_trans ? 0 : 1;
+    int best_flip = 0, best_t0 = 0, best_t1 = 0;
+    uint8_t best_r0 = 0, best_g0 = 0, best_b0 = 0;
+    int8_t best_dr = 0, best_dg = 0, best_db = 0;
+    uint16_t best_msb = 0, best_lsb = 0;
+    int32_t best_err = 0x7FFFFFFF;
+
+    for (int flip = 0; flip < 2; flip++) {
+        int sum[2][3] = {{0}}, cnt[2] = {0, 0};
+        for (int y = 0; y < 4; y++) {
+            for (int x = 0; x < 4; x++) {
+                int p = y * 4 + x;
+                if (!opq[p]) continue;
+                int sub = flip ? (y >= 2) : (x >= 2);
+                sum[sub][0] += rgb[p][0];
+                sum[sub][1] += rgb[p][1];
+                sum[sub][2] += rgb[p][2];
+                cnt[sub]++;
+            }
+        }
+        uint8_t avg[2][3] = {{0}};
+        for (int s = 0; s < 2; s++) {
+            if (cnt[s]) {
+                avg[s][0] = (uint8_t)(sum[s][0] / cnt[s]);
+                avg[s][1] = (uint8_t)(sum[s][1] / cnt[s]);
+                avg[s][2] = (uint8_t)(sum[s][2] / cnt[s]);
+            }
+        }
+        if (!cnt[0] && cnt[1]) memcpy(avg[0], avg[1], 3);
+        else if (!cnt[1] && cnt[0]) memcpy(avg[1], avg[0], 3);
+
+        int r0_5, g0_5, b0_5, dr, dg, db;
+        re5_etc2_clamp_diff5((avg[0][0] * 31 + 127) / 255, (avg[1][0] * 31 + 127) / 255, &r0_5, &dr);
+        re5_etc2_clamp_diff5((avg[0][1] * 31 + 127) / 255, (avg[1][1] * 31 + 127) / 255, &g0_5, &dg);
+        re5_etc2_clamp_diff5((avg[0][2] * 31 + 127) / 255, (avg[1][2] * 31 + 127) / 255, &b0_5, &db);
+
+        uint8_t base_c[2][3];
+        int q1[3] = {r0_5 + dr, g0_5 + dg, b0_5 + db};
+        base_c[0][0] = (uint8_t)((r0_5 << 3) | (r0_5 >> 2));
+        base_c[0][1] = (uint8_t)((g0_5 << 3) | (g0_5 >> 2));
+        base_c[0][2] = (uint8_t)((b0_5 << 3) | (b0_5 >> 2));
+        base_c[1][0] = (uint8_t)((q1[0] << 3) | (q1[0] >> 2));
+        base_c[1][1] = (uint8_t)((q1[1] << 3) | (q1[1] >> 2));
+        base_c[1][2] = (uint8_t)((q1[2] << 3) | (q1[2] >> 2));
+
+        int cur_t[2] = {0, 0};
+        uint16_t cur_msb = 0, cur_lsb = 0;
+        int32_t total_err = 0;
+
+        for (int s = 0; s < 2; s++) {
+            int best_sub_t = 0;
+            int32_t best_sub_err = 0x7FFFFFFF;
+            uint8_t best_mod_idx[8] = {0};
+
+            for (int t = 0; t < 8; t++) {
+                int32_t t_err = 0;
+                uint8_t tmp_mod_idx[8];
+                int px_count = 0;
+                /* opaque=1: {+a, +b, -a, -b}; opaque=0: 00->0, 01->+b, 10->trans, 11->-b */
+                const int mods[4] = {
+                    opaque_bit ? g_etc2_mod_table[t][0] : 0,
+                    g_etc2_mod_table[t][1],
+                    opaque_bit ? g_etc2_mod_table[t][2] : 0,
+                    opaque_bit ? g_etc2_mod_table[t][3] : -g_etc2_mod_table[t][1],
+                };
+                for (int y = 0; y < 4; y++) {
+                    for (int x = 0; x < 4; x++) {
+                        int p = y * 4 + x;
+                        int sub = flip ? (y >= 2) : (x >= 2);
+                        if (sub != s) continue;
+                        if (!opq[p]) {
+                            tmp_mod_idx[px_count++] = 2; /* (msb=1, lsb=0) = transparente */
+                            continue;
+                        }
+                        int pr = rgb[p][0], pg = rgb[p][1], pb = rgb[p][2];
+                        int min_mod_err = 0x7FFFFFFF;
+                        int best_m = 0;
+                        for (int m = 0; m < 4; m++) {
+                            if (!opaque_bit && m == 2) continue;
+                            int mod = mods[m];
+                            int cr = re5_clamp_u8(base_c[s][0] + mod);
+                            int cg = re5_clamp_u8(base_c[s][1] + mod);
+                            int cb = re5_clamp_u8(base_c[s][2] + mod);
+                            int dr_p = pr - cr, dg_p = pg - cg, db_p = pb - cb;
+                            int err = dr_p * dr_p + dg_p * dg_p + db_p * db_p;
+                            if (err < min_mod_err) {
+                                min_mod_err = err;
+                                best_m = m;
+                            }
+                        }
+                        tmp_mod_idx[px_count++] = (uint8_t)best_m;
+                        t_err += min_mod_err;
+                    }
+                }
+                if (t_err < best_sub_err) {
+                    best_sub_err = t_err;
+                    best_sub_t = t;
+                    memcpy(best_mod_idx, tmp_mod_idx, 8);
+                }
+            }
+            cur_t[s] = best_sub_t;
+            total_err += best_sub_err;
+
+            int px_count = 0;
+            for (int y = 0; y < 4; y++) {
+                for (int x = 0; x < 4; x++) {
+                    int sub = flip ? (y >= 2) : (x >= 2);
+                    if (sub != s) continue;
+                    int etc_p = x * 4 + y;
+                    int m = best_mod_idx[px_count++];
+                    if (m >= 2) cur_msb |= (uint16_t)(1u << etc_p);
+                    if (m == 1 || m == 3) cur_lsb |= (uint16_t)(1u << etc_p);
+                }
+            }
+        }
+
+        if (total_err < best_err) {
+            best_err = total_err;
+            best_flip = flip;
+            best_r0 = (uint8_t)r0_5; best_g0 = (uint8_t)g0_5; best_b0 = (uint8_t)b0_5;
+            best_dr = (int8_t)dr;    best_dg = (int8_t)dg;    best_db = (int8_t)db;
+            best_t0 = cur_t[0];
+            best_t1 = cur_t[1];
+            best_msb = cur_msb;
+            best_lsb = cur_lsb;
+        }
+    }
+
+    etc2[0] = (uint8_t)((best_r0 << 3) | (best_dr & 7));
+    etc2[1] = (uint8_t)((best_g0 << 3) | (best_dg & 7));
+    etc2[2] = (uint8_t)((best_b0 << 3) | (best_db & 7));
+    etc2[3] = (uint8_t)((best_t0 << 5) | (best_t1 << 2) | (opaque_bit << 1) | best_flip);
+    etc2[4] = (uint8_t)(best_msb >> 8);
+    etc2[5] = (uint8_t)(best_msb & 0xFF);
+    etc2[6] = (uint8_t)(best_lsb >> 8);
+    etc2[7] = (uint8_t)(best_lsb & 0xFF);
+}
+
 /* Transcodifica um bloco de 8 bytes de DXT1 para 16 bytes de ETC2 RGBA8 (EAC Alpha + ETC2 RGB).
  * Suporta o canal Alpha de 1 bit (punch-through) do DXT1 usado em folhagens de árvores, arbustos, cercas e cabelos. */
 static inline void re5_dxt1_to_etc2_rgba8_block(const uint8_t *dxt, uint8_t *etc2)
@@ -430,15 +629,15 @@ static inline void re5_dxt3_to_etc2_block(const uint8_t *dxt, uint8_t *etc2)
     re5_dxt1_to_etc2_block(dxt + 8, etc2 + 8);
 }
 
-/* Transcodifica uma superfície inteira de DXT1/3/5 para ETC2 RGB8 ou RGBA8 */
+/* Transcodifica uma superfície inteira de DXT1/3/5 para ETC2 RGB8, RGB8A1 (dxt_mode == 11) ou RGBA8 */
 static inline void re5_dxt_to_etc2_surface(int dxt_mode, uint32_t w, uint32_t h,
                                            const uint8_t *src, uint32_t src_pitch,
                                            uint8_t *dst, uint32_t dst_pitch)
 {
     uint32_t bw = (w + 3) / 4;
     uint32_t bh = (h + 3) / 4;
-    uint32_t src_block_bytes = (dxt_mode == 1) ? 8 : 16;
-    uint32_t dst_block_bytes = (bw > 0 && dst_pitch / bw >= 16) ? 16 : (dxt_mode == 1 ? 8 : 16);
+    uint32_t src_block_bytes = (dxt_mode == 1 || dxt_mode == 11) ? 8 : 16;
+    uint32_t dst_block_bytes = (bw > 0 && dst_pitch / bw >= 16) ? 16 : ((dxt_mode == 1 || dxt_mode == 11) ? 8 : 16);
 
     for (uint32_t by = 0; by < bh; by++) {
         const uint8_t *s_row = src + (size_t)by * src_pitch;
@@ -448,7 +647,9 @@ static inline void re5_dxt_to_etc2_surface(int dxt_mode, uint32_t w, uint32_t h,
             const uint8_t *s_blk = s_row + (size_t)bx * src_block_bytes;
             uint8_t *d_blk = d_row + (size_t)bx * dst_block_bytes;
 
-            if (dxt_mode == 1) {
+            if (dxt_mode == 11) {
+                re5_dxt1_to_etc2_rgb8a1_block(s_blk, d_blk);
+            } else if (dxt_mode == 1) {
                 if (dst_block_bytes == 16) {
                     re5_dxt1_to_etc2_rgba8_block(s_blk, d_blk);
                 } else {

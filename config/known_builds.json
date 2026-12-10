@@ -1,5 +1,5 @@
 {
-  "_comment": "Builds conhecidos do re5dx9.exe. scripts/recon.py compara o SHA-256 da entrada com esta lista. 'layers' = camadas de proteção detectadas; o lifter só aceita builds com layers vazia.",
+  "_comment": "Builds conhecidos do re5dx9.exe. scripts/recon.py compara o SHA-256 da entrada com esta lista. 'layers' = camadas de proteção detectadas; o lifter só aceita builds com layers vazia. 'code_sha256' = SHA-256 só da seção de código (scripts/code_identity.py): dois despejos do mesmo jogo têm arquivos diferentes e código igual.",
   "builds": [
     {
       "name": "steam-2023-02-13-original",
@@ -29,6 +29,7 @@
       "pe_timestamp": "2023-02-13T05:43:28Z",
       "layers": [],
       "liftable": true,
+      "code_sha256": "0f0c27325bc1b357cec658408f53e08dad0d04942a17bd41ac40af1033e8b011",
       "note": "Binário de entrada fornecido pelo dono do jogo (fora do git)."
     }
   ]

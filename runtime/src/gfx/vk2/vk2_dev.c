@@ -25,6 +25,7 @@
 #include "vk2_core.h"
 #include "vk2_blit_spv.h"
 #include "vk2_fsr.h"
+#include "vk2_present_mode.h"
 #include "re5/d3d9_bridge.h"
 #include "re5/vk_loader.h"
 #include "re5/lan_menu.h"
@@ -97,7 +98,7 @@ static int guid_is(REFIID a, uint32_t d1)
 static inline uint64_t tm_now(const vk_device *d) { return d->tm.on ? re5_stat_now_ns() : 0; }
 static void device_idle(vk_device *d);
 static int present_drain(vk_device *d);
-static void present_push(vk_device *d, uint32_t idx, VkSemaphore wait);
+static void present_push(vk_device *d, uint32_t idx, VkSemaphore wait, uint32_t id);
 
 void vk2_lock(vk_device *d)
 {
@@ -116,6 +117,62 @@ void vk2_unlock(vk_device *d) { re5_mutex_unlock(&d->mu); }
  * Leitura: gpu_ms perto de 1000 = GPU no limite; em_voo_ms/fence_ms altos com gpu_ms baixo = a CPU
  * espera a GPU sem que ela esteja cheia (sincronização demais); acquire/queue_present altos =
  * apresentação (swapchain/compositor). mutex_ms = threads disputando o device. */
+/* Uma linha por segundo (RE5_FPS_LOG) sobre a apresentação: o que só o compositor sabe. Com o
+ * VK_GOOGLE_display_timing: o período da tela (60 Hz = 16,7 ms, 120 Hz = 8,3 ms), quantos quadros
+ * foram para a tela, o intervalo entre eles em vsyncs (30 fps a 60 Hz = tudo em "2"; a 120 Hz, 40 fps
+ * = tudo em "3"), a margem (quanto antes do vsync o quadro ficou pronto) e o atraso sobre o horário
+ * mais cedo possível (> 0 = o quadro esperou na fila do compositor). Sem a extensão, só a parte da
+ * CPU: SUBOPTIMAL no acquire/present e o tempo da thread do jogo fora e dentro do Present. A leitura
+ * dos horários usa a swapchain: com a fila (qmu) na mão, como o vkQueuePresentKHR da thread. */
+static void present_report(vk_device *d, double s)
+{
+    char dt[320] = "sem VK_GOOGLE_display_timing";
+    if (d->tm.dt_on && d->swap) {
+        VkRefreshCycleDurationGOOGLE rc = {0};
+        VkPastPresentationTimingGOOGLE past[64];
+        uint32_t frames = 0, hist[4] = {0, 0, 0, 0}, nint = 0;
+        double sum_int = 0, sum_margin = 0, sum_wait = 0;
+        re5_mutex_lock(&d->qmu);
+        VkResult rr = d->tm.dt_refresh(d->dev, d->swap, &rc);
+        for (int round = 0; round < 4; round++) {   /* VK_INCOMPLETE: o resto fica para a próxima leitura */
+            uint32_t n = 64;
+            VkResult r = d->tm.dt_past(d->dev, d->swap, &n, past);
+            if (r < 0) break;
+            for (uint32_t i = 0; i < n; i++) {
+                const VkPastPresentationTimingGOOGLE *p = &past[i];
+                frames++;
+                sum_margin += (double)p->presentMargin;
+                if (p->actualPresentTime > p->earliestPresentTime)
+                    sum_wait += (double)(p->actualPresentTime - p->earliestPresentTime);
+                if (d->tm.dt_last && p->actualPresentTime > d->tm.dt_last &&
+                    p->actualPresentTime - d->tm.dt_last < 1000000000ull) {
+                    const double iv = (double)(p->actualPresentTime - d->tm.dt_last);
+                    sum_int += iv;
+                    nint++;
+                    if (rc.refreshDuration) {
+                        long k = (long)(iv / (double)rc.refreshDuration + 0.5);
+                        hist[k <= 1 ? 0 : k >= 4 ? 3 : k - 1]++;
+                    }
+                }
+                if (p->actualPresentTime) d->tm.dt_last = p->actualPresentTime;
+            }
+            if (r != VK_INCOMPLETE) break;
+        }
+        re5_mutex_unlock(&d->qmu);
+        snprintf(dt, sizeof dt,
+                 "tela_ms %.2f quadros_na_tela %u intervalo_ms %.1f vsyncs 1:%u 2:%u 3:%u 4+:%u margem_ms %.1f "
+                 "espera_compositor_ms %.1f",
+                 rr == VK_SUCCESS ? (double)rc.refreshDuration * 1e-6 : -1.0, frames,
+                 nint ? sum_int / nint * 1e-6 : 0.0, hist[0], hist[1], hist[2], hist[3],
+                 frames ? sum_margin / frames * 1e-6 : 0.0, frames ? sum_wait / frames * 1e-6 : 0.0);
+    }
+    const double k = 1e-6 / s;
+    RE5_INFO("vk2", "apresentação por s: %s | subopt_acquire %u subopt_present %u | jogo_ms %.1f present_ms %.1f",
+             dt, d->tm.subopt_acq, d->tm.subopt_pres, (double)d->tm.game * k, (double)d->tm.in_present * k);
+    d->tm.subopt_acq = d->tm.subopt_pres = 0;
+    d->tm.game = d->tm.in_present = 0;
+}
+
 static void timing_tick(vk_device *d)
 {
     uint64_t now = re5_stat_now_ns();
@@ -132,6 +189,7 @@ static void timing_tick(vk_device *d)
              (double)d->tm.acquire * k, (double)d->tm.fence * k, (double)d->tm.inflight * k,
              (double)d->tm.submit * k, (double)d->tm.qpresent * k, (double)d->tm.pq_ns * k, (double)d->tm.mutex * k, d->tm.passes,
              d->tm.up_fast, d->tm.up_slow);
+    present_report(d, s);
     if (d->tm.presents) {   /* por quadro: a tabela "mudança -> passes/quadro, envios/quadro" do STATUS sai daqui */
         uint64_t rs, ru;
         vk2_mem_stats(&rs, &ru);
@@ -917,29 +975,21 @@ static vk2_swap_req swap_req(const vk_device *d)
 {
     vk2_swap_req r = {{VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_FIFO_KHR}, 3,
                           d->pp.BackBufferWidth, d->pp.BackBufferHeight};
-    const char *want = getenv("RE5VK2_PRESENT");
-    if (want && !strcmp(want, "mailbox")) r.modes[0] = VK_PRESENT_MODE_MAILBOX_KHR;
-    else if (want && !strcmp(want, "immediate")) r.modes[0] = VK_PRESENT_MODE_IMMEDIATE_KHR;
-    else if (!(want && !strcmp(want, "fifo")) && d->pp.PresentationInterval == D3DPRESENT_INTERVAL_IMMEDIATE) {
+    /* Ordem e motivos em vk2_present_mode.h. Android, como o jogo pedir: IMMEDIATE se o driver expõe, senão FIFO
+     * (o carregador faz MAILBOX trocando o intervalo da BufferQueue e o vkQueuePresentKHR ficava preso até a GPU
+     * acabar o quadro, 5 imagens; RE5VK2_PRESENT=off usa o MAILBOX assim mesmo, com o present na thread própria).
+     * PC: IMMEDIATE primeiro, MAILBOX de reserva. Em janela, no Windows, o MAILBOX passa pelo compositor (DWM) e o
+     * vkAcquireNextImageKHR espera o ritmo do monitor: o benchmark ficava cravado em 120 fps (acquire ~300-600 ms/s,
+     * GPU a 6-30%) e saltava para 130-190 ao dar alt-tab. Medido no PC (75 s): MAILBOX 14 s acima de 121 fps, máx. 150,
+     * acquire mediano 304 ms/s; IMMEDIATE 63 s acima de 121, máx. 341, acquire 0,9 ms/s. */
 #if defined(__ANDROID__)
-        /* Android: IMMEDIATE se o driver expõe; senão FIFO (nunca MAILBOX: o carregador faz MAILBOX trocando o
-         * intervalo da BufferQueue e o vkQueuePresentKHR ficava preso até a GPU acabar o quadro, 5 imagens).
-         * RE5VK2_PRESENT=mailbox|fifo força. */
-        r.modes[0] = VK_PRESENT_MODE_IMMEDIATE_KHR;
-        r.modes[1] = VK_PRESENT_MODE_FIFO_KHR;
-    }
-    return r;
+    const int android = 1;
 #else
-        /* PC: IMMEDIATE primeiro, MAILBOX de reserva. Em janela, no Windows, o MAILBOX passa pelo compositor (DWM) e o
-         * vkAcquireNextImageKHR espera o ritmo do monitor: o benchmark ficava cravado em 120 fps (acquire ~300-600 ms/s,
-         * GPU a 6-30%) e saltava para 130-190 ao dar alt-tab, quando o Windows troca o caminho da janela. Medido no PC
-         * (75 s): MAILBOX 14 s acima de 121 fps, máx. 150, acquire mediano 304 ms/s; IMMEDIATE 63 s acima de 121, máx. 341,
-         * acquire 0,9 ms/s. É também o que o jogo pede (sem vsync). RE5VK2_PRESENT=mailbox volta ao anterior. */
-        r.modes[0] = VK_PRESENT_MODE_IMMEDIATE_KHR;
-        r.modes[1] = VK_PRESENT_MODE_MAILBOX_KHR;
-    }
-    return r;
+    const int android = 0;
 #endif
+    vk2_present_modes(getenv("RE5VK2_PRESENT"), d->pp.PresentationInterval == D3DPRESENT_INTERVAL_IMMEDIATE, android,
+                      r.modes);
+    return r;
 }
 
 /* Swapchain feita pelo contexto (vk-bootstrap, transformação identidade como a DXVK). Sem
@@ -1183,11 +1233,15 @@ static void present_worker(void *arg)
     re5_mutex_lock(&d->pq.mu);
     for (;;) {
         while (!d->pq.pending) re5_cond_wait_ms(&d->pq.cv, &d->pq.mu, 0xFFFFFFFFu);
-        uint32_t idx = d->pq.idx;
+        uint32_t idx = d->pq.idx, id = d->pq.id;
         VkSemaphore w = d->pq.wait;
         re5_mutex_unlock(&d->pq.mu);
+        VkPresentTimeGOOGLE ptime = {.presentID = id, .desiredPresentTime = 0};   /* 0: sem pedido de horário */
+        VkPresentTimesInfoGOOGLE ptimes = {.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1,
+                                           .pTimes = &ptime};
         VkPresentInfoKHR pi = {
             .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+            .pNext = id ? &ptimes : NULL,
             .waitSemaphoreCount = 1,
             .pWaitSemaphores = &w,
             .swapchainCount = 1,
@@ -1202,6 +1256,7 @@ static void present_worker(void *arg)
         if (r < 0 && r != VK_ERROR_OUT_OF_DATE_KHR) re5_fatal("vk2", "vkQueuePresentKHR -> %s", vk2_result(r));
         re5_mutex_lock(&d->pq.mu);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) d->pq.stale = 1;
+        if (r == VK_SUBOPTIMAL_KHR) d->pq.subopt++;
         d->pq.ns += dt;
         d->pq.pending = 0;
         re5_cond_broadcast(&d->pq.cv);
@@ -1232,8 +1287,10 @@ static int present_drain(vk_device *d)
     if (d->tm.on) {   /* qpresent_ms = a espera do jogo; o tempo na thread vai para pq_ns */
         d->tm.qpresent += re5_stat_now_ns() - t0;
         d->tm.pq_ns += d->pq.ns;
+        d->tm.subopt_pres += d->pq.subopt;
     }
     d->pq.ns = 0;
+    d->pq.subopt = 0;
     re5_mutex_unlock(&d->pq.mu);
     return stale;
 }
@@ -1247,7 +1304,7 @@ static void device_idle(vk_device *d)
     re5_mutex_unlock(&d->qmu);
 }
 
-static void present_push(vk_device *d, uint32_t idx, VkSemaphore wait)
+static void present_push(vk_device *d, uint32_t idx, VkSemaphore wait, uint32_t id)
 {
     re5_mutex_lock(&d->pq.mu);
     if (!d->pq.started) {
@@ -1257,6 +1314,7 @@ static void present_push(vk_device *d, uint32_t idx, VkSemaphore wait)
     }
     d->pq.idx = idx;
     d->pq.wait = wait;
+    d->pq.id = id;
     d->pq.pending = 1;
     re5_cond_broadcast(&d->pq.cv);
     re5_mutex_unlock(&d->pq.mu);
@@ -1459,7 +1517,9 @@ static HRESULT STDMETHODCALLTYPE v_Present(IDirect3DDevice9 *self, const RECT *s
 {
     vk_device *d = (vk_device *)self;
     if (!d->presents) vk2_warm_wait_first_present(d);   /* RE5VK2_PRECOMPILE=wait: compila tudo antes do 1º quadro */
+    const uint64_t t_enter = tm_now(d);   /* só a thread do jogo chama o Present: last_exit é dela */
     vk2_lock(d);
+    if (d->tm.on && d->tm.last_exit) d->tm.game += t_enter - d->tm.last_exit;
     vk2_end_rendering(d);
     if (d->tm.on) vk2_frame_analyze(d);
 #if defined(__ANDROID__)
@@ -1511,6 +1571,7 @@ static HRESULT STDMETHODCALLTYPE v_Present(IDirect3DDevice9 *self, const RECT *s
         return D3D_OK;
     }
     if (r < 0 && r != VK_SUBOPTIMAL_KHR) re5_fatal("vk2", "vkAcquireNextImageKHR -> %s", vk2_result(r));
+    if (r == VK_SUBOPTIMAL_KHR && d->tm.on) d->tm.subopt_acq++;
     /* O blit para a imagem da swapchain vai num command buffer À PARTE, enviado junto (mesmo vkQueueSubmit) mas com a
      * espera do semáforo de aquisição só nele. Antes o quadro inteiro esperava a imagem do compositor (FIFO: vsync) já
      * no primeiro passe de cena: a GPU ficava parada, a CPU esperava a fence e o clock da GPU caía. A DXVK também separa. */
@@ -1625,8 +1686,14 @@ static HRESULT STDMETHODCALLTYPE v_Present(IDirect3DDevice9 *self, const RECT *s
     int prev = d->cur;
     uint64_t this_serial = d->serial;
     submit(d, acq, d->done[idx]);
+    /* VK_GOOGLE_display_timing (só com RE5_FPS_LOG): um presentID por quadro, sem pedir horário */
+    const uint32_t pid = d->tm.dt_on ? ++d->tm.dt_id : 0;
+    VkPresentTimeGOOGLE ptime = {.presentID = pid, .desiredPresentTime = 0};
+    VkPresentTimesInfoGOOGLE ptimes = {.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1,
+                                       .pTimes = &ptime};
     VkPresentInfoKHR pi = {
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .pNext = pid ? &ptimes : NULL,
         .waitSemaphoreCount = 1,
         .pWaitSemaphores = &d->done[idx],
         .swapchainCount = 1,
@@ -1636,7 +1703,7 @@ static HRESULT STDMETHODCALLTYPE v_Present(IDirect3DDevice9 *self, const RECT *s
     /* vkQueuePresentKHR com o mutex: a fila do Vulkan exige acesso exclusivo, e outra thread pode
      * estar num vk2_flush (Lock de buffer, GetRenderTargetData). */
     if (d->pq.on) {
-        present_push(d, idx, d->done[idx]);
+        present_push(d, idx, d->done[idx], pid);
         r = VK_SUCCESS;
         if (d->tm.on) d->tm.presents++;
     } else {
@@ -1647,6 +1714,7 @@ static HRESULT STDMETHODCALLTYPE v_Present(IDirect3DDevice9 *self, const RECT *s
         if (d->tm.on) {
             d->tm.qpresent += re5_stat_now_ns() - tp;
             d->tm.presents++;
+            if (r == VK_SUBOPTIMAL_KHR) d->tm.subopt_pres++;
         }
     }
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -1672,6 +1740,9 @@ static HRESULT STDMETHODCALLTYPE v_Present(IDirect3DDevice9 *self, const RECT *s
     }
     if (d->tm.on) {
         vk2_lock(d);
+        const uint64_t t_exit = re5_stat_now_ns();
+        d->tm.in_present += t_exit - t_enter;
+        d->tm.last_exit = t_exit;
         timing_tick(d);
         vk2_unlock(d);
     }
@@ -1977,6 +2048,14 @@ HRESULT vk2_device_create(vk_d3d9 *d3d, UINT adapter, D3DDEVTYPE type, HWND focu
     {
         const char *fl = getenv("RE5_FPS_LOG");
         d->tm.on = fl && *fl && *fl != '0';
+        if (d->tm.on && vd.display_timing) {
+            d->tm.dt_refresh = (PFN_vkGetRefreshCycleDurationGOOGLE)vd.gdpa(d->dev, "vkGetRefreshCycleDurationGOOGLE");
+            d->tm.dt_past = (PFN_vkGetPastPresentationTimingGOOGLE)vd.gdpa(d->dev, "vkGetPastPresentationTimingGOOGLE");
+            d->tm.dt_on = d->tm.dt_refresh && d->tm.dt_past;
+        }
+        if (d->tm.on)
+            RE5_INFO("vk2", "RE5_FPS_LOG: horários de apresentação (VK_GOOGLE_display_timing): %s",
+                     d->tm.dt_on ? "ligados" : "o driver não tem");
     }
     {
         /* Desligado por padrão (2026-11-11): ele prevê pelo quadro anterior e só aprende que um anexo

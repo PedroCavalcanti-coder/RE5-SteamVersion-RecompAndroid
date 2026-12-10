@@ -5,7 +5,7 @@
 
 A janela só chama scripts/pc_builder.py; toda a lógica (validação, limpeza segura, etapas,
 pacote) fica lá, onde os testes a cobrem. O zip é pequeno: no celular o app o pede no card
-"Código do jogo" e o extrai na pasta do jogo. O jogo e os mods entram pelo app, como sempre.
+"Jogo decompilado" e o extrai na pasta do jogo. O jogo e os mods entram pelo app, como sempre.
 """
 import os
 import queue
@@ -21,7 +21,7 @@ import re5common as rc
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("RE5 Recompiled - gerar o código do jogo para o celular")
+        self.title("RE5 Recompiled - decompilar o jogo para o celular")
         self.geometry("780x560")
         self.q = queue.Queue()
         self.cancel_flag = threading.Event()
@@ -45,13 +45,13 @@ class App(tk.Tk):
         ttk.Button(r, text="Pasta...", command=self._pick_dir).pack(side="left")
         self.exe.trace_add("write", lambda *_: self._on_exe())
 
-        ttk.Label(f, text="2. Salvar o zip do código em:").pack(anchor="w", pady=(10, 0))
+        ttk.Label(f, text="2. Salvar o zip do jogo decompilado em:").pack(anchor="w", pady=(10, 0))
         r = ttk.Frame(f); r.pack(fill="x")
         ttk.Entry(r, textvariable=self.out).pack(side="left", fill="x", expand=True)
         ttk.Button(r, text="Escolher...", command=self._pick_out).pack(side="left", padx=4)
         self.out.trace_add("write", lambda *_: self._refresh())
 
-        ttk.Label(f, text="3. Copie o zip para o celular. No app, use \"Código do jogo\" e escolha o arquivo.\n"
+        ttk.Label(f, text="3. Copie o zip para o celular. No app, use \"Jogo decompilado\" e escolha o arquivo.\n"
                           "    O jogo e os mods continuam sendo importados pelo app, como antes.").pack(anchor="w", pady=(10, 0))
 
         self.status = tk.Text(f, height=6, wrap="word", state="disabled", background="#f4f4f4")
@@ -63,7 +63,7 @@ class App(tk.Tk):
         self.log = tk.Text(f, height=10, wrap="none", state="disabled")
         self.log.pack(fill="both", expand=True, pady=6)
         b = ttk.Frame(f); b.pack(fill="x")
-        self.go = ttk.Button(b, text="Gerar o código", command=self._start)
+        self.go = ttk.Button(b, text="Decompilar o jogo", command=self._start)
         self.go.pack(side="left")
         self.stop = ttk.Button(b, text="Cancelar", command=self.cancel_flag.set, state="disabled")
         self.stop.pack(side="left", padx=6)
@@ -90,12 +90,12 @@ class App(tk.Tk):
                 self.out.set(fixed)
             else:
                 base = e if os.path.isdir(e) else os.path.dirname(e)
-                self.out.set(os.path.join(os.path.dirname(os.path.normpath(base)) or base, "RE5-codigo.zip"))
+                self.out.set(os.path.join(os.path.dirname(os.path.normpath(base)) or base, "RE5-jogo-decompilado.zip"))
         self._refresh()
 
     def _pick_out(self):
-        f = filedialog.asksaveasfilename(title="Salvar o zip do código", defaultextension=".zip",
-                                         filetypes=[("Zip", "*.zip")], initialfile="RE5-codigo.zip")
+        f = filedialog.asksaveasfilename(title="Salvar o zip do jogo decompilado", defaultextension=".zip",
+                                         filetypes=[("Zip", "*.zip")], initialfile="RE5-jogo-decompilado.zip")
         if f:
             self.out.set(os.path.normpath(f))
 

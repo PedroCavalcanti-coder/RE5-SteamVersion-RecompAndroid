@@ -165,12 +165,13 @@ public class GameActivity extends SDLActivity {
         // vale direto; repassá-lo como RE5_CPUS só reduziria os núcleos vistos (o padrão é 2). Sem o
         // modo paralelo o jogo vê 2 de propósito: as threads se revezam num lock só.
         // Vídeo (launcher, aba Gráficos): renderizador, limite de FPS, apresentação e quadros em voo.
-        // Renderizador: a DXVK 1.9.2b (libdxvk_d3d9.so) é o único; RE5_GFX=gl só com tradutor externo (re5_env.txt).
+        // Renderizador: Vulkan 1.1 (vk2) por padrão, DXVK 1.9.2b na opção; RE5_GFX=gl só com tradutor externo (re5_env.txt).
         /* hibrido4: sem limite por padrão, como o hibrido3 (45/32 fps no A54). A integração punha 60 quando o
          * usuário nunca escolheu; quem quiser poupar bateria escolhe 30/45/60 em Configurações > Gráficos. */
         setenvPref(prefs, "gfx_fps_cap", "RE5_FPS_CAP");
-        setenvPref(prefs, "gfx_present", "RE5VK2_PRESENT");   // "" = como o jogo pedir; fifo | mailbox | immediate (vk2)
+        setenvPref(prefs, "gfx_present", "RE5VK2_PRESENT");   // "" = como o jogo pedir; fifo | off (vk2_present_mode.h)
         setenvPref(prefs, "gfx_latency", "RE5VK2_LATENCY");   // quadros em voo do vk2 (1 a 3)
+        applyRefreshRate(prefs);                               // taxa da tela: a mais alta por padrão
         // ID de jogador LAN próprio desta instalação, FIXO (o save do jogo fica em userdata/<ID>): aparelhos com a pasta copiada
         // não ficam com o mesmo ID, que fazia cada um descartar o anúncio do outro. O RE5_STEAM_ID vence o do arquivo
         // (steam_lan.c, load_identity). Quem quiser outro põe RE5_STEAM_ID=<n> no re5_env.txt (Avançado).
@@ -181,7 +182,8 @@ public class GameActivity extends SDLActivity {
             try { nativeSetenv("RE5_STEAM_ID", String.valueOf(lanId)); } catch (Throwable ignored) {}
             Log.i(TAG, "ID de jogador LAN desta instalação: #" + lanId);
         }
-        setenvPref(prefs, "gfx_renderer", "RE5_GFX");               // "" = DXVK (padrão); "vk2" = Vulkan 1.1 nativo
+        // Renderizador: "" = Vulkan 1.1 (vk2, padrão desde 2026-12-09); "dxvk" = DXVK. O re5_env.txt (lido depois) ainda vence.
+        try { nativeSetenv("RE5_GFX", "dxvk".equals(prefs.getString("gfx_renderer", "")) ? "dxvk" : "vk2"); } catch (Throwable ignored) {}
         setenvPref(prefs, "gfx_precompile", "RE5VK2_PRECOMPILE");   // "" = segundo plano; "wait" = antes de entrar; "0" = desligada
         // FSR 1.0 (só no vk2): launcher, aba Gráficos. A escala já foi gravada como Resolution no config.ini;
         // RE5VK2_FSR_SCALE só deixa o vk2 conferir isso no log.
@@ -201,7 +203,8 @@ public class GameActivity extends SDLActivity {
         // Opção do launcher "Sistema de controles": "java" = controles clássicos do app; o runtime lê RE5_TOUCH_JAVA.
         // O renderizador vk2 não implementa o desenho que o toque nativo usa (SetFVF/DrawPrimitiveUP; ver
         // runtime/src/win32/touch_ui_draw.c): com ele os controles são os da View, que desenham por conta própria.
-        boolean vk2 = "vk2".equals(prefs.getString("gfx_renderer", "")) || flags.contains("RE5_GFX=vk2");
+        boolean vk2 = flags.contains("RE5_GFX=vk2") || (!"dxvk".equals(prefs.getString("gfx_renderer", ""))
+                && !flags.contains("RE5_GFX=dxvk") && !flags.contains("RE5_GFX=gl"));
         boolean javaTouch = !"native".equals(prefs.getString("touch_mode", "")) || flags.contains("RE5_TOUCH_JAVA=1") || vk2;
         if (vk2) Log.i(TAG, "renderizador vk2: controles em View (o toque nativo ainda não desenha no vk2)");
         if (javaTouch) {
@@ -440,6 +443,36 @@ public class GameActivity extends SDLActivity {
     protected void onResume() {
         super.onResume();
         hideSystemBars();
+    }
+
+    /* Taxa da tela que o jogo pede (RE5_FRAME_RATE -> ANativeWindow_setFrameRate, na DXVK e no vk2; d3d9_host.c).
+     * "" (padrão) = a mais alta do aparelho. Medido no A54 (2026-12-07, work/android/rotacao_rot2): a 60 Hz cada
+     * quadro fica 2 ou 3 vsyncs na tela (33 ou 50 ms); um quadro de 40 ms aparece como 50 (20 fps). A 120 Hz os
+     * degraus são de 8,3 ms (o mesmo quadro fica 41,7 ms, 24 fps) e o vk2, que apresenta em FIFO, passa de 60.
+     * "60" = como antes; "0" = não pede nada (o sistema escolhe). RE5_FRAME_RATE no re5_env.txt vence. */
+    private void applyRefreshRate(SharedPreferences prefs) {
+        for (String f : envFlags()) if (f.startsWith("RE5_FRAME_RATE=")) return;
+        String v = prefs.getString("gfx_refresh", "");
+        if (v == null || v.isEmpty()) {
+            float best = 60f;
+            try {
+                android.view.Display d = getWindowManager().getDefaultDisplay();
+                android.view.Display.Mode cur = d.getMode();
+                for (android.view.Display.Mode m : d.getSupportedModes())
+                    if (m.getPhysicalWidth() == cur.getPhysicalWidth() && m.getPhysicalHeight() == cur.getPhysicalHeight())
+                        best = Math.max(best, m.getRefreshRate());
+            } catch (Throwable ignored) {}
+            v = String.valueOf(Math.round(best));
+        }
+        try { nativeSetenv("RE5_FRAME_RATE", v); } catch (Throwable ignored) {}
+        float rate = 0f;
+        try { rate = Float.parseFloat(v); } catch (NumberFormatException ignored) {}
+        if (rate > 0f) {   // também na janela: o compositor da Samsung respeita mais o pedido da janela
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.preferredRefreshRate = rate;
+            getWindow().setAttributes(lp);
+        }
+        Log.i(TAG, "taxa da tela pedida: " + v + " Hz (RE5_FRAME_RATE; 0 = o sistema escolhe)");
     }
 
     private void setenvPref(SharedPreferences prefs, String key, String env) {

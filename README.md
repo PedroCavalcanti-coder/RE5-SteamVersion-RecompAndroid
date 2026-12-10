@@ -12,6 +12,11 @@
 Uma **recompilação estática** de *Resident Evil 5: Gold Edition* (Steam, `re5dx9.exe`, x86 PE32) para C portável,
 rodando **nativamente no Android ARM64** com Vulkan — sem Wine, sem Box64, sem emulação dinâmica.
 
+**Como funciona:** o port **usa a decompilação do executável limpo** (`re5dx9.clean.exe`, o executável da Steam sem a
+camada de proteção) para fazer o APK funcionar. O executável da **sua** cópia é decompilado de x86 para C (o **jogo
+decompilado**), compilado para ARM64 e ligado ao runtime deste projeto (Win32, Direct3D 9 → Vulkan, áudio, entrada).
+O APK não traz o jogo decompilado: ele é gerado por você, no PC (RE5Builder) ou no próprio celular.
+
 Baseado nas ferramentas [pcrecomp](https://github.com/sp00nznet/pcrecomp) e na arquitetura de referência do
 [nfsu2-recompiled](https://github.com/codepdbh/nfsu2-recompiled).
 
@@ -38,8 +43,8 @@ aparelho, o driver e as configurações). No Galaxy A54 (Mali-G68) o benchmark p
 - **Controles na tela** com editor de layout, vibração, suporte a controle físico.
 - **Drivers de GPU customizados** (só GPU Adreno/Snapdragon), monitor de desempenho (HUD).
 - **Interface em 6 idiomas** (português, inglês, espanhol, japonês, russo, chinês).
-- **Instalação nova**: o APK **não leva nada do jogo**. O código do jogo é gerado **no seu PC**, a partir do **seu**
-  executável, com o **RE5Builder**, e levado ao celular num zip pequeno (~35 MB).
+- **Instalação nova**: o APK **não leva nada do jogo**. O **jogo decompilado** é gerado a partir do **seu** executável
+  limpo: **no seu PC**, com o **RE5Builder** (zip pequeno, ~35 MB, levado ao celular), ou **no próprio celular**.
 
 ## Como instalar (Android)
 
@@ -59,20 +64,20 @@ nenhum arquivo do jogo.
 1. Baixe na página de [**Releases**](https://github.com/PedroCavalcanti-coder/RE5-SteamVersion-RecompAndroid/releases) da versão 0.2: **`re5_port_0.2.apk`** e **`RE5Builder_0.2_windows-x64.zip`**.
 2. **No PC:** extraia o zip do RE5Builder (mantenha a pasta inteira) e abra **`RE5Builder.exe`**.
    - Em "1", escolha o `re5dx9.clean.exe` (ou a pasta que o tem).
-   - Em "2", escolha onde salvar o `RE5-codigo.zip`.
-   - Clique em **Gerar o código** e espere (~15–25 min). O programa não altera os seus arquivos e apaga os temporários no fim.
+   - Em "2", escolha onde salvar o `RE5-jogo-decompilado.zip`.
+   - Clique em **Decompilar o jogo** e espere (~15–25 min). O programa não altera os seus arquivos e apaga os temporários no fim.
    - O Windows pode mostrar o aviso de "editor desconhecido" (o programa não é assinado): *Mais informações → Executar assim mesmo*.
 3. **No celular:** instale o `re5_port_0.2.apk` (permita instalar de fonte desconhecida) e abra o app.
 4. Em **Instalar o jogo**, escolha o `.zip` ou `.rar` da pasta do jogo (precisa conter `nativePC_MT`). Aguarde a extração.
-5. Copie o `RE5-codigo.zip` para o celular. No card **Código do jogo**, toque em **Escolher o zip do código…** e escolha-o.
-   O card mostra **Pronto** quando o código casa com o executável.
+5. Copie o `RE5-jogo-decompilado.zip` para o celular. No card **Jogo decompilado**, toque em **Escolher o zip do jogo decompilado…** e escolha-o.
+   O card mostra **Pronto** quando o jogo decompilado casa com o executável.
 6. Toque em **JOGAR**.
 
-> Atualizou o app? Se o card avisar de "outra versão do app (ABI)", gere o `RE5-codigo.zip` de novo no RE5Builder da versão atual.
+> Atualizou o app? Se o card avisar de "outra versão do app (ABI)", gere o `RE5-jogo-decompilado.zip` de novo no RE5Builder da versão atual.
 
 **RecompLauncher (opcional, só Windows):** o RE5Builder já vem com o `recomplauncher.json`. No [RecompLauncher](https://recomplauncher.com),
-instale este projeto, escolha o seu `re5dx9.clean.exe` e toque em Play: o RE5Builder abre com ele escolhido e o `RE5-codigo.zip` cai na pasta
-*Open the generated code folder*. Isso gera o código **para o app Android**; o jogo nativo de PC ainda não faz parte do release. Não há suporte a Linux nem Mac.
+instale este projeto, escolha o seu `re5dx9.clean.exe` e toque em Play: o RE5Builder abre com ele escolhido e o `RE5-jogo-decompilado.zip` cai na pasta
+*Open the generated code folder*. Isso decompila o jogo **para o app Android**; o jogo nativo de PC ainda não faz parte do release. Não há suporte a Linux nem Mac.
 
 **Dicas**
 
@@ -158,7 +163,7 @@ docs/         plano, estado, arquitetura (em português)
 ## Aviso legal
 
 Este é um projeto de fãs, **sem ligação com a Capcom**, e **não distribui arquivos do jogo, nem código derivado dele**.
-O APK e o RE5Builder não contêm nada do jogo: o código do jogo é gerado no PC de quem tem uma cópia legítima, a partir
-do executável dela, e nunca é publicado. Todo o conteúdo original do jogo deve vir de uma cópia legalmente adquirida de
+O APK e o RE5Builder não contêm nada do jogo: o jogo decompilado é gerado por quem tem uma cópia legítima, no PC ou no
+celular, a partir do executável limpo dela, e nunca é publicado. Todo o conteúdo original do jogo deve vir de uma cópia legalmente adquirida de
 *Resident Evil 5*. *Resident Evil* é marca da **Capcom Co., Ltd.** O código deste repositório (ferramentas e runtime
 de compatibilidade) está sob a licença MIT.
