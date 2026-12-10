@@ -725,7 +725,7 @@ static void rl_start(void)
     static int started;
     if (started) return;
     started = 1;
-    rl_ach_set_info(RL_RECOMP_ID, "0.3");
+    rl_ach_set_info(RL_RECOMP_ID, "0.2.1");
     int on = rl_ach_init("", NULL, NULL);
     RE5_INFO("steam_api", "Recomp Achievements: %s", on ? "conectado ao RecompLauncher" : "sem RecompLauncher (nada a enviar)");
     for (uint32_t i = 0; i < g_nstats; i++)
