@@ -83,7 +83,7 @@ public class GameActivity extends SDLActivity {
         @Override
         public void run() {
             updateTelemetry();
-            hudHandler.postDelayed(this, 500);
+            hudHandler.postDelayed(this, 1000);   // lê o /proc de todas as threads: a cada 500 ms era ~11% de um núcleo
         }
     };
 
@@ -142,6 +142,7 @@ public class GameActivity extends SDLActivity {
         gameDir = getIntent().getStringExtra("GAME_DIR");
         if (gameDir == null) gameDir = GameStorage.gameDir(this).getAbsolutePath();
         GameStorage.provisionCleanFromAssets(this, new File(gameDir));
+        LanIdentity.ensureConfig(this, new File(gameDir));   // antes do id: é por ele que se sabe se o app já rodou aqui
         LanIdentity.ensureOwned(this, new File(gameDir));   // ID de jogador LAN próprio desta instalação (pasta copiada = ID repetido)
         TouchConfig.export(this, new File(gameDir, "touch_layout.cfg"));   // layout/opções do toque nativo (runtime C)
 
@@ -153,25 +154,21 @@ public class GameActivity extends SDLActivity {
         } catch (Throwable ignored) {}
 
         SharedPreferences prefs = getSharedPreferences("re5_settings", MODE_PRIVATE);
-        // Modo paralelo: as threads do jogo rodam em paralelo, com lock apenas no HLE.
-        // Garante uso pleno dos núcleos da CPU (Cortex-A78) e alimenta a GPU com alta taxa de quadros.
-        if (prefs.getBoolean("parallel_mode", true)) {
-            try {
-                nativeSetenv("RE5_GUEST_LOCK", "hle");
-            } catch (Throwable ignored) {}
-        }
+        // As threads do jogo rodam em paralelo, com lock apenas no HLE. É o único modo: o código do jogo é compilado
+        // sem o ponto de troca em cada chamada (RE5_CALL_SAFEPOINT=OFF), de que o modo "uma thread por vez" precisava.
+        try { nativeSetenv("RE5_GUEST_LOCK", "hle"); } catch (Throwable ignored) {}
+        applyTestVariant();
         // Workers (JobThread do config.ini, aba Desempenho): o próprio jogo lê. No modo paralelo o
         // GetSystemInfo já anuncia todos os núcleos do aparelho (kernel32_env.c), então JobThread=8
         // vale direto; repassá-lo como RE5_CPUS só reduziria os núcleos vistos (o padrão é 2). Sem o
         // modo paralelo o jogo vê 2 de propósito: as threads se revezam num lock só.
         // Vídeo (launcher, aba Gráficos): renderizador, limite de FPS, apresentação e quadros em voo.
         // Renderizador: Vulkan 1.1 (vk2) por padrão, DXVK 1.9.2b na opção; RE5_GFX=gl só com tradutor externo (re5_env.txt).
-        /* hibrido4: sem limite por padrão, como o hibrido3 (45/32 fps no A54). A integração punha 60 quando o
-         * usuário nunca escolheu; quem quiser poupar bateria escolhe 30/45/60 em Configurações > Gráficos. */
-        setenvPref(prefs, "gfx_fps_cap", "RE5_FPS_CAP");
-        setenvPref(prefs, "gfx_present", "RE5VK2_PRESENT");   // "" = como o jogo pedir; fifo | off (vk2_present_mode.h)
+        // FPS, vsync e taxa da tela são os do menu do jogo (config.ini: FrameRate, VSYNC, RefreshRate). O launcher não
+        // manda mais neles; RE5_FPS_CAP, RE5VK2_PRESENT e RE5_FRAME_RATE no re5_env.txt continuam valendo para teste.
         setenvPref(prefs, "gfx_latency", "RE5VK2_LATENCY");   // quadros em voo do vk2 (1 a 3)
-        applyRefreshRate(prefs);                               // taxa da tela: a mais alta por padrão
+        applyGameDisplay(prefs);
+        applyScreenShape(prefs);
         // ID de jogador LAN próprio desta instalação, FIXO (o save do jogo fica em userdata/<ID>): aparelhos com a pasta copiada
         // não ficam com o mesmo ID, que fazia cada um descartar o anúncio do outro. O RE5_STEAM_ID vence o do arquivo
         // (steam_lan.c, load_identity). Quem quiser outro põe RE5_STEAM_ID=<n> no re5_env.txt (Avançado).
@@ -192,9 +189,8 @@ public class GameActivity extends SDLActivity {
             try { nativeSetenv("RE5VK2_FSR", "1"); } catch (Throwable ignored) {}
             setenvPref(prefs, "fsr_sharp", "RE5VK2_FSR_SHARP");   // "" = padrão (0,6); "0" = sem RCAS
             setenvPref(prefs, "fsr_scale", "RE5VK2_FSR_SCALE");
-            if (prefs.getBoolean("fsr_fill", true)) {
-                try { nativeSetenv("RE5VK2_FSR_FILL", "1"); } catch (Throwable ignored) {}
-            }
+            // A proporção é da superfície do jogo (applyScreenShape); dentro dela o FSR sempre preenche.
+            try { nativeSetenv("RE5VK2_FSR_FILL", "1"); } catch (Throwable ignored) {}
         }
         // Mods: o launcher já copiou os arquivos dos mods ligados para a pasta do jogo (ModInstaller); nada de RE5_MODS aqui.
         applyCacheDirs();
@@ -205,7 +201,8 @@ public class GameActivity extends SDLActivity {
         // runtime/src/win32/touch_ui_draw.c): com ele os controles são os da View, que desenham por conta própria.
         boolean vk2 = flags.contains("RE5_GFX=vk2") || (!"dxvk".equals(prefs.getString("gfx_renderer", ""))
                 && !flags.contains("RE5_GFX=dxvk") && !flags.contains("RE5_GFX=gl"));
-        boolean javaTouch = !"native".equals(prefs.getString("touch_mode", "")) || flags.contains("RE5_TOUCH_JAVA=1") || vk2;
+        boolean javaTouch = !"native".equals(prefs.getString("touch_mode", "")) || flags.contains("RE5_TOUCH_JAVA=1") || vk2
+                || PadStyle.isXbox(prefs.getString(PadStyle.PREF, ""));   // o toque nativo só tem os ícones do RE5
         if (vk2) Log.i(TAG, "renderizador vk2: controles em View (o toque nativo ainda não desenha no vk2)");
         if (javaTouch) {
             try { nativeSetenv("RE5_TOUCH_JAVA", "1"); } catch (Throwable ignored) {}
@@ -259,6 +256,7 @@ public class GameActivity extends SDLActivity {
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                 HudPrefs.place(hudLp, prefs.getInt("hud_pos", HudPrefs.POS_TOP_LEFT), dp(16), dp(10));
                 mLayout.addView(hudLayout, hudLp);
+                hudOn = true;
                 hudHandler.post(hudRunnable);
             }
 
@@ -445,34 +443,159 @@ public class GameActivity extends SDLActivity {
         hideSystemBars();
     }
 
-    /* Taxa da tela que o jogo pede (RE5_FRAME_RATE -> ANativeWindow_setFrameRate, na DXVK e no vk2; d3d9_host.c).
-     * "" (padrão) = a mais alta do aparelho. Medido no A54 (2026-12-07, work/android/rotacao_rot2): a 60 Hz cada
-     * quadro fica 2 ou 3 vsyncs na tela (33 ou 50 ms); um quadro de 40 ms aparece como 50 (20 fps). A 120 Hz os
-     * degraus são de 8,3 ms (o mesmo quadro fica 41,7 ms, 24 fps) e o vk2, que apresenta em FIFO, passa de 60.
-     * "60" = como antes; "0" = não pede nada (o sistema escolhe). RE5_FRAME_RATE no re5_env.txt vence. */
-    private void applyRefreshRate(SharedPreferences prefs) {
+    /* Minimizado, nada do app roda: painel de desempenho e vigia dos controles gastavam CPU (e bateria) à toa. */
+    private boolean hudOn;
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        if (hudOn) {
+            hudHandler.removeCallbacks(hudRunnable);
+            hudHandler.post(hudRunnable);
+        }
+        if (touchView != null) touchView.setActive(true);
+        if (netReleased) {
+            netReleased = false;
+            acquireNetworkLocks();
+        }
+    }
+
+    private boolean netReleased;   // travas de Wi-Fi soltas no onStop
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        hudHandler.removeCallbacks(hudRunnable);
+        if (touchView != null) touchView.setActive(false);
+        // As travas de Wi-Fi não deixam o rádio descansar. Sem outro jogador na sala, minimizado, não servem para nada.
+        boolean live = false;
+        try { live = nativeLanLive(); } catch (Throwable ignored) {}   // biblioteca ainda não carregada
+        if (!live && wifiLock != null && !netReleased) {
+            netReleased = true;
+            releaseNetworkLocks();
+        }
+        // Pasta de saves do jogador: leva já ao sair da tela (fechado pelos recentes, o app pode nem voltar ao launcher).
+        if (SaveSync.externalDir(this) != null) new Thread(() -> {
+            android.os.SystemClock.sleep(1500);   // o jogo pode estar terminando de gravar
+            SaveSync.push(getApplicationContext());
+        }, "re5-save-push").start();
+    }
+
+    /* Tela no Android. Quem escolhe taxa, vsync e FPS é o menu do jogo:
+     * - RE5_DISPLAY_RATES leva ao jogo as taxas reais do aparelho (60, 90, 120, 165...); antes ele só via 60 Hz;
+     * - a taxa pedida ao sistema é a RefreshRate do config.ini, relida quando o jogo grava o arquivo.
+     * Na primeira abertura desta versão a RefreshRate passa para a máxima: o "60Hz" que estava lá não era escolha, era a
+     * única que o jogo conhecia. FullScreen fica sempre OFF: a janela do jogo já ocupa a tela (a linha saiu do menu). */
+    private android.os.FileObserver iniWatch;
+    private final Runnable readGameRate = () -> requestGameRate(new GameConfigIni(new File(gameDir)));
+
+    private void applyGameDisplay(SharedPreferences prefs) {
+        java.util.TreeSet<Integer> rates = new java.util.TreeSet<>();
+        try {
+            android.view.Display d = getWindowManager().getDefaultDisplay();
+            android.view.Display.Mode cur = d.getMode();
+            for (android.view.Display.Mode m : d.getSupportedModes())
+                if (m.getPhysicalWidth() == cur.getPhysicalWidth() && m.getPhysicalHeight() == cur.getPhysicalHeight())
+                    rates.add(Math.round(m.getRefreshRate()));
+        } catch (Throwable ignored) {}
+        if (rates.isEmpty()) rates.add(60);
+        String list = android.text.TextUtils.join(",", rates);
+        try { nativeSetenv("RE5_DISPLAY_RATES", list); } catch (Throwable ignored) {}
+        GameConfigIni ini = new GameConfigIni(new File(gameDir));
+        if (ini.exists()) {
+            boolean save = !"OFF".equalsIgnoreCase(ini.get("DISPLAY", "FullScreen", "OFF"));
+            if (save) ini.set("DISPLAY", "FullScreen", "OFF");
+            // Só quando a máxima do aparelho aumenta (1ª abertura, ou a "Fluidez de movimentos" da Samsung foi ligada: no
+            // modo Padrão o Android informa só 60 Hz). Depois disso vale o que o jogador escolher no menu do jogo.
+            if (rates.last() > prefs.getInt("game_display_max", 0)) {
+                ini.set("DISPLAY", "RefreshRate", rates.last() + "Hz");
+                save = true;
+                prefs.edit().putInt("game_display_max", rates.last()).apply();
+            }
+            // O vk2 não tem antisserrilhado: um config.ini com MSAA (da DXVK ou do PC) fecharia o jogo ao abrir.
+            if (!"dxvk".equals(prefs.getString("gfx_renderer", "")) && !"NONE".equalsIgnoreCase(ini.get("GRAPHICS", "MSAA", "NONE"))) {
+                ini.set("GRAPHICS", "MSAA", "NONE");
+                save = true;
+            }
+            if (save && !ini.save()) Log.w(TAG, "config.ini: não consegui gravar a tela");
+        }
+        Log.i(TAG, "taxas da tela do aparelho: " + list + " Hz");
+        requestGameRate(ini);
+        File dir = ini.dir();
+        if (dir.isDirectory()) {
+            iniWatch = new android.os.FileObserver(dir.getPath(), android.os.FileObserver.CLOSE_WRITE) {
+                @Override public void onEvent(int event, String path) {
+                    if (!"config.ini".equalsIgnoreCase(path)) return;
+                    View v = getWindow().getDecorView();
+                    v.removeCallbacks(readGameRate);
+                    v.postDelayed(readGameRate, 500);   // o jogo regrava o arquivo inteiro a cada chave
+                }
+            };
+            iniWatch.startWatching();
+        }
+    }
+
+    /** Pede ao sistema a taxa do jogo também pela janela: o compositor da Samsung respeita mais esse pedido. */
+    private void requestGameRate(GameConfigIni ini) {
         for (String f : envFlags()) if (f.startsWith("RE5_FRAME_RATE=")) return;
-        String v = prefs.getString("gfx_refresh", "");
-        if (v == null || v.isEmpty()) {
-            float best = 60f;
-            try {
-                android.view.Display d = getWindowManager().getDefaultDisplay();
-                android.view.Display.Mode cur = d.getMode();
-                for (android.view.Display.Mode m : d.getSupportedModes())
-                    if (m.getPhysicalWidth() == cur.getPhysicalWidth() && m.getPhysicalHeight() == cur.getPhysicalHeight())
-                        best = Math.max(best, m.getRefreshRate());
-            } catch (Throwable ignored) {}
-            v = String.valueOf(Math.round(best));
-        }
-        try { nativeSetenv("RE5_FRAME_RATE", v); } catch (Throwable ignored) {}
         float rate = 0f;
-        try { rate = Float.parseFloat(v); } catch (NumberFormatException ignored) {}
-        if (rate > 0f) {   // também na janela: o compositor da Samsung respeita mais o pedido da janela
-            WindowManager.LayoutParams lp = getWindow().getAttributes();
-            lp.preferredRefreshRate = rate;
-            getWindow().setAttributes(lp);
+        try { rate = Float.parseFloat(ini.get("DISPLAY", "RefreshRate", "0").replaceAll("[^0-9.]", "")); } catch (NumberFormatException ignored) {}
+        WindowManager.LayoutParams lp = getWindow().getAttributes();
+        if (rate < 24f || lp.preferredRefreshRate == rate) return;
+        lp.preferredRefreshRate = rate;
+        getWindow().setAttributes(lp);
+        Log.i(TAG, "taxa da tela pedida pelo jogo: " + rate + " Hz");
+    }
+
+    /* Formato da imagem (Configurações > Gráficos, "screen_shape"): "" = a tela inteira do celular; "16:9" = a proporção
+     * do jogo, centralizada, com bordas pretas. É a própria superfície que muda de tamanho: vale para o vk2, a DXVK e o
+     * FSR, sem custo de GPU. */
+    private void applyScreenShape(SharedPreferences prefs) {
+        if (mLayout == null || mSurface == null) return;
+        mLayout.setBackgroundColor(Color.BLACK);
+        if (!"16:9".equals(prefs.getString("screen_shape", ""))) return;
+        mLayout.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> fit16x9(r - l, b - t));
+        fit16x9(mLayout.getWidth(), mLayout.getHeight());
+    }
+
+    private void fit16x9(int w, int h) {
+        if (mSurface == null || w <= 0 || h <= 0) return;
+        int gw = Math.min(w, Math.round(h * 16f / 9f)) & ~1, gh = Math.min(h, Math.round(w * 9f / 16f)) & ~1;
+        ViewGroup.LayoutParams cur = mSurface.getLayoutParams();
+        if (cur != null && cur.width == gw && cur.height == gh) return;
+        RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(gw, gh);
+        lp.addRule(RelativeLayout.CENTER_IN_PARENT);
+        mSurface.post(() -> { if (mSurface != null) mSurface.setLayoutParams(lp); });
+    }
+
+    /** Ponto da tela (px do layout) -> fração 0..1 da imagem do jogo, descontando as bordas. */
+    static float[] toGame(float x, float y, float w, float h) {
+        View s = mSurface;
+        if (s != null && s.getWidth() > 0 && s.getHeight() > 0) {
+            x -= s.getLeft();
+            y -= s.getTop();
+            w = s.getWidth();
+            h = s.getHeight();
         }
-        Log.i(TAG, "taxa da tela pedida: " + v + " Hz (RE5_FRAME_RATE; 0 = o sistema escolhe)");
+        return new float[]{Math.max(0f, Math.min(1f, x / w)), Math.max(0f, Math.min(1f, y / h))};
+    }
+
+    /** Versão de teste (scripts/variantes_android.py): assets/re5_teste.txt fixa quais otimizações ficam ligadas neste APK.
+     *  Sem o arquivo (todo APK normal) não faz nada. Vale mais que o re5_env.txt. */
+    private void applyTestVariant() {
+        try (BufferedReader br = new BufferedReader(new java.io.InputStreamReader(getAssets().open("re5_teste.txt")))) {
+            String l;
+            while ((l = br.readLine()) != null) {
+                l = l.trim();
+                if (l.startsWith("#")) Log.i(TAG, "versão de teste: " + l.substring(1).trim());
+                int eq = l.indexOf('=');
+                if (l.startsWith("#") || eq <= 0) continue;
+                nativeSetenv(l.substring(0, eq), l.substring(eq + 1));
+            }
+        } catch (java.io.FileNotFoundException ignored) {
+        } catch (Exception e) {
+            throw new IllegalStateException("re5_teste.txt ilegível", e);
+        }
     }
 
     private void setenvPref(SharedPreferences prefs, String key, String env) {
@@ -699,6 +822,74 @@ public class GameActivity extends SDLActivity {
     @SuppressWarnings("unused")
     public void showNotice(final String text) {
         runOnUiThread(() -> android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_LONG).show());
+    }
+
+    // ---- banner nativo de pedido de entrada no co-op LAN (botoes Aceitar / Recusar acima do TouchControlsView) ----
+    private LinearLayout joinPromptBanner;
+    private TextView joinPromptText;
+
+    public static native void nativeAnswerPending(boolean accept);
+    public static native boolean nativeLanLive();
+
+    @SuppressWarnings("unused")
+    public void showJoinPrompt(final String who) {
+        runOnUiThread(() -> {
+            if (mLayout == null) return;
+            if (joinPromptBanner == null) {
+                LinearLayout card = new LinearLayout(this);
+                card.setOrientation(LinearLayout.VERTICAL);
+                card.setGravity(Gravity.CENTER_HORIZONTAL);
+                card.setPadding(dp(16), dp(10), dp(16), dp(10));
+                GradientDrawable bg = new GradientDrawable();
+                bg.setColor(0xEE101418);
+                bg.setCornerRadius(dp(12));
+                bg.setStroke(dp(2), 0xFFF59E0B);
+                card.setBackground(bg);
+
+                joinPromptText = text("", 14, Color.WHITE, true);
+                joinPromptText.setGravity(Gravity.CENTER);
+                card.addView(joinPromptText);
+
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER);
+                LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                rLp.topMargin = dp(8);
+
+                LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
+                bLp.setMargins(dp(6), 0, dp(6), 0);
+
+                row.addView(button(L.t("Aceitar"), 0xFF2E7D32, v -> {
+                    hideJoinPrompt();
+                    try { nativeAnswerPending(true); } catch (Throwable ignored) {}
+                }), bLp);
+                row.addView(button(L.t("Recusar"), 0xFF9A2A2A, v -> {
+                    hideJoinPrompt();
+                    try { nativeAnswerPending(false); } catch (Throwable ignored) {}
+                }), bLp);
+
+                card.addView(row, rLp);
+                RelativeLayout.LayoutParams lp = new RelativeLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                lp.addRule(RelativeLayout.ALIGN_PARENT_TOP);
+                lp.addRule(RelativeLayout.CENTER_HORIZONTAL);   // o mLayout é RelativeLayout: gravity seria ignorado
+                lp.topMargin = dp(12);
+                mLayout.addView(card, lp);
+                joinPromptBanner = card;
+            }
+            joinPromptText.setText(who + L.t(" quer entrar na sua sessao") + "\n" + L.t("No controle: LB+A aceita, LB+B recusa"));
+            joinPromptBanner.setVisibility(View.VISIBLE);
+            joinPromptBanner.bringToFront();
+        });
+    }
+
+    @SuppressWarnings("unused")
+    public void hideJoinPrompt() {
+        runOnUiThread(() -> {
+            if (joinPromptBanner != null) joinPromptBanner.setVisibility(View.GONE);
+        });
     }
 
     // ---- enlace Bluetooth do multiplayer LAN (runtime/src/win32/bt_link.c chama por JNI) ----

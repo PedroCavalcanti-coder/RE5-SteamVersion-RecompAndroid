@@ -59,7 +59,7 @@ spin_pause = false
 # call indireto (vtable/ponteiro) com cache no ponto de chamada (fase P2, dispatch_ic): mesmo
 # alvo da vez anterior = sem a busca na tabela hash. Trilha e preempção iguais. A/B do usuário
 # (2026-11-03, benchmark variável 1080p): 89,4 com contra 90,1 sem - empate, desligado.
-call_site_cache = false
+call_site_cache = true
 # call/jmp/ret de função do jogo (abaixo de flags_dead_at_ret_below) deixam de gravar cf..of na CPU:
 # quem retorna e quem é chamado nunca as lê (mesma premissa da análise de flags no ret).
 elide_flag_stores = true
@@ -75,6 +75,15 @@ wide_addr = true
 out_dir = "generated/src"
 catalog = "work/catalog.json"
 seeds = "work/seeds_all.json"
+
+# Fase 5: folhas puras que o compilador teria embutido viram o próprio corpo no ponto de chamada
+# (lift32_cpu, call_intrinsics): sem sincronizar registradores, sem endereço de retorno, e o
+# resultado x87 fica nos locais do trecho. O texto vê esp como antes do call ([esp+4] do chamado
+# = [c->esp] aqui). Só funções que não mexem em registradores além do que o texto faz.
+[lift.call_intrinsics]
+# sqrtf do jogo: push ebp; mov ebp, esp; fld dword [ebp+8]; fsqrt; pop ebp; ret. 913 chamadas
+# diretas; o override re5_ov_00428D60 era ~2,5% do perfil só com a cola da chamada (21/12).
+"0x00428D60" = "fpush(c, __builtin_sqrt((double)rdf32(c->esp)));"
 
 [runtime]
 # "global": um lock único serializa as threads do guest (correção primeiro).

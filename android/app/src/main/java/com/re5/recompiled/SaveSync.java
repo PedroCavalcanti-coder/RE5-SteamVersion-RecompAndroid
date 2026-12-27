@@ -70,6 +70,12 @@ public final class SaveSync {
         return s.isEmpty() ? null : new File(s);
     }
 
+    /** Etapa 3: há uma pasta de saves escolhida e o app consegue usá-la. */
+    static boolean ready(Context c) {
+        File d = externalDir(c);
+        return d != null && hasAccess() && d.isDirectory() && d.canWrite();
+    }
+
     public static void setExternalDir(Context c, File dir) {
         SharedPreferences.Editor e = c.getSharedPreferences(ControlsOptions.PREFS, Context.MODE_PRIVATE).edit();
         if (dir == null) e.remove(PREF_PATH); else e.putString(PREF_PATH, dir.getAbsolutePath());
@@ -79,7 +85,14 @@ public final class SaveSync {
     /** Caminho de arquivo da pasta escolhida no seletor (volume principal ou cartão). null = não deu para resolver. */
     public static File pathFromTree(Uri tree) {
         try {
-            String id = DocumentsContract.getTreeDocumentId(tree);   // "primary:Documents/RE5"
+            return pathFromId(DocumentsContract.getTreeDocumentId(tree));   // "primary:Documents/RE5"
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    static File pathFromId(String id) {
+        try {
             int i = id.indexOf(':');
             if (i < 0) return null;
             String vol = id.substring(0, i), rel = id.substring(i + 1);
@@ -92,6 +105,62 @@ public final class SaveSync {
 
     public static boolean hasAccess() {
         return Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager();
+    }
+
+    /**
+     * Passa a usar a pasta escolhida. Com um save diferente em cada lado, pergunta qual vale: a data não serve, porque um jogo
+     * recém-aberto grava um save vazio e mais novo. O outro fica em save_backup/ na pasta do jogo. done roda na thread de UI.
+     */
+    static void choose(android.app.Activity a, File picked, Runnable done) {
+        File dir = GameFolders.saveRoot(picked), game = GameStorage.gameDir(a);
+        new Thread(() -> {
+            try {
+                GameFolders.adoptLoose(dir);
+            } catch (IOException e) {
+                a.runOnUiThread(() -> toast(a, L.t("Não consegui usar essa pasta.")));
+                return;
+            }
+            if (!GameFolders.conflict(game, dir)) {
+                finish(a, dir, done);
+                return;
+            }
+            java.text.DateFormat f = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT);
+            String of = f.format(GameFolders.folderSave(dir).lastModified()), og = f.format(GameFolders.gameSave(game).lastModified());
+            a.runOnUiThread(() -> {
+                if (a.isFinishing() || a.isDestroyed()) return;
+                new android.app.AlertDialog.Builder(a, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                        .setTitle(L.t("Qual save usar?"))
+                        .setMessage(L.t("Há um save na pasta e outro no jogo, e eles são diferentes. O que você não escolher fica guardado em save_backup, na pasta do jogo.")
+                                + "\n\n" + L.t("Save da pasta") + ": " + of + "\n" + L.t("Save do jogo") + ": " + og)
+                        .setPositiveButton(L.t("Save da pasta"), (d, w) -> settle(a, game, dir, true, done))
+                        .setNegativeButton(L.t("Save do jogo"), (d, w) -> settle(a, game, dir, false, done))
+                        .setNeutralButton(L.t("Cancelar"), null).show();
+            });
+        }, "re5-save-choose").start();
+    }
+
+    private static void settle(android.app.Activity a, File game, File dir, boolean fromFolder, Runnable done) {
+        new Thread(() -> {
+            try {
+                GameFolders.use(game, dir, fromFolder);
+                finish(a, dir, done);
+            } catch (IOException e) {
+                a.runOnUiThread(() -> toast(a, L.t("Não consegui copiar os saves")));
+            }
+        }, "re5-save-settle").start();
+    }
+
+    private static void finish(android.app.Activity a, File dir, Runnable done) {
+        setExternalDir(a, dir);
+        boolean ok = pull(a) >= 0 && push(a) >= 0;
+        a.runOnUiThread(() -> {
+            toast(a, ok ? L.t("Pasta escolhida: ") + dir.getAbsolutePath() : L.t("Não consegui copiar os saves"));
+            if (!a.isFinishing() && !a.isDestroyed()) done.run();
+        });
+    }
+
+    private static void toast(Context c, String s) {
+        android.widget.Toast.makeText(c, s, android.widget.Toast.LENGTH_LONG).show();
     }
 
     /** pasta -> jogo (o que é mais novo lá). Devolve quantos arquivos copiou, ou -1 se deu erro. */
@@ -135,7 +204,7 @@ public final class SaveSync {
         if (to.isFile() && to.lastModified() > from.lastModified() + 2000) return 0;   // o outro lado é mais novo
         File dir = to.getParentFile();
         if (dir != null && !dir.isDirectory() && !dir.mkdirs()) throw new IOException("mkdir " + dir);
-        File tmp = new File(dir, to.getName() + ".re5tmp");
+        File tmp = new File(dir, to.getName() + ".re5tmp" + android.os.Process.myPid());
         try (InputStream in = new FileInputStream(from); OutputStream out = new FileOutputStream(tmp)) {
             byte[] buf = new byte[65536];
             int r;

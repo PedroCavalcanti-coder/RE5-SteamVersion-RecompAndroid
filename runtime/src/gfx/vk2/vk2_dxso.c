@@ -77,7 +77,7 @@ enum { GFloor = 8, GFract = 10, GSin = 13, GCos = 14, GPow = 26, GExp2 = 29, GLo
        GFAbs = 4, GFSign = 6, GFMin = 37, GFMax = 40, GFClamp = 43, GCross = 68, GNormalize = 69,
        GNClamp = 81 };
 enum { SC_UniformConstant = 0, SC_Input = 1, SC_Uniform = 2, SC_Output = 3, SC_Function = 7 };
-enum { D_SpecId = 1, D_Block = 2, D_ArrayStride = 6, D_BuiltIn = 11, D_Invariant = 18, D_Centroid = 16, D_Location = 30,
+enum { D_RelaxedPrecision = 0, D_SpecId = 1, D_Block = 2, D_ArrayStride = 6, D_BuiltIn = 11, D_Invariant = 18, D_Centroid = 16, D_Location = 30,
        D_Binding = 33, D_DescriptorSet = 34, D_Offset = 35 };
 enum { B_Position = 0, B_PointSize = 1, B_FragCoord = 15, B_FrontFacing = 17, B_FragDepth = 22 };
 
@@ -733,6 +733,98 @@ static uint32_t sample(cx *c, uint32_t s, uint32_t coord, int proj, int bias, in
     return r;
 }
 
+/* ---- precisão reduzida (_pp) ----
+ * RE5VK2_FP16: 0 (padrão) ignora o _pp do bytecode; 1 decora com RelaxedPrecision os resultados das instruções _pp do PS; 2 também as
+ * entradas declaradas com _pp. É uma permissão, não uma ordem: a Mali calcula em 16 bits, o PC em geral ignora.
+ * Ficam SEMPRE em 32 bits, com ou sem _pp, os casos em que o FP16 (máximo 65504, 10 bits de mantissa) estraga a imagem e o PC em que o
+ * jogo foi testado escondia:
+ *   - rcp, rsq, log, exp, pow, nrm, lit, sincos, frc e matrizes: estouram, ou perdem a parte fracionária;
+ *   - produto escalar de um registrador com ele mesmo (comprimento ao quadrado);
+ *   - coordenada de textura (texel errado em textura grande) e profundidade, no cálculo e na amostra comparada. */
+static int fp16_level(void)
+{
+    static int lv = -1;
+    if (lv < 0) {
+        const char *e = getenv("RE5VK2_FP16");
+        lv = e && (*e == '1' || *e == '2') ? *e - '0' : 0;
+    }
+    return lv;
+}
+
+static uint32_t reg_id(uint32_t tok) { return tok & (0x70001800u | 0x7FFu); }   /* tipo e número */
+
+/* O valor escrito em reg (componentes mask) vira coordenada de textura? Segue o código a partir de `from` até o registrador ser regravado;
+ * depois de um if/loop não confia mais nas regravações. Na dúvida responde que sim. */
+static int feeds_coord(const cx *c, size_t from, uint32_t reg, uint32_t mask)
+{
+    int flow_seen = 0;
+    for (size_t i = from; i < c->ndw && mask;) {
+        const uint32_t tok = c->code[i], op = tok & 0xFFFF;
+        if (op == 0xFFFF) break;
+        if (op == 0xFFFE) { i += 1 + ((tok >> 16) & 0x7FFF); continue; }
+        const uint32_t len = (tok >> 24) & 0xF, *a = &c->code[i + 1];
+        const int pred = (tok >> 28) & 1;
+        i += 1 + len;
+        if (i > c->ndw) return 1;
+        if ((op >= 25 && op <= 30) || (op >= 38 && op <= 45) || op == 96) { flow_seen = 1; continue; }   /* if, else, loop, rep, break */
+        if (op == 31 || op == 81 || op == 48 || op == 47 || op == 0 || !len) continue;                   /* dcl, def, nop */
+        if (op == 66 || op == 93 || op == 95) {
+            const uint32_t s = a[1 + pred], samp = a[2 + pred + ((s >> 13) & 1)] & 15u, sw = swizzle_of(s);
+            const int two = op == 66 && !((tok >> 16) & 0xFF) && c->out->sampler_type[samp] == RE5VK2_TEX_2D && !(c->var.depth_samplers >> samp & 1);
+            if (reg_id(s) == reg)
+                for (int k = 0; k < (two ? 2 : 4); k++)
+                    if (mask >> (sw >> (2 * k) & 3) & 1) return 1;
+        }
+        if (op != 65 && !pred && !flow_seen && reg_id(a[0]) == reg) mask &= ~(a[0] >> 16);
+    }
+    return 0;
+}
+
+static void relax(cx *c, uint32_t v)
+{
+    OP(&c->decor, SOpDecorate, v, D_RelaxedPrecision);
+    c->out->n_relaxed++;
+}
+
+/* A instrução _pp op (destino dtok, fontes s) acabou de gravar o corpo a partir de `from`: decora o que pode ficar em 16 bits.
+ * Com predicado não é chamada: o OpSelect junta o valor antigo, que pode ser de 32 bits. */
+static void relax_inst(cx *c, uint32_t op, uint32_t dtok, const uint32_t s[4], size_t from, size_t next)
+{
+    const int tex = op == 66 || op == 93 || op == 95;
+    switch (op) {
+    case 2: case 3: case 4: case 5: case 10: case 11: case 12: case 13: case 18: case 35: case 88: break;   /* add sub mad mul min max slt sge lrp abs cmp */
+    case 8: case 9: case 90: if (reg_id(s[0]) == reg_id(s[1])) return; break;                              /* dp3 dp4 dp2add */
+    default: if (!tex) return;
+    }
+    const uint32_t type = ((dtok >> 28) & 7) | ((dtok >> 8) & 0x18);
+    if (type == R_DEPTHOUT) return;
+    if (type == R_TEMP) {
+        int loop = 0;
+        for (int i = 0; i < c->nst; i++) loop |= c->st[i].kind == 2;
+        /* dentro de um loop o uso pode estar antes no texto: qualquer uso do registrador como coordenada conta */
+        if (loop) {
+            for (size_t i = 1; i < next;) {
+                const uint32_t tok = c->code[i], o = tok & 0xFFFF;
+                if (o == 0xFFFE) { i += 1 + ((tok >> 16) & 0x7FFF); continue; }
+                const uint32_t p = (tok >> 28) & 1;
+                if ((o == 66 || o == 93 || o == 95) && reg_id(c->code[i + 2 + p]) == reg_id(dtok)) return;
+                i += 1 + ((tok >> 24) & 0xF);
+            }
+        }
+        if (feeds_coord(c, next, reg_id(dtok), (dtok >> 16) & 0xF)) return;
+    }
+    for (size_t w = from; w < c->body.n;) {
+        const uint32_t o = c->body.w[w] & 0xFFFF, len = c->body.w[w] >> 16, *a = &c->body.w[w + 1];
+        if (tex ? o == SOpImageSampleImplicitLod || o == SOpImageSampleExplicitLod || o == SOpImageSampleProjImplicitLod
+                : o == SOpFAdd || o == SOpFSub || o == SOpFMul || o == SOpDot || o == SOpSelect || o == SOpFNegate ||
+                      (o == SOpExtInst && (a[3] == GFMin || a[3] == GFMax || a[3] == GFAbs)))
+            relax(c, a[1]);
+        /* o _sat (0..1) */
+        if (o == SOpExtInst && (a[3] == GFClamp || a[3] == GNClamp)) relax(c, a[1]);
+        w += len;
+    }
+}
+
 /* ---- declarações ---- */
 
 static void do_dcl(cx *c, uint32_t dcl, uint32_t reg)
@@ -769,6 +861,7 @@ static void do_dcl(cx *c, uint32_t dcl, uint32_t reg)
         uint32_t loc = c->pixel ? vk2_dxso_location(usage, index) : n;
         OP(&c->decor, SOpDecorate, c->vin[n], D_Location, loc);
         if (c->pixel) c->out->locs |= 1u << loc;
+        if (c->pixel && (reg >> 21 & 1) && fp16_level() == 2 && !feeds_coord(c, 1, reg_id(reg), 0xF)) relax(c, c->vin[n]);
         if (c->pixel && ((reg >> 20) & 4)) OP(&c->decor, SOpDecorate, c->vin[n], D_Centroid);
         if (!c->pixel) {
             c->out->inputs |= (uint16_t)(1u << n);
@@ -1228,6 +1321,9 @@ static int translate(cx *c)
         }
         uint32_t pred = predicated ? pred_mask(c, ptok) : 0;
         uint32_t v0, v1, v2, r = 0;
+        const size_t body0 = c->body.n;
+        const int pp = c->pixel && dtok && (dtok >> 21 & 1);
+        if (pp) c->out->n_pp++;
 #define S(n) src(c, s[n], rel[n])
         switch (op) {
         case 1: r = S(0); break;   /* mov */
@@ -1440,6 +1536,7 @@ static int translate(cx *c)
         }
 #undef S
         if (dtok && r) write_dst(c, dtok, r, pred);
+        if (pp && !pred && fp16_level() && !c->failed) relax_inst(c, op, dtok, s, body0, next);
     }
     if (!c->failed) fail(c, "sem token de fim");
     return -1;

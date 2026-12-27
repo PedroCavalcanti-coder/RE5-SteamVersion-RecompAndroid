@@ -19,6 +19,11 @@ int re5_runtime_init(void);
 
 /* Endereço do guest -> função gerada (busca binária em re5_lifted_table). */
 re5_lifted_fn re5_lookup(uint32_t va);
+/* dispatch(c, va) na ABI do host, para o runtime chamar o guest de arquivos que também têm funções
+ * RE5_LIFTED (envoltórios). Com RE5_LIFTED_SYSV o GCC 14.2 quebra (erro interno em choose_baseaddr) num
+ * arquivo que mistura uma sysv_abi com vetor na pilha e uma ms_abi chamando sysv_abi; a chamada atravessa
+ * então este, definido em dispatch.c. Sem a opção é o próprio dispatch. */
+void re5_dispatch_host(CPU *c, uint32_t va);
 
 /* Nome de função do guest (carregado de work/names.tsv), ou NULL. */
 void re5_names_init(void);
@@ -53,6 +58,10 @@ void re5_dispatch_trail_print(void);
 /* Contador e anel de endereços despachados pela thread atual (para o watchdog). */
 #define RE5_TRAIL 32
 void re5_dispatch_trail_ref(const volatile uint32_t **pos, const uint32_t **trail);
+void *re5_dispatch_trail_block(void);   /* a trilha desta thread, para CPU.host_trail */
+/* Diz no log como o binário foi compilado (PGO) e, no build de treino (RE5_PGO=gen com Clang), grava o perfil
+ * de tempos em tempos: o app é encerrado pelo sistema e nunca chega ao atexit. */
+void re5_pgo_init(void);
 
 /* Falha do host causada pelo guest -> relatório com VA do guest, registradores
  * e trilha de dispatch (runtime/src/core/crash.c). Chamado por re5_runtime_init. */

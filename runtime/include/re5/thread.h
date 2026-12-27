@@ -65,7 +65,20 @@ typedef struct re5_thread {
     const void          *cur_thunk;    /* re5_thunk em execução nesta thread (thunks.c) */
     volatile uint32_t    cs_waiting;   /* CS do guest que a thread está esperando agora */
     volatile uint32_t    cs_owner;     /* dono da CS no momento da espera */
+    /* Diagnóstico de WaitFor* (RE5_PROFILE): gravados pela própria thread antes de dormir em
+     * wait_objects (kernel32_sync.c), zerados ao sair; o perfil só os lê. */
+    volatile uint32_t    wait_h;       /* 1º handle esperado (0 = não está em WaitFor*) */
+    volatile uint32_t    wait_n;       /* quantos handles (WaitForMultipleObjects) */
+    volatile uint32_t    wait_sig;     /* TID do guest que deu o último sinal nesse objeto (0 = nunca) */
 } re5_thread;
+
+/* A re5_thread dona desta CPU, sem consulta de TLS (no Android cada uma passa pelo descritor de TLS do bionic:
+ * o tlsdesc_resolver_dynamic era 1,4-4,5% de cada thread no A54). RE5_CPU_LOCAL=0 volta ao TLS. */
+re5_thread *re5_thread_current(void);
+static inline re5_thread *re5_thread_of(const CPU *c)
+{
+    return __builtin_expect(c->host_thread != NULL, 1) ? (re5_thread *)c->host_thread : re5_thread_current();
+}
 
 /* Diagnóstico de seções críticas: relatório de bloqueios por CS */
 void     re5_k32_cs_contend_report(void);
@@ -165,5 +178,8 @@ void re5_profile_start(void);
 /* LastError no TEB da thread atual. */
 void     re5_set_last_error(uint32_t err);
 uint32_t re5_get_last_error(void);
+
+/* 1 com o jogo em segundo plano (relógio do jogo parado: re5_k32_clock_pause, kernel32.c). */
+int re5_k32_background(void);
 
 #endif /* RE5_THREAD_H */

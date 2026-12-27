@@ -5,17 +5,18 @@
 #include "vk2_fsr_spv.h"
 
 /* Estado do FSR; dono: d->fsr (alocado na primeira swapchain com o FSR ligado). */
+#define FSR_SETS (2 * VK_SLOTS)   /* por envio: o quadro real e, com a geração de quadros, o gerado */
 struct vk2_fsr {
     int ok;                          /* pipelines prontas para f->fmt */
     VkFormat fmt;
     VkDescriptorSetLayout dsl;
     VkPipelineLayout layout;
     VkDescriptorPool pool;
-    VkDescriptorSet set_bb[VK_SLOTS];    /* um por envio: só se atualiza o que a GPU já terminou */
-    VkDescriptorSet set_mid[VK_SLOTS];
-    VkImageView bb_view[VK_SLOTS];       /* o que cada set_bb aponta */
-    VkImageLayout bb_layout[VK_SLOTS];
-    VkImageView mid_view_set[VK_SLOTS];  /* o que cada set_mid aponta */
+    VkDescriptorSet set_bb[FSR_SETS];    /* um por envio: só se atualiza o que a GPU já terminou */
+    VkDescriptorSet set_mid[FSR_SETS];
+    VkImageView bb_view[FSR_SETS];       /* o que cada set_bb aponta */
+    VkImageLayout bb_layout[FSR_SETS];
+    VkImageView mid_view_set[FSR_SETS];  /* o que cada set_mid aponta */
     VkPipeline easu, rcas;
     VkImage mid;                     /* saída do EASU quando há RCAS: do tamanho do retângulo de destino */
     vk2_alloc mid_mem;
@@ -80,7 +81,7 @@ static void drop_mid(vk_device *d, vk2_fsr *f)
     f->mid = VK_NULL_HANDLE;
     f->mid_view = VK_NULL_HANDLE;
     f->mid_w = f->mid_h = 0;
-    for (int i = 0; i < VK_SLOTS; i++) f->mid_view_set[i] = VK_NULL_HANDLE;
+    for (int i = 0; i < FSR_SETS; i++) f->mid_view_set[i] = VK_NULL_HANDLE;
 }
 
 void vk2_fsr_on_swapchain(vk_device *d)
@@ -115,19 +116,19 @@ void vk2_fsr_on_swapchain(vk_device *d)
         VkPipelineLayoutCreateInfo plci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
                                            .pSetLayouts = &f->dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr};
         VK_CHECK(vkCreatePipelineLayout(d->dev, &plci, NULL, &f->layout));
-        VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * VK_SLOTS};
-        VkDescriptorPoolCreateInfo dpci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 2 * VK_SLOTS,
+        VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * FSR_SETS};
+        VkDescriptorPoolCreateInfo dpci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 2 * FSR_SETS,
                                            .poolSizeCount = 1, .pPoolSizes = &ps};
         VK_CHECK(vkCreateDescriptorPool(d->dev, &dpci, NULL, &f->pool));
-        VkDescriptorSetLayout ls[2 * VK_SLOTS];
-        for (int i = 0; i < 2 * VK_SLOTS; i++) ls[i] = f->dsl;
-        VkDescriptorSet sets[2 * VK_SLOTS];
+        VkDescriptorSetLayout ls[2 * FSR_SETS];
+        for (int i = 0; i < 2 * FSR_SETS; i++) ls[i] = f->dsl;
+        VkDescriptorSet sets[2 * FSR_SETS];
         VkDescriptorSetAllocateInfo dsai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = f->pool,
-                                            .descriptorSetCount = 2 * VK_SLOTS, .pSetLayouts = ls};
+                                            .descriptorSetCount = 2 * FSR_SETS, .pSetLayouts = ls};
         VK_CHECK(vkAllocateDescriptorSets(d->dev, &dsai, sets));
-        for (int i = 0; i < VK_SLOTS; i++) {
+        for (int i = 0; i < FSR_SETS; i++) {
             f->set_bb[i] = sets[i];
-            f->set_mid[i] = sets[VK_SLOTS + i];
+            f->set_mid[i] = sets[FSR_SETS + i];
             f->bb_view[i] = VK_NULL_HANDLE;
         }
     }
@@ -204,7 +205,7 @@ static void draw_pass(vk_device *d, vk2_fsr *f, VkCommandBuffer cb, VkPipeline p
     vkCmdEndRenderPass(cb);
 }
 
-int vk2_fsr_record(vk_device *d, VkCommandBuffer pcb, vk_image *bb, VkImage img, VkImageView view)
+int vk2_fsr_record_view(vk_device *d, VkCommandBuffer pcb, const vk2_fsr_src *bb, VkImage img, VkImageView view)
 {
     vk2_fsr *f = d->fsr;
     if (!f || !f->ok || !bb->w || !bb->h) return 0;
@@ -229,10 +230,9 @@ int vk2_fsr_record(vk_device *d, VkCommandBuffer pcb, vk_image *bb, VkImage img,
         }
     }
 
-    const int slot = d->cur;
-    const int gen = vk2_layout_general();
-    const VkImageLayout bb_ro = gen ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    vk2_img_transition(d, pcb, bb, 0, 1, 0, 1, bb_ro, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    const int slot = d->cur + (bb->im ? 0 : VK_SLOTS);
+    const VkImageLayout bb_ro = !bb->im || vk2_layout_general() ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    if (bb->im) vk2_img_transition(d, pcb, bb->im, 0, 1, 0, 1, bb_ro, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
     if (f->bb_view[slot] != bb->view || f->bb_layout[slot] != bb_ro) {
         set_image(d, f->set_bb[slot], bb->view, bb_ro);
         f->bb_view[slot] = bb->view;
@@ -271,4 +271,10 @@ int vk2_fsr_record(vk_device *d, VkCommandBuffer pcb, vk_image *bb, VkImage img,
         draw_pass(d, f, pcb, f->easu, f->set_bb[slot], view, se, &r, !full, con);
     }
     return 1;
+}
+
+int vk2_fsr_record(vk_device *d, VkCommandBuffer pcb, vk_image *bb, VkImage img, VkImageView view)
+{
+    const vk2_fsr_src s = {bb, bb->view, bb->w, bb->h};
+    return vk2_fsr_record_view(d, pcb, &s, img, view);
 }

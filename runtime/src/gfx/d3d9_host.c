@@ -21,6 +21,7 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_syswm.h>
 
+#include "re5/display_rate.h"
 #include "re5/runtime.h"
 #include "re5/d3d9_bridge.h"
 #include "re5/vk_loader.h"
@@ -44,6 +45,31 @@ typedef void *(
     *create9_fn)(unsigned sdk);
 
 static create9_fn g_create9;
+
+/* Renderizador que o jogo mostra na tela de informações do benchmark. O RE5 guarda no .rdata o texto
+ * "DirectX 9.0c" (VA 0x00F9DC60, 16 bytes antes de "%sx%dbit (%s)") e o desenha por ponteiro
+ * (0x009E66F5, 0x009E7A0D). Aqui o texto vira o renderizador que DE FATO carregou neste processo -
+ * não o que está no menu/re5_port.ini, que só vale ao reiniciar: "Vulkan 1.1" (vk2), "DXVK <versão>", ou
+ * "DirectX 9.0c" (o D3D9 do Windows, o texto original). Só escreve se os bytes forem os do RE5. */
+#define RE5_RENDER_TEXT_VA  0x00F9DC60u
+#define RE5_RENDER_TEXT_MAX 15u
+static char g_render_name[RE5_RENDER_TEXT_MAX + 1] = "DirectX 9.0c";
+
+const char *re5_d3d9_render_name(void) { return g_render_name; }
+
+static void show_render_name(void)
+{
+    static const char orig[] = "DirectX 9.0c";
+    if (!re5_mem_is_mapped(RE5_RENDER_TEXT_VA, RE5_RENDER_TEXT_MAX + 1)) return;
+    char *p = re5_g2h(RE5_RENDER_TEXT_VA);
+    if (memcmp(p, orig, sizeof orig) != 0 && memcmp(p, g_render_name, strlen(g_render_name) + 1) != 0) return;
+    uint32_t old = 0;
+    int prot = re5_mem_protect(RE5_RENDER_TEXT_VA, RE5_RENDER_TEXT_MAX + 1, RE5_PAGE_READWRITE, &old) == 0;
+    memset(p, 0, RE5_RENDER_TEXT_MAX + 1);
+    memcpy(p, g_render_name, strlen(g_render_name));
+    if (prot) re5_mem_protect(RE5_RENDER_TEXT_VA, RE5_RENDER_TEXT_MAX + 1, old, &old);
+    RE5_INFO("d3d9", "renderizador em uso (mostrado no benchmark do jogo): %s", g_render_name);
+}
 
 #if defined(RE5_HOST_WINDOWS)
 /* Qual DXVK a GPU aguenta. Uma DXVK que recusa a GPU lança uma exceção C++ de
@@ -147,6 +173,7 @@ static void load(void)
                   "O runtime embutido suporta a DXVK.");
     }
     char dxvk[MAX_PATH];
+    int loaded_tier = -1;   /* versão da DXVK que vai ser carregada (k_tiers), -1 = outra DLL */
     if (!path || !*path) {
         path = "d3d9.dll";
         const char *want = getenv("RE5_DXVK");
@@ -167,8 +194,10 @@ static void load(void)
             if (GetFileAttributesA(dxvk) == INVALID_FILE_ATTRIBUTES)
                 RE5_WARN("d3d9", "%s não existe (scripts/build_dxvk.sh %s): usando o d3d9.dll do sistema", dxvk,
                          k_tiers[t].version);
-            else
+            else {
                 path = dxvk;
+                loaded_tier = t;
+            }
         }
     }
     HMODULE dll = LoadLibraryA(path);
@@ -178,6 +207,13 @@ static void load(void)
     g_create9 = (create9_fn)(void *)GetProcAddress(dll, "Direct3DCreate9");
     if (!g_create9) re5_fatal("d3d9", "%s não exporta Direct3DCreate9", full);
     RE5_INFO("d3d9", "Direct3D do host: %s", full);
+    if (loaded_tier >= 0) snprintf(g_render_name, sizeof g_render_name, "DXVK %s", k_tiers[loaded_tier].version);
+    else if (strstr(full, "dxvk") || strstr(full, "DXVK")) {
+        snprintf(g_render_name, sizeof g_render_name, "DXVK");
+        for (int i = 0; i < (int)N_TIERS; i++)   /* a versão pelo caminho (dxvk\3.1.1\d3d9.dll), se der */
+            if (strstr(full, k_tiers[i].version)) snprintf(g_render_name, sizeof g_render_name, "DXVK %s", k_tiers[i].version);
+    }
+    /* senão: o d3d9.dll do sistema (ou outra DLL em RE5_D3D9_DLL), "DirectX 9.0c" como no original */
 #else
     const char *path = getenv("RE5_D3D9_LIB");
     if (gfx == RE5_GFX_GL) {
@@ -242,6 +278,7 @@ static void load(void)
     }
 #endif
     RE5_INFO("d3d9", "Direct3D do host: %s (DXVK native)", path);
+    snprintf(g_render_name, sizeof g_render_name, "DXVK");
 #endif
 }
 
@@ -279,10 +316,30 @@ re5_gfx_backend re5_gfx_mode(void)
     return (re5_gfx_backend)mode;
 }
 
+int re5_host_dpi_aware(void)
+{
+#if defined(RE5_HOST_WINDOWS)
+    /* Por monitor v2 (Windows 10 1703+) pelo GetProcAddress, para o binário ainda abrir num Windows
+     * mais velho; lá cai no SetProcessDPIAware (ciente do DPI do sistema, como o HIGHDPIAWARE). Se o
+     * processo já tinha um modo (manifesto, marca de compatibilidade), a chamada falha e vale o dele. */
+    typedef BOOL(WINAPI * set_ctx_fn)(HANDLE);
+    HMODULE u32 = GetModuleHandleA("user32.dll");
+    set_ctx_fn set_ctx = u32 ? (set_ctx_fn)(void *)GetProcAddress(u32, "SetProcessDpiAwarenessContext") : NULL;
+    if (!set_ctx || !set_ctx((HANDLE)(intptr_t)-4 /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */))
+        SetProcessDPIAware();
+    return IsProcessDPIAware() ? 1 : 0;
+#else
+    return 1;
+#endif
+}
+
 static void *host_create9(uint32_t sdk)
 {
     load();
     void *d3d = g_create9(sdk);
+    if (re5_gfx_mode() == RE5_GFX_VK2) snprintf(g_render_name, sizeof g_render_name, "Vulkan 1.1");
+    else if (re5_gfx_mode() == RE5_GFX_GL) snprintf(g_render_name, sizeof g_render_name, "OpenGL");
+    show_render_name();
     if (re5_gfx_mode() == RE5_GFX_VK2) return vk2_wrap_d3d9(d3d);
     return d3d;
 }
@@ -369,24 +426,42 @@ JNIEXPORT void JNICALL Java_org_libsdl_app_SDLActivity_nativeSurfaceGate(JNIEnv 
 }
 #endif
 
+static int g_game_hz;   /* atômico: DISPLAY.RefreshRate do config.ini, como o jogo leu ou gravou */
+
+void re5_android_game_refresh(int hz)
+{
+    if (hz > 0) __atomic_store_n(&g_game_hz, hz, __ATOMIC_RELEASE);
+}
+
+/* Taxa da tela = a do jogo. Chamada a cada Present: só fala com o sistema quando a janela ou a taxa muda.
+ * RE5_FRAME_RATE (re5_env.txt) força outra; 0 = não pede nada. */
 void re5_android_frame_rate(void *anw)
 {
 #if defined(__ANDROID__)
     static void *last;
-    static float rate = -1.0f;
+    static float last_rate = -1.0f, forced = -2.0f;
     static int (*set_rate)(void *, float, int8_t);
-    if (rate < 0.0f) {
+    if (forced < -1.5f) {
         const char *e = getenv("RE5_FRAME_RATE");
-        rate = e ? (float)atof(e) : 60.0f;
-        if (rate < 0.0f) rate = 0.0f;
+        forced = e && *e ? (float)atof(e) : -1.0f;
         void *lib = dlopen("libandroid.so", RTLD_NOW);
         set_rate = lib ? (int (*)(void *, float, int8_t))dlsym(lib, "ANativeWindow_setFrameRate") : NULL;
     }
-    if (!anw || anw == last || rate == 0.0f || !set_rate) return;
+    int hz = __atomic_load_n(&g_game_hz, __ATOMIC_ACQUIRE);
+    float rate = forced >= 0.0f ? forced : hz > 0 ? (float)hz : 60.0f;
+    const char *fg = getenv("RE5VK2_FRAMEGEN");
+    if (forced < 0.0f && fg && *fg == '1') {   /* geração de quadros: a tela precisa caber o dobro dos quadros do jogo */
+        const char *e = getenv("RE5_DISPLAY_RATES");
+        int r[RE5_MAX_RATES];
+        const int n = e && *e ? re5_parse_rates(e, r) : 0;
+        for (int i = 0; i < n; i++) if ((float)r[i] > rate) rate = (float)r[i];
+    }
+    if (!anw || !set_rate || rate == 0.0f || (anw == last && rate == last_rate)) return;
     last = anw;
+    last_rate = rate;
     int r = set_rate(anw, rate, 1 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE */);
-    RE5_INFO("d3d9", "ANativeWindow_setFrameRate(%.0f, FIXED_SOURCE): %s (RE5_FRAME_RATE=0 desliga)", rate,
-             r == 0 ? "ok" : "recusado");
+    RE5_INFO("d3d9", "ANativeWindow_setFrameRate(%.0f): %s (%s)", rate, r == 0 ? "ok" : "recusado",
+             forced >= 0.0f ? "RE5_FRAME_RATE" : "RefreshRate do jogo");
 #else
     (void)anw;
 #endif
@@ -428,7 +503,3 @@ static const re5_d3d9_backend k_host = {
 };
 
 const re5_d3d9_backend *re5_d3d9_host_backend(void) { return &k_host; }
-
-/* hibrido-antigo-vk2: o código antigo não congela o relógio nem pausa o áudio em segundo plano. */
-void re5_k32_clock_pause(int on) { (void)on; }
-void re5_dsound_pause(int on) { (void)on; }

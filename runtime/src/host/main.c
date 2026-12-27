@@ -26,6 +26,8 @@
 #define SDL_MAIN_HANDLED
 #include <SDL2/SDL.h>
 #include "re5/runtime.h"
+#include "re5/d3d9_bridge.h"
+#include "re5/port_config.h"
 
 #define HOST_STACK_BYTES ((size_t)256 << 20)   /* o código gerado aninha uma chamada C por chamada do guest */
 #define GUEST_MAIN_STACK (64u << 20)
@@ -182,6 +184,17 @@ static int re5_main_entry(int argc, char **argv)
         game_dir = dir;
     }
     {
+        /* re5_port.ini (menu do jogo e launcher): vale mais que o re5_env.txt, que o launcher regera a
+         * cada partida, e menos que uma variável já posta no ambiente (re5/port_config.h). Antes do
+         * re5_env.txt de propósito: o que o jogador escolheu no menu não pode ser desfeito por ele. */
+        char portf[1100];
+        const char *pe = getenv("RE5_PORT_FILE");
+        if (pe && *pe) snprintf(portf, sizeof portf, "%s", pe);
+        else snprintf(portf, sizeof portf, "%s/re5_port.ini", game_dir);
+        if (re5_port_load(portf) == 0)
+            fprintf(stderr, "[host] %s: %d variável(is) de ambiente\n", portf, re5_port_apply_env());
+    }
+    {
         char envf[1100];
         const char *e = getenv("RE5_ENV_FILE");
         if (e && *e) snprintf(envf, sizeof envf, "%s", e);
@@ -190,6 +203,10 @@ static int re5_main_entry(int argc, char **argv)
     }
 
     SDL_SetMainReady();
+    /* Antes de qualquer janela: sem isto, com escala de tela != 100% o Windows estica a imagem
+     * (borrada) e o original, que tem a marca HIGHDPIAWARE, desenha nítido. */
+    if (!re5_host_dpi_aware())
+        fprintf(stderr, "[host] o processo não ficou ciente do DPI: com escala de tela a imagem sai esticada\n");
     SDL_SetHint(SDL_HINT_ACCELEROMETER_AS_JOYSTICK, "0");
     if (re5_runtime_init() != 0) return 1;
 

@@ -6,8 +6,15 @@
 
 [![Plataforma](https://img.shields.io/badge/Plataforma-Android%20ARM64-blue.svg)](#como-instalar-android)
 [![Gráficos](https://img.shields.io/badge/Gr%C3%A1ficos-Direct3D%209%20%E2%86%92%20Vulkan%20(vk2%20%2F%20DXVK)-orange.svg)](#gráficos)
-[![Versão](https://img.shields.io/badge/Vers%C3%A3o-0.2-green.svg)](https://github.com/PedroCavalcanti-coder/RE5-SteamVersion-RecompAndroid/releases)
+[![Versão](https://img.shields.io/badge/Vers%C3%A3o-0.3-green.svg)](https://github.com/PedroCavalcanti-coder/RE5-SteamVersion-RecompAndroid/releases)
 [![Licença](https://img.shields.io/badge/Licen%C3%A7a-MIT%20(ferramentas%20e%20runtime)-lightgrey.svg)](#aviso-legal)
+
+> ### ⚠️ Antes de baixar
+> **1. Só os arquivos do jogo não bastam.** Você também precisa do **executável limpo** da sua cópia (`re5dx9.clean.exe`): é dele que o jogo é
+> compilado para o celular. Sem ele não dá para jogar, e este projeto não o fornece.
+>
+> **2. Toda versão nova do app precisa compilar o jogo de novo.** As correções ficam dentro do código compilado. Muitos usuários usavam o código
+> da versão antiga no APK novo, e os erros já corrigidos continuavam. Desde a 0.3 o app recusa código de outra versão. Seus saves e os arquivos do jogo não são afetados.
 
 Uma **recompilação estática** de *Resident Evil 5: Gold Edition* (Steam, `re5dx9.exe`, x86 PE32) para C portável,
 rodando **nativamente no Android ARM64** com Vulkan — sem Wine, sem Box64, sem emulação dinâmica.
@@ -30,6 +37,8 @@ A imagem e o vídeo acima são da **versão 0.1** (Dimensity 7030, DXVK, 1280x72
 benchmark do próprio jogo). A **0.2 chega a até ~2x esse fps em alguns aparelhos** (medições do autor; variam com o
 aparelho, o driver e as configurações). No Galaxy A54 (Mali-G68) o benchmark passou a marcar **45 fps na área 1 e
 32 fps na área 2**. O renderizador que mais dá fps é o **Vulkan 1.1 nativo (vk2)**.
+
+O que mudou na 0.3: [notas da versão](docs/RELEASE_NOTES_0.3.md).
 
 ## Novidades da 0.2
 
@@ -61,19 +70,19 @@ nenhum arquivo do jogo.
 
 **Passo a passo**
 
-1. Baixe na página de [**Releases**](https://github.com/PedroCavalcanti-coder/RE5-SteamVersion-RecompAndroid/releases) da versão 0.2: **`re5_port_0.2.apk`** e **`RE5Builder_0.2_windows-x64.zip`**.
+1. Baixe na página de [**Releases**](https://github.com/PedroCavalcanti-coder/RE5-SteamVersion-RecompAndroid/releases) da versão 0.3: **`re5_port_0.3.apk`** e **`RE5Builder_0.3_windows-x64.zip`**.
 2. **No PC:** extraia o zip do RE5Builder (mantenha a pasta inteira) e abra **`RE5Builder.exe`**.
    - Em "1", escolha o `re5dx9.clean.exe` (ou a pasta que o tem).
    - Em "2", escolha onde salvar o `RE5-jogo-decompilado.zip`.
    - Clique em **Decompilar o jogo** e espere (~15–25 min). O programa não altera os seus arquivos e apaga os temporários no fim.
    - O Windows pode mostrar o aviso de "editor desconhecido" (o programa não é assinado): *Mais informações → Executar assim mesmo*.
-3. **No celular:** instale o `re5_port_0.2.apk` (permita instalar de fonte desconhecida) e abra o app.
+3. **No celular:** instale o `re5_port_0.3.apk` (permita instalar de fonte desconhecida) e abra o app.
 4. Em **Instalar o jogo**, escolha o `.zip` ou `.rar` da pasta do jogo (precisa conter `nativePC_MT`). Aguarde a extração.
 5. Copie o `RE5-jogo-decompilado.zip` para o celular. No card **Jogo decompilado**, toque em **Escolher o zip do jogo decompilado…** e escolha-o.
    O card mostra **Pronto** quando o jogo decompilado casa com o executável.
 6. Toque em **JOGAR**.
 
-> Atualizou o app? Se o card avisar de "outra versão do app (ABI)", gere o `RE5-jogo-decompilado.zip` de novo no RE5Builder da versão atual.
+> **Atualizou o app?** Compile o jogo de novo (no celular ou no RE5Builder da mesma versão). O app avisa e bloqueia o JOGAR enquanto o código for de outra versão.
 
 **RecompLauncher (opcional, só Windows):** o RE5Builder já vem com o `recomplauncher.json`. No [RecompLauncher](https://recomplauncher.com),
 instale este projeto, escolha o seu `re5dx9.clean.exe` e toque em Play: o RE5Builder abre com ele escolhido e o `RE5-jogo-decompilado.zip` cai na pasta
@@ -107,13 +116,13 @@ jogador próprio e fixo** (o save fica ligado a ele). O Bluetooth é experimenta
 
 ## Estado e limitações
 
-**Versão 0.2 (alfa).** Jogável do início ao fim em vários aparelhos, mas com limitações reais:
+**Versão 0.3 (alfa).** Jogável do início ao fim em vários aparelhos, mas com limitações reais:
 
 - Driver de GPU customizado: só para **Adreno**. Driver Turnip numa GPU **Mali** não funciona (o app recusa).
 - GPU **Mali** pode ficar presa em 60 fps (sincronia vertical); no **Snapdragon + DXVK** personagens podem aparecer em T-pose com o driver de fábrica.
 - Voltar do segundo plano durante o jogo pode causar problemas em alguns aparelhos.
 - O APK é assinado com a chave de **debug**.
-- **Windows nativo** não faz parte do release 0.2: compile a partir do código-fonte (veja [Compilar](#compilar)).
+- **Windows nativo** não faz parte do release 0.3: compile a partir do código-fonte (veja [Compilar](#compilar)).
 
 Detalhes, números e evidências: [docs/STATUS.md](docs/STATUS.md).
 

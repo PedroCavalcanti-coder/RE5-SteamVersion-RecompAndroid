@@ -1523,3 +1523,11 @@ Parts of this software are based on the HTML Library software
 copyrighted by Sun Microsystems, Inc. The original license terms of
 the HTML Library software distribution is included in the file
 docs/license.html_lib.
+
+
+Apache Commons Compress 1.27.1 (Apache License 2.0), com Commons IO, Commons Lang e Commons Codec (Apache License 2.0)
+https://commons.apache.org/proper/commons-compress/
+Licença: https://www.apache.org/licenses/LICENSE-2.0
+
+XZ for Java 1.10 (BSD Zero Clause License)
+https://tukaani.org/xz/java.html

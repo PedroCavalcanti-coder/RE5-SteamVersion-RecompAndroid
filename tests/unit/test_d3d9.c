@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "check.h"
+#include "re5/shadow_mark.h"
 #include "re5/runtime.h"
 #include "re5/d3d9_bridge.h"
 
@@ -90,6 +91,7 @@ typedef struct {
     DWORD         last_flags;
 } fake_query;
 
+static uint32_t g_vb_cap;   /* buffer grande: a memória é a de g_vb_direct (do host, fora do guest) */
 static fake g_d3d, g_dev, g_bb, g_vb, g_tex, g_vol;
 static fake_query g_q_event, g_q_occ;
 
@@ -222,7 +224,7 @@ static HRESULT STDMETHODCALLTYPE dev_CreateVolumeTexture(IDirect3DDevice9 *This,
 static HRESULT STDMETHODCALLTYPE dev_CreateVertexBuffer(IDirect3DDevice9 *This, UINT len, DWORD u, DWORD fvf,
                                                         D3DPOOL p, IDirect3DVertexBuffer9 **out, HANDLE *sh)
 {
-    if (sh || len > sizeof g_vb.mem) return D3DERR_INVALIDCALL;
+    if (sh || (len > sizeof g_vb.mem && len > g_vb_cap)) return D3DERR_INVALIDCALL;
     g_vb.size = len;
     g_vb.refs++;
     *out = (IDirect3DVertexBuffer9 *)&g_vb;
@@ -457,6 +459,88 @@ static void put_pp(uint32_t pp, uint32_t hwnd)
     for (int i = 0; i < 14; i++) wr32(pp + 4u * (uint32_t)i, v[i]);
 }
 
+/* shadow_mark.h sozinho: o host tem que ficar igual ao da cópia inteira em tudo que foi escrito. */
+static void test_shadow_mark(void)
+{
+    enum { SZ = 300000 };
+    uint8_t *sh = malloc(SZ), *host = malloc(SZ), *want = malloc(SZ), *wrote = malloc(SZ);
+    uint32_t seed = 12345;
+#define RND(n) ((seed = seed * 1664525u + 1013904223u, seed >> 8) % (n))
+    re5_mark_fill(sh, 0, SZ);
+    CHECK_EQ_U32(*(uint32_t *)(sh + 4096), RE5_MARK_WORD);
+    for (int round = 0; round < 200; round++) {
+        uint32_t off = round & 1 ? RND(5000) : 0, size = round & 1 ? 1 + RND(SZ - off) : SZ;
+        memset(host, 0xEE, SZ);
+        memset(want, 0xEE, SZ);
+        memset(wrote, 0, SZ);
+        for (uint32_t k = RND(8); k > 0; k--) {   /* faixas de 1 byte a 40 KB, em qualquer lugar da trava */
+            uint32_t a = off + RND(size), n = 1 + RND(RND(4) ? 300 : 40000);
+            if (n > off + size - a) n = off + size - a;
+            for (uint32_t i = 0; i < n; i++) sh[a + i] = want[a + i] = (uint8_t)(RND(3) ? RND(256) : 0);
+            memset(wrote + a, 1, n);
+        }
+        uint64_t by = re5_mark_flush(sh, host + off, off, size);
+        CHECK(by <= size);
+        int bad = 0, out = 0;
+        for (uint32_t i = 0; i < SZ; i++) {
+            if (wrote[i] && host[i] != want[i]) bad++;
+            if ((i < off || i >= off + size) && host[i] != 0xEE) out++;   /* fora da trava não se toca */
+        }
+        CHECK_EQ_U32(bad, 0);
+        CHECK_EQ_U32(out, 0);
+        CHECK(re5_mark_flush(sh, host, 0, SZ) < 1024);   /* tudo remarcado: nada a copiar de novo (só a ponta) */
+    }
+    free(sh); free(host); free(want); free(wrote);
+#undef RND
+}
+
+/* O buffer dinâmico do RE5 pela ponte: travado inteiro com DISCARD, escrito em parte. */
+static void test_unlock_partial(uint32_t dev)
+{
+    enum { SZ = 1u << 20 };
+    uint8_t *host = calloc(1, SZ);
+    uint32_t pvb = gbuf(4), pdata = gbuf(4);
+    g_vb_direct = host;
+    g_vb_cap = SZ;
+    const uint32_t cvb[6] = {SZ, D3DUSAGE_WRITEONLY | D3DUSAGE_DYNAMIC, 0, D3DPOOL_DEFAULT, pvb, 0};
+    CHECK_EQ_U32(vcall(dev, 26, 6, cvb), D3D_OK);
+    uint32_t vb = rd32(pvb);
+    const uint32_t lk[4] = {0, 0, pdata, D3DLOCK_DISCARD}, lkno[4] = {4096, 64, pdata, D3DLOCK_NOOVERWRITE};
+    const int partial = !(getenv("RE5_UNLOCK_PARTIAL") && *getenv("RE5_UNLOCK_PARTIAL") == '0');
+    for (uint32_t f = 1; f <= 8; f++) {
+        CHECK_EQ_U32(vcall(vb, 11, 4, lk), D3D_OK);
+        uint32_t d = rd32(pdata);
+        memset(host, 0xEE, SZ);                               /* o DISCARD deu um buffer novo, com lixo */
+        for (uint32_t w = 0; w < 7; w++) memset(re5_g2h(d + w * (SZ / 7 & ~31u)), (int)f, 3000);
+        CHECK_EQ_U32(vcall(vb, 12, 0, NULL), D3D_OK);
+        for (uint32_t w = 0; w < 7; w++) {
+            CHECK_EQ_U32(host[w * (SZ / 7 & ~31u)], f);
+            CHECK_EQ_U32(host[w * (SZ / 7 & ~31u) + 2999], f);
+        }
+        if (f >= 3) CHECK_EQ_U32(host[SZ / 2 + 20000] == 0xEE, partial);   /* o que ninguém escreveu não é copiado */
+    }
+    /* Trava sem DISCARD: o jogo pode ler o que já escreveu, e o resto do buffer continua de pé. */
+    CHECK_EQ_U32(vcall(vb, 11, 4, lk), D3D_OK);
+    uint32_t base = rd32(pdata);
+    memset(re5_g2h(base), 0x5A, 8192);
+    CHECK_EQ_U32(vcall(vb, 12, 0, NULL), D3D_OK);
+    CHECK_EQ_U32(vcall(vb, 11, 4, lkno), D3D_OK);
+    CHECK_EQ_U32(rd32(pdata), base + 4096);
+    CHECK_EQ_U32(rd8(base + 4096), 0x5A);
+    CHECK_EQ_U32(rd8(base + 100), 0x5A);
+    memset(re5_g2h(base + 4096), 0x77, 64);
+    CHECK_EQ_U32(vcall(vb, 12, 0, NULL), D3D_OK);
+    CHECK_EQ_U32(host[4096], 0x77);
+    CHECK_EQ_U32(host[4096 + 64], 0x5A);
+    CHECK_EQ_U32(host[4095], 0x5A);
+    CHECK_EQ_U32(vcall(vb, 2, 0, NULL), 0);
+    g_vb_direct = NULL;
+    g_vb_cap = 0;
+    g_vb.locks = g_vb.unlocks = 0;
+    memset(g_vb.mem, 0, sizeof g_vb.mem);
+    free(host);
+}
+
 int main(int argc, char **argv)
 {
     int query_lag_mode = (argc > 1 && strcmp(argv[1], "--query-lag") == 0);
@@ -674,6 +758,9 @@ int main(int argc, char **argv)
     CHECK_EQ_U32(vcall(dev, 1, 0, NULL), 3);   /* AddRef: 1 (CreateDevice) + 1 (QI) + 1 */
     CHECK_EQ_U32(vcall(dev, 2, 0, NULL), 2);
     CHECK_EQ_U32(vcall(dev, 2, 0, NULL), 1);
+
+    test_shadow_mark();
+    test_unlock_partial(dev);
 
     /* Vertex buffer: sombra persistente na memória do guest. */
     uint32_t pvb = gbuf(4);

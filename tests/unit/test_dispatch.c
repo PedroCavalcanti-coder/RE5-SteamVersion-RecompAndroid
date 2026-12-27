@@ -4,21 +4,24 @@
  * esp += 4+N). Cobre: cdecl, stdcall do guest, thunk stdcall do host (a
  * limpeza da pilha vem do registro), import não implementado e GetProcAddress.
  */
+#include <string.h>
+
 #include "check.h"
 #include "re5/runtime.h"
+#include "re5/host_cpu.h"
 
 #define VA_ADD_CDECL    0x00401000u   /* int add(a, b)                         */
 #define VA_CALLS_HOST   0x00401100u   /* int __stdcall f(a, b) { return mul(a, b) + 1; } */
 #define VA_MUL_THUNK_AT 0x00500000u   /* "IAT" onde o loader poria o thunk     */
 
-static void L_00401000(CPU *c)
+static RE5_LIFTED void L_00401000(CPU *c)
 {
     c->eax = rd32(c->esp + 4u);
     c->eax = flags_add32(c, c->eax, rd32(c->esp + 8u));
     c->esp += 4; return;
 }
 
-static void L_00401100(CPU *c)
+static RE5_LIFTED void L_00401100(CPU *c)
 {
     push32(c, rd32(c->esp + 8u));                      /* push b (esp sobe 4 a cada push) */
     push32(c, rd32(c->esp + 8u));                      /* push a */
@@ -33,13 +36,13 @@ static void L_00401100(CPU *c)
 #define VA_RET_222   0x00401400u
 #define VA_IC_AT     0x00500010u
 
-static void L_00401200(CPU *c)
+static RE5_LIFTED void L_00401200(CPU *c)
 {
     { uint32_t _ct = rd32(VA_IC_AT); push32(c, 0x00401209u); RE5_DISPATCH_IC(c, _ct); }
     c->esp += 4; return;
 }
-static void L_00401300(CPU *c) { c->eax = 111; c->esp += 4; }
-static void L_00401400(CPU *c) { c->eax = 222; c->esp += 4; }
+static RE5_LIFTED void L_00401300(CPU *c) { c->eax = 111; c->esp += 4; }
+static RE5_LIFTED void L_00401400(CPU *c) { c->eax = 222; c->esp += 4; }
 
 const re5_func_entry re5_lifted_table[] = {
     {VA_ADD_CDECL, L_00401000},
@@ -136,7 +139,11 @@ int main(void)
     CHECK_EQ_U32(q.ecx & 1, 0);
     q.eax = 0x80000002u;
     recomp_cpuid(&q);
-    CHECK_EQ_U32(q.eax, 0x65746E49u);   /* "Inte" */
+    {   /* o nome é o do processador do aparelho (host_cpu.c; test_host_cpu cobre o resto) */
+        char first[5] = {0};
+        memcpy(first, &q.eax, 4);
+        CHECK(strncmp(first, re5_host_cpu_name(), strlen(first)) == 0);
+    }
     recomp_rdtsc(&q);
     uint64_t t0 = (uint64_t)q.edx << 32 | q.eax;
     recomp_rdtsc(&q);

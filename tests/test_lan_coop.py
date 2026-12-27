@@ -17,7 +17,10 @@ def main():
         return 1
 
     env_host = os.environ.copy()
-    env_host['RE5_LAN_AUTO_ACCEPT'] = '1'  # o teste nao tem quem aperte F10
+    prompt = '--prompt' in sys.argv      # o host decide: confere o pedido no HUD e aceita pelo toque
+    env_host['RE5_LAN_AUTO_ACCEPT'] = '0' if prompt else '1'
+    if prompt:
+        env_host['RE5_TEST_PROMPT'] = '1'
     env_host['RE5_PLAYER_NAME'] = 'Chris'
     env_host['RE5_LAN_PORT'] = '27020'
     env_host['RE5_STEAM_ID'] = '101'

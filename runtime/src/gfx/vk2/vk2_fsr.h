@@ -23,5 +23,8 @@ void vk2_fsr_on_swapchain(vk_device *d);
  * COLOR_ATTACHMENT_OPTIMAL (o chamador põe em PRESENT_SRC, depois do HUD se houver); 0 = não é preciso/possível:
  * o chamador faz o blit/passe de sempre. */
 int vk2_fsr_record(vk_device *d, VkCommandBuffer pcb, vk_image *bb, VkImage img, VkImageView view);
+/* O mesmo para uma origem que não é do D3D9 (o quadro gerado): im = NULL, view já em GENERAL e visível ao fragmento. */
+typedef struct { vk_image *im; VkImageView view; uint32_t w, h; } vk2_fsr_src;
+int vk2_fsr_record_view(vk_device *d, VkCommandBuffer pcb, const vk2_fsr_src *src, VkImage img, VkImageView view);
 
 #endif

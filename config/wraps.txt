@@ -1,0 +1,35 @@
+# Funções do guest que o lifter mantém (L_<VA>_orig) e envolve: L_<VA> chama re5_wrap_<VA>(c, orig)
+# (scripts/run_lift.py, wrap_function). Para estender o jogo sem reescrever a função inteira.
+# Mudar esta lista exige refazer o lift.
+#
+# VA          propósito (menu_ext.c: Opções com IA + Multiplayer LAN, e System Settings com Gráficos/CPU do Port)
+0x00A29C70    máquina de estados do menu Opções (uIdOption00/top20): 9 itens rolando nos 8 slots nativos
+0x00A280C0    desenho do menu Opções (uIdOption00/top20): desenha "IA Avancada" e "Multiplayer LAN"
+0x00A23090    "linha desabilitada?" do menu Opções: mantém entradas novas habilitadas
+0x00A17660    rótulo por ID: suprime rótulos fixos/fora de faixa nas linhas novas
+0x00A17CF0    descrição por ID: suprime descrição fora de faixa nas linhas novas do System Settings
+0x00A26FC0    fábrica de uIdOption06/top30: aloca 0x480 bytes zerados para suportar 11 + N itens com segurança
+0x00A2BD00    máquina de estados de uIdOption06/top30: controla IA AVANCADA, MULTIPLAYER LAN e System Settings estendido
+0x00A296C0    desenho de uIdOption06/top30: desenha IA AVANCADA, MULTIPLAYER LAN e opções gráficas/CPU do port
+0x009E3660    navegação de cursor/scroll de uIdOption06: estende total de itens de 11 para 11 + N
+0x007B59B0    roda do mouse: estende limite máximo de rolagem de System Settings de 4 para 4 + N
+0x00A23980    "valor permitido?" de uIdOption06: protege os vetores originais de 11 posições quando índice >= 11
+
+# VA          propósito (ai_mod.c: melhorias de IA da parceira e dos inimigos)
+0x00CAC800    cPlIntelNpcThink::init: captura snapshot original das constantes da parceira
+0x00CBEF60    cPlIntelNpcThink::update: aplica perfil e ajustes por modo (Recuado vs Ataque) ao vivo
+0x00CBE580    cPlIntelNpcThink::think: mantém coleta de caixas/itens mesmo com jogador andando
+0x00CA5FE0    cPlIntelNpcThink::getAimPoint: mira na cabeça (mLookJointNo 0x00CE0800) e corrige bug do AttackMode
+0x00CA60B0    cPlIntelNpcThink::checkPartnerGrapple: prioriza golpes físicos e combos conjuntos (Tag Combo)
+0x00CA7980    cPlIntelNpcThink::tryItemMix: combina erva vermelha e verde automaticamente sem travar estado
+0x00CB0F30    cPlIntelNpcThink::needsHeal: evita desperdiçar First Aid Spray e erva V+V com dano leve
+0x00CA77D0    cPlIntelNpcThink::findAmmoToHand: entrega munição das armas do jogador (+Magnum 0x205) fora de combate
+0x007B0C50    sEnemy::update: aumenta cotas de ataque simultâneo (AttackRights) e reduz espera em horda
+0x00963290    uEmIntel::update: reduz ou zera atraso artificial de reação da IA inimiga
+
+# VA          propósito (port_tweaks.c: Ajustes do Port — câmera da Sheva, mira/laser e filtro de cor)
+0x0083D530    cPlCamera::setCameraMode: posiciona a câmera da Sheva no ombro direito (padrão) ou esquerdo
+0x00B76B00    cPlayer::updateLaserSightAndReticle: sincroniza modo de mira (Padrão / Sempre Laser / Sempre Cruz)
+0x00A7E7E0    uPlLaserSight::draw: aplica cor customizada / Ciclo RGB no laser 3D e oculta mira no modo Oculta
+0x007C2F80    uBioFilter::apply: remove filtro verde/sépia das fases nos modos Sem Filtro
+0x00483030    uColorCorrectFilter::draw: aplica filtro amarelo quente ou remove pós-processamento no Sem Filtro Total

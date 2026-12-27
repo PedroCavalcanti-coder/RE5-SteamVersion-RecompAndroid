@@ -47,6 +47,10 @@ int      k32_heap_free(uint32_t heap, uint32_t ptr);
 /* Milissegundos do relógio monotônico do host (GetTickCount, timeGetTime). */
 uint32_t k32_tick_ms(void);
 
+/* Segundo plano (re5_k32_clock_pause): a thread do jogo que ia dormir com prazo para aqui até a janela voltar. Os laços de
+ * Sleep(1) do som e de 0x00447141 acordavam ~500 vezes por segundo cada um com o jogo minimizado. Só dentro de BLOCKING. */
+void k32_background_park(void);
+
 /* Duração real de um Sleep(ms) do guest, em microssegundos, com a granularidade do Windows:
  * lá o Sleep(n>0) acorda no tique do timer depois do prazo, ~n+1 ms com timeBeginPeriod(1)
  * (no PC do usuário, os laços de Sleep(1) do som e de 0x00447141 rodam a ~500/s, não 1000/s).

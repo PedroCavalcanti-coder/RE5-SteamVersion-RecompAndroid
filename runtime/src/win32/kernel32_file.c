@@ -21,6 +21,8 @@
 
 #include "re5/user32.h"
 #include "kernel32_internal.h"
+#include "re5/d3d9_bridge.h"
+#include "re5/display_rate.h"
 
 #if defined(RE5_HOST_WINDOWS)
 #include <direct.h>
@@ -636,6 +638,13 @@ static uint32_t put_list(uint32_t buf, uint32_t size, char names[][256], int n)
     return pos;
 }
 
+/* A taxa da tela do Android segue a do menu do jogo: o jogo lê DISPLAY.RefreshRate ao abrir e grava ao confirmar. */
+static void note_refresh(const char *app, const char *key, const char *value)
+{
+    if (app && key && value && !stricmp_a(app, "DISPLAY") && !stricmp_a(key, "RefreshRate"))
+        re5_android_game_refresh(re5_parse_hz(value));
+}
+
 static void k_GetPrivateProfileStringA(CPU *c)
 {
     const char *app = re5_gstr(re5_arg(c, 0)), *key = re5_gstr(re5_arg(c, 1)), *def = re5_gstr(re5_arg(c, 2));
@@ -676,6 +685,7 @@ static void k_GetPrivateProfileStringA(CPU *c)
         len -= 2;
     }
     ini_free(&ini);
+    if (found) note_refresh(app, key, v);
     if (!size) { c->eax = 0; return; }
     if (len >= size) len = size - 1;
     memcpy(re5_g2h(buf), v, len);
@@ -720,6 +730,7 @@ static void k_WritePrivateProfileStringA(CPU *c)
     fclose(f);
     ini_free(&ini);
     c->eax = 1;
+    note_refresh(app, key, value);
 }
 
 static const re5_import_def k_defs[] = {

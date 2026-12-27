@@ -586,21 +586,27 @@ uint32_t re5_lan_menu_build(float w, float h, re5_lan_vtx *out, uint32_t max)
  * D3D9 (DXVK) vira triangulos no Present (re5_lan_menu_draw) e o vk2, que nao tem pipeline fixo, rasteriza
  * os retangulos na CPU e copia para a imagem da swapchain (re5_lan_hud_rects). Os paineis sao opacos de
  * proposito: o vk2 copia pixels, nao mistura com o quadro. */
+static volatile int g_native_prompt;   /* o banner do Android mostra o pedido: nada dele dentro do quadro do jogo */
 static float g_phit[2][4];   /* aceitar, recusar: x0, y0, x1, y1 normalizados (0 = sem pedido na tela) */
 
 #ifdef __ANDROID__
 #define BTN_ACCEPT "Aceitar"
 #define BTN_REFUSE "Recusar"
 #else
-#define BTN_ACCEPT "Aceitar [F10]"
-#define BTN_REFUSE "Recusar [F11]"
+#define BTN_ACCEPT "Aceitar [F10 / LB+A]"
+#define BTN_REFUSE "Recusar [F11 / LB+B]"
 #endif
+
+void re5_lan_set_native_prompt(int on)
+{
+    g_native_prompt = on != 0;
+}
 
 static int hud_active(void)
 {
     char tmp[8];
     int kind;
-    return steam_lan_coop_active() || steam_lan_get_pending(NULL, 0, NULL) || steam_lan_get_notice(tmp, sizeof tmp, &kind);
+    return steam_lan_coop_active() || (!g_native_prompt && steam_lan_get_pending(NULL, 0, NULL)) || steam_lan_get_notice(tmp, sizeof tmp, &kind);
 }
 
 static void hud_build(float w, float h)
@@ -646,7 +652,7 @@ static void hud_build(float w, float h)
     g_panel = 1;
     char who[64], note[96];
     int kind = 0;
-    if (steam_lan_get_pending(who, sizeof who, NULL)) {
+    if (!g_native_prompt && steam_lan_get_pending(who, sizeof who, NULL)) {
         char l1[120];
         snprintf(l1, sizeof l1, "%s quer entrar na sua sessao", who);
         const int na = text_len(BTN_ACCEPT), nr = text_len(BTN_REFUSE), n1 = text_len(l1);
@@ -695,7 +701,29 @@ uint32_t re5_lan_hud_rects(float w, float h, re5_lan_rect *out, uint32_t max)
     return n;
 }
 
-/* F10 aceita, F11 recusa; toque ou clique no botao tambem. 1 = o evento era do pedido. */
+/* F10 / PageUp / LB+A aceita, F11 / PageDown / LB+B recusa; toque ou clique no botao tambem.
+ * 1 = o evento era do pedido. */
+static int g_pend_lb_held;
+static int g_pend_cursor_forced;
+static int g_pend_prev_cursor = -1;
+
+static void pending_cursor_sync(int active)
+{
+#if !defined(__ANDROID__)
+    if (active && !g_pend_cursor_forced) {
+        g_pend_prev_cursor = SDL_ShowCursor(SDL_QUERY);
+        SDL_ShowCursor(SDL_ENABLE);
+        g_pend_cursor_forced = 1;
+    } else if (!active && g_pend_cursor_forced) {
+        if (g_pend_prev_cursor >= 0) SDL_ShowCursor(g_pend_prev_cursor);
+        g_pend_cursor_forced = 0;
+        g_pend_prev_cursor = -1;
+    }
+#else
+    (void)active;
+#endif
+}
+
 static int pending_event(const SDL_Event *e)
 {
     int accept = -1;
@@ -703,10 +731,33 @@ static int pending_event(const SDL_Event *e)
     switch (e->type) {
     case SDL_KEYDOWN:
     case SDL_KEYUP:
-        if (e->key.keysym.scancode == SDL_SCANCODE_F10 || e->key.keysym.scancode == SDL_SCANCODE_F11) {
-            if (e->type == SDL_KEYDOWN && !e->key.repeat) accept = e->key.keysym.scancode == SDL_SCANCODE_F10;
+        if (e->key.keysym.scancode == SDL_SCANCODE_F10 || e->key.keysym.scancode == SDL_SCANCODE_F11 ||
+            e->key.keysym.scancode == SDL_SCANCODE_PAGEUP || e->key.keysym.scancode == SDL_SCANCODE_PAGEDOWN) {
+            if (e->type == SDL_KEYDOWN && !e->key.repeat) {
+                accept = (e->key.keysym.scancode == SDL_SCANCODE_F10 ||
+                          e->key.keysym.scancode == SDL_SCANCODE_PAGEUP);
+                steam_lan_answer_pending(accept);
+                pending_cursor_sync(0);
+            }
             return 1;
         }
+        return 0;
+    case SDL_CONTROLLERBUTTONDOWN:
+        if (e->cbutton.button == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) {
+            g_pend_lb_held = 1;
+            return 0;
+        }
+        if (g_pend_lb_held &&
+            (e->cbutton.button == SDL_CONTROLLER_BUTTON_A || e->cbutton.button == SDL_CONTROLLER_BUTTON_B)) {
+            accept = (e->cbutton.button == SDL_CONTROLLER_BUTTON_A);
+            steam_lan_answer_pending(accept);
+            g_pend_lb_held = 0;
+            pending_cursor_sync(0);
+            return 1;
+        }
+        return 0;
+    case SDL_CONTROLLERBUTTONUP:
+        if (e->cbutton.button == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) g_pend_lb_held = 0;
         return 0;
     case SDL_FINGERDOWN:
         x = e->tfinger.x;
@@ -726,12 +777,16 @@ static int pending_event(const SDL_Event *e)
     default: return 0;
     }
     if (accept < 0 && x >= 0.0f) {
+        if (g_native_prompt) return 0;   /* o toque no banner chega pelo Android, nao por aqui */
         for (int b = 0; b < 2; b++)
             if (g_phit[b][2] > 0.0f && x >= g_phit[b][0] && x < g_phit[b][2] && y >= g_phit[b][1] && y < g_phit[b][3])
                 accept = b == 0;
         if (accept < 0) return 0;
     }
-    if (accept >= 0) steam_lan_answer_pending(accept);
+    if (accept >= 0) {
+        steam_lan_answer_pending(accept);
+        pending_cursor_sync(0);
+    }
     return 1;
 }
 
@@ -740,7 +795,12 @@ static int pending_event(const SDL_Event *e)
  * senao o dedo vira analogico/botao do jogo. 1 = o toque era do painel. */
 int re5_lan_menu_pending_event(const SDL_Event *e)
 {
-    if (!steam_lan_get_pending(NULL, 0, NULL)) return 0;
+    int active = steam_lan_get_pending(NULL, 0, NULL);
+    pending_cursor_sync(active);
+    if (!active) {
+        g_pend_lb_held = 0;
+        return 0;
+    }
     lock();
     int used = !g_open && pending_event(e);
     unlock();
@@ -786,6 +846,56 @@ void re5_lan_notice_show(const char *text, int kind)
     }
     (*env)->DeleteLocalRef(env, act);
 }
+
+void re5_lan_pending_ui(const char *who)
+{
+    static jmethodID mid_show, mid_hide;
+    static int tried;
+    JNIEnv *env = SDL_AndroidGetJNIEnv();
+    jobject act = env ? SDL_AndroidGetActivity() : NULL;
+    if (!act) return;
+    if (!tried) {
+        tried = 1;
+        jclass k = (*env)->GetObjectClass(env, act);
+        if (k) {
+            mid_show = (*env)->GetMethodID(env, k, "showJoinPrompt", "(Ljava/lang/String;)V");
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+            mid_hide = (*env)->GetMethodID(env, k, "hideJoinPrompt", "()V");
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+            (*env)->DeleteLocalRef(env, k);
+        }
+    }
+    if (who && *who) {
+        if (mid_show) {
+            jstring js = (*env)->NewStringUTF(env, who);
+            (*env)->CallVoidMethod(env, act, mid_show, js);
+            int failed = (*env)->ExceptionCheck(env);
+            if (failed) (*env)->ExceptionClear(env);
+            re5_lan_set_native_prompt(!failed);   /* sem banner, o pedido volta a sair no HUD */
+            (*env)->DeleteLocalRef(env, js);
+        }
+    } else if (mid_hide) {
+        (*env)->CallVoidMethod(env, act, mid_hide);
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    }
+    (*env)->DeleteLocalRef(env, act);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_re5_recompiled_GameActivity_nativeLanLive(JNIEnv *env, jclass cls)
+{
+    (void)env;
+    (void)cls;
+    return re5_lan_session_live() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_re5_recompiled_GameActivity_nativeAnswerPending(JNIEnv *env, jclass cls, jboolean accept)
+{
+    (void)env;
+    (void)cls;
+    steam_lan_answer_pending(accept ? 1 : 0);
+}
 #else
 void re5_lan_notice_show(const char *text, int kind)
 {
@@ -793,6 +903,14 @@ void re5_lan_notice_show(const char *text, int kind)
     (void)kind;
 #if defined(_WIN32)
     MessageBeep(MB_ICONASTERISK);   /* o texto sai no HUD (re5_lan_hud_rects / D3D9) */
+#endif
+}
+
+void re5_lan_pending_ui(const char *who)
+{
+    (void)who;
+#if defined(_WIN32)
+    if (who && *who) MessageBeep(MB_ICONASTERISK);
 #endif
 }
 #endif

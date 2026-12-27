@@ -14,7 +14,20 @@
 #ifndef RE5_CPU_EPILOGUE_H
 #define RE5_CPU_EPILOGUE_H
 
-typedef void (*re5_lifted_fn)(CPU *c);
+/* Convenção de chamada das funções geradas (Fase 4.1 do PLANO_OTIMIZACAO_X64_NATIVO).
+ * -DRE5_LIFTED_SYSV=ON no Windows x64 com GCC/Clang: as funções L_*, os overrides re5_ov_*,
+ * os envoltórios re5_wrap_* e o dispatch usam a ABI System V em vez da do Windows. Na do
+ * Windows, rsi, rdi e xmm6..xmm15 são do chamado: toda função gerada que os usa os salva e
+ * restaura (até 10 movaps por chamada). Na System V todos os xmm e rsi/rdi são do chamador,
+ * e o código gerado não precisa deles preservados entre chamadas (o estado do guest mora na
+ * CPU). As chamadas do gerado para o runtime (ms_abi) seguem normais. Desligado = vazio. */
+#if defined(RE5_LIFTED_SYSV) && defined(_WIN64) && defined(__GNUC__)
+#define RE5_LIFTED __attribute__((sysv_abi))
+#else
+#define RE5_LIFTED
+#endif
+
+typedef void (RE5_LIFTED *re5_lifted_fn)(CPU *c);
 
 /* As funções geradas recebem `CPU *RE5_RESTRICT c`: a CPU fica no heap do host
  * e a memória do guest nunca a apelida (run_lift.py). */
@@ -55,14 +68,14 @@ typedef struct {
 extern const re5_func_entry re5_lifted_table[];
 extern const uint32_t       re5_lifted_count;
 
-void dispatch(CPU *c, uint32_t va);
-void dispatch_jmp(CPU *c, uint32_t va);
+RE5_LIFTED void dispatch(CPU *c, uint32_t va);
+RE5_LIFTED void dispatch_jmp(CPU *c, uint32_t va);
 /* call indireto com cache no ponto de chamada (lift.call_site_cache): `site` é um static
  * do próprio call, que guarda o slot da última função gerada chamada dali. Mesmo alvo da
  * vez anterior = sem a busca na tabela. Trilha e preempção iguais às do dispatch. */
-void dispatch_ic(CPU *c, uint32_t va, const void **site);
+RE5_LIFTED void dispatch_ic(CPU *c, uint32_t va, const void **site);
 #define RE5_DISPATCH_IC(c, va) do { static const void *re5_ic_; dispatch_ic(c, va, &re5_ic_); } while (0)
-void re5_override(CPU *c, uint32_t va);
+RE5_LIFTED void re5_override(CPU *c, uint32_t va);
 void recomp_cpuid(CPU *c);
 void recomp_rdtsc(CPU *c);
 void re5_guest_preempt(void);
@@ -72,7 +85,14 @@ void re5_guest_preempt(void);
  * preempção a cada 1024 chamadas, como no dispatch (o modo global do lock
  * depende dele para revezar as threads), contado na CPU da thread. Não entra
  * na trilha de diagnóstico do dispatch. */
-#define RE5_CALL(c, fn) do { if ((++(c)->ncalls & 1023u) == 0) re5_guest_preempt(); fn(c); } while (0)
+#ifdef RE5_CALL_NO_SAFEPOINT
+/* -DRE5_CALL_SAFEPOINT=OFF: só o modo hle (thread.c aborta no global), em que o ponto acima só
+ * atende o SuspendThread; ele continua no dispatch (as chamadas indiretas). */
+#define RE5_CALL_SAFEPOINT_(c) ((void)0)
+#else
+#define RE5_CALL_SAFEPOINT_(c) do { if ((++(c)->ncalls & 1023u) == 0) re5_guest_preempt(); } while (0)
+#endif
+#define RE5_CALL(c, fn) do { RE5_CALL_SAFEPOINT_(c); fn(c); } while (0)
 
 /* jmp com alvo constante para outra função (lift.tail_calls): o `return` faz parte do macro.
  * dispatch_tail(c, va) cai no dispatch; RE5_TAILCALL(c, fn) é a chamada direta em posição de
@@ -84,6 +104,6 @@ void re5_guest_preempt(void);
 #else
 #define RE5_MUSTTAIL
 #endif
-#define RE5_TAILCALL(c, fn) do { if ((++(c)->ncalls & 1023u) == 0) re5_guest_preempt(); RE5_MUSTTAIL return fn(c); } while (0)
+#define RE5_TAILCALL(c, fn) do { RE5_CALL_SAFEPOINT_(c); RE5_MUSTTAIL return fn(c); } while (0)
 
 #endif /* RE5_CPU_EPILOGUE_H */

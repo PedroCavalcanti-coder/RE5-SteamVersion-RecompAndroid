@@ -5,6 +5,11 @@
 
 #include "check.h"
 #include "re5/vk_loader.h"
+#include "re5/runtime.h"
+
+/* O runtime pede a tabela do código traduzido na ligação; este teste não usa nenhuma função dela. */
+const re5_func_entry re5_lifted_table[1];
+const uint32_t re5_lifted_count = 0;
 
 int main(void)
 {

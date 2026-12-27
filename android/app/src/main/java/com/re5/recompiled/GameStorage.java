@@ -16,7 +16,8 @@ import java.util.Locale;
 /**
  * Onde ficam os arquivos do jogo.
  *
- * A pasta é a área própria do app no armazenamento externo
+ * O jogador pode escolher uma pasta dele ({@link #setGameDir}): o app a usa direto e nunca a apaga.
+ * Sem escolha, a pasta é a área própria do app no armazenamento externo
  * (Android/data/com.re5.recompiled/files/game): o Android conta o tamanho dela no
  * app, apaga tudo ao desinstalar, e o GameFilesProvider a mostra no app Arquivos.
  * Instalações antigas usavam /sdcard/re5, que o Android não apaga nem conta;
@@ -34,7 +35,55 @@ public final class GameStorage {
         void onProgress(String currentFile, long doneBytes, long totalBytes);
     }
 
+    private static final String FOLDERS = "re5_folders", PREF_GAME = "game_dir";   // arquivo próprio: o processo :game não o regrava
+
+    /** Pasta do jogo escolhida pelo jogador (fica depois de desinstalar), ou a do app. Sem acesso à escolhida, continua sendo
+     *  ela: voltar à do app em silêncio criaria um save novo e pareceria que o progresso sumiu. */
     public static File gameDir(Context ctx) {
+        String p = ctx.getSharedPreferences(FOLDERS, Context.MODE_PRIVATE).getString(PREF_GAME, "");
+        return p.isEmpty() ? appDir(ctx) : new File(p);
+    }
+
+    public static boolean isCustom(Context ctx) {
+        return !ctx.getSharedPreferences(FOLDERS, Context.MODE_PRIVATE).getString(PREF_GAME, "").isEmpty();
+    }
+
+    /** null = volta à pasta do app. */
+    @android.annotation.SuppressLint("ApplySharedPref")
+    public static void setGameDir(Context ctx, File dir) {
+        ctx.getSharedPreferences(FOLDERS, Context.MODE_PRIVATE).edit().putString(PREF_GAME, dir == null ? "" : dir.getAbsolutePath()).commit();
+    }
+
+    /** Caminho do arquivo escolhido no seletor, quando dá para lê-lo direto (sem copiar o .rar inteiro antes). null = não dá. */
+    public static String pathFromDocument(Context ctx, android.net.Uri uri) {
+        try {
+            if (uri == null || !SaveSync.hasAccess()) return null;
+            String id = android.provider.DocumentsContract.getDocumentId(uri);
+            File f = null;
+            if (id.startsWith("raw:")) f = new File(id.substring(4));
+            else if ("com.android.externalstorage.documents".equals(uri.getAuthority())) f = SaveSync.pathFromId(id);
+            else f = new File(mediaPath(ctx, uri, id));   // Downloads e Mídia dão um número, não o caminho
+            return f != null && f.isFile() && f.canRead() ? f.getAbsolutePath() : null;
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    private static String mediaPath(Context ctx, android.net.Uri uri, String id) {
+        String num = id.substring(id.indexOf(':') + 1);
+        android.net.Uri[] tries = num.matches("\\d+")
+                ? new android.net.Uri[]{uri, android.content.ContentUris.withAppendedId(android.provider.MediaStore.Files.getContentUri("external"), Long.parseLong(num))}
+                : new android.net.Uri[]{uri};
+        for (android.net.Uri u : tries) {
+            try (android.database.Cursor c = ctx.getContentResolver().query(u, new String[]{"_data"}, null, null, null)) {
+                int col = c == null ? -1 : c.getColumnIndex("_data");
+                if (col >= 0 && c.moveToFirst() && c.getString(col) != null) return c.getString(col);
+            } catch (RuntimeException ignored) {}   // esse provedor não informa o caminho
+        }
+        return "";
+    }
+
+    public static File appDir(Context ctx) {
         File base = ctx.getExternalFilesDir(null);
         if (base == null) base = ctx.getFilesDir();   // armazenamento externo indisponível
         File dir = new File(base, "game");
@@ -47,8 +96,18 @@ public final class GameStorage {
         return new File(Environment.getExternalStorageDirectory(), "re5");
     }
 
-    public static File downloadedRar() {
-        return new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "game.rar");
+    /** O game.rar, game.zip ou game.7z em Download ou na raiz do armazenamento (o primeiro que existir). */
+    public static File downloadedRar(Context ctx) {
+        File down = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+        for (File d : new File[]{down, Environment.getExternalStorageDirectory()})
+            for (String n : new String[]{"game.rar", "game.zip", "game.7z"}) if (new File(d, n).isFile()) return new File(d, n);
+        return new File(down, "game.rar");
+    }
+
+    /** "Download/game.rar" em vez do caminho inteiro. */
+    public static String shortPath(File f) {
+        String p = f.getAbsolutePath(), root = Environment.getExternalStorageDirectory().getAbsolutePath() + "/";
+        return p.startsWith(root) ? p.substring(root.length()) : p;
     }
 
     public static boolean hasData(File dir) {

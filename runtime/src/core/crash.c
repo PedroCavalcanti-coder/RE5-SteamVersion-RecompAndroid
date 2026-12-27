@@ -42,6 +42,7 @@ static void report(const char *what, uintptr_t host_addr, int has_addr)
 
 #if defined(RE5_HOST_WINDOWS)
 #include <windows.h>
+#include <string.h>
 
 /* Função gerada que contém o endereço do host `pc`: a de maior endereço <= pc. A
  * tabela do dispatch é ordenada por VA do guest, não por endereço do host. */
@@ -81,9 +82,18 @@ static void report_host_stack(const CONTEXT *fault)
             PVOID hd = NULL;
             DWORD64 est = 0;
             RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, ctx.Rip, f, &ctx, &hd, &est, NULL);
-        } else {                       /* folha sem unwind info: o topo é o retorno */
-            ctx.Rip = *(DWORD64 *)(uintptr_t)ctx.Rsp;
-            ctx.Rsp += 8;
+        } else {
+            /* Sem unwind info: folha, ou função gerada com RE5_LIFTED_SYSV (o GCC não emite .pdata para
+             * sysv_abi). O retorno é a primeira posição do topo que cai numa função conhecida (com .pdata
+             * ou da tabela do código gerado); sem nenhuma em 64 posições, o topo mesmo. */
+            DWORD64 *sp = (DWORD64 *)(uintptr_t)ctx.Rsp;
+            int k = 0;
+            for (int j = 0; j < 64; j++) {
+                DWORD64 b2 = 0;
+                if (RtlLookupFunctionEntry(sp[j], &b2, NULL) || guest_fn_at((uintptr_t)sp[j])) { k = j; break; }
+            }
+            ctx.Rip = sp[k];
+            ctx.Rsp += 8u * (DWORD64)(k + 1);
         }
     }
     if (reps) RE5_ERROR("crash", "    (mais %u vezes)", reps);
@@ -115,13 +125,58 @@ static LONG WINAPI on_unhandled(EXCEPTION_POINTERS *ep)
     default: snprintf(what, sizeof what, "exceção 0x%08lX no host", (unsigned long)er->ExceptionCode); break;
     }
     report(what, addr, has_addr);
-    RE5_ERROR("crash", "código do host em %p", er->ExceptionAddress);
+    {   /* módulo + deslocamento: o ASLR muda o endereço a cada execução; com o RVA, `addr2line`/`nm` acham a função */
+        HMODULE mod = NULL;
+        char name[MAX_PATH] = "?";
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCSTR)er->ExceptionAddress, &mod) && mod) {
+            GetModuleFileNameA(mod, name, sizeof name);
+            const char *b = strrchr(name, '\\');
+            RE5_ERROR("crash", "código do host em %p (%s+0x%llX)", er->ExceptionAddress, b ? b + 1 : name,
+                      (unsigned long long)((uintptr_t)er->ExceptionAddress - (uintptr_t)mod));
+        } else {
+            RE5_ERROR("crash", "código do host em %p", er->ExceptionAddress);
+        }
+    }
     if (er->ExceptionCode == EXCEPTION_STACK_OVERFLOW) report_host_stack(ep->ContextRecord);
     fflush(NULL);
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
-void re5_crash_handler_install(void) { SetUnhandledExceptionFilter(on_unhandled); }
+#if defined(RE5_LIFTED_SYSV)
+/* Com RE5_LIFTED_SYSV o Windows não consegue desempilhar os quadros sysv_abi do GCC: a busca de
+ * tratadores para no primeiro quadro gerado e o processo morre sem chamar o filtro acima (medido em
+ * 2026-12-20: acesso inválido e estouro de pilha dentro de uma função sysv_abi, nenhum filtro chamado).
+ * O tratador vetorizado roda antes dessa busca. Ele só reporta falhas fatais cujo endereço está no
+ * próprio executável (runtime + código gerado, que nunca tratam essas exceções); as das DLLs do
+ * sistema e da DXVK seguem o caminho normal, porque algumas são tratadas lá dentro. */
+static HMODULE g_self;
+
+static LONG WINAPI on_vectored(EXCEPTION_POINTERS *ep)
+{
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_STACK_OVERFLOW &&
+        code != EXCEPTION_ILLEGAL_INSTRUCTION && code != EXCEPTION_INT_DIVIDE_BY_ZERO &&
+        code != EXCEPTION_INT_OVERFLOW)
+        return EXCEPTION_CONTINUE_SEARCH;
+    HMODULE mod = NULL;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)ep->ExceptionRecord->ExceptionAddress, &mod) || mod != g_self)
+        return EXCEPTION_CONTINUE_SEARCH;
+    on_unhandled(ep);
+    TerminateProcess(GetCurrentProcess(), code);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
+void re5_crash_handler_install(void)
+{
+    SetUnhandledExceptionFilter(on_unhandled);
+#if defined(RE5_LIFTED_SYSV)
+    g_self = GetModuleHandleA(NULL);
+    AddVectoredExceptionHandler(0, on_vectored);   /* 0 = por último: tratadores vetorizados de DLLs vêm antes */
+#endif
+}
 
 #else
 #include <signal.h>

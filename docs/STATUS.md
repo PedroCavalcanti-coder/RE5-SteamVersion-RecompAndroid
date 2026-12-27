@@ -1374,3 +1374,12 @@ recompilar o LLVM.
   quadro na Mali antes da thread de apresentação).
 - Nome: "código do jogo" → **jogo decompilado** no app (6 idiomas), README (PT/EN), RE5Builder e LEIA-ME; zip
   `RE5-jogo-decompilado.zip` (o app aceita qualquer nome).
+
+## CPU no Android: workers, chamadas sem TLS, código quente em ordem e PGO preparado (2026-12-24) — PC: testes verdes; **celular: não testado**
+
+Detalhes, chaves e números em [`CPU_ANDROID.md`](CPU_ANDROID.md).
+
+- **Lifter/`cpu.h` (vendorizado):** a `CPU` ganhou `host_thread` e `host_trail` no fim da estrutura (as posições antigas não
+  mudam). O código traduzido é o mesmo, mas tem de ser recompilado junto com o runtime; pacote e SDK antigos não se misturam.
+- Testes novos: `job_system_*` (o despachante de jobs do jogo refeito contra o `kernel32`, com estresse e vigia de travamento),
+  `kernel32_sem_atalhos`, `test_pgo_android.py`. O `conferir_apk.py` passou a comparar todas as seções de código, não só a `.text`.

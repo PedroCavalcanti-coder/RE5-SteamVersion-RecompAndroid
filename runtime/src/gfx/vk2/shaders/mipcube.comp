@@ -1,0 +1,38 @@
+#version 450
+// Uma face de um nivel de cubo do RE5 por compute (vk2_mipgen.c). modo 2 = PS 5E74CCE2 (mistura dois cubos de reflexo);
+// modo 3 = PS 90E88E7A (borra o cubo ao longo de um eixo; cor guardada como rgb/alfa). Destino: vista RGBA8 de um BGRA8.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform samplerCube s0;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D o;
+layout(set = 0, binding = 2) uniform samplerCube s1;
+layout(push_constant) uniform P { vec4 d0, dx, dy, axis; ivec2 size; float lod, weight, step_, power; int mode; } p;
+float fin(float x) { return clamp(x, -3.402823466e38, 3.402823466e38); }
+void main()
+{
+    ivec2 i = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(i, p.size))) return;
+    vec3 v = p.d0.xyz + p.dx.xyz * float(i.x) + p.dy.xyz * float(i.y);
+    vec4 c;
+    if (p.mode == 2) {
+        vec4 b = textureLod(s1, v, p.lod), a = textureLod(s0, v, p.lod);
+        c = p.weight * (b - a) + a;
+    } else {
+        vec3 n = v * fin(inversesqrt(dot(v, v)));
+        vec3 t = n.yzx * p.axis.zxy - n.zxy * p.axis.yzx;
+        t *= fin(inversesqrt(dot(t, t)));
+        vec3 r = t * p.step_ * -4.0 + n, acc = vec3(0.0);
+        float w = 0.0;
+        for (int k = 0; k < 9; k++) {
+            vec4 s = textureLod(s0, r, p.lod);
+            float e = s.w - 0.003921568859368563 >= 0.0 ? fin(1.0 / s.w) : 255.0;
+            float q = pow(abs(dot(r * fin(inversesqrt(dot(r, r))), n)), p.power);
+            acc += s.xyz * e * q;
+            w += q;
+            r += t * p.step_;
+        }
+        acc *= fin(1.0 / w);
+        float m = fin(1.0 / max(max(acc.x, acc.z), max(acc.y, 1.0)));
+        c = vec4(acc * m, m);
+    }
+    imageStore(o, i, c.bgra);
+}

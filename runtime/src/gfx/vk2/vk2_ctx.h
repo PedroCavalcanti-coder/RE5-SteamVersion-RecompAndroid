@@ -25,7 +25,7 @@
 extern "C" {
 #endif
 
-#define VK2_MAX_SWAP_IMAGES 8
+#define VK2_MAX_SWAP_IMAGES 16   /* o Mali (Dimensity 7200) devolve 10 imagens; o limite de 8 abortava no CreateDevice (issue #15) */
 
 /* ---- device e swapchain ---- */
 

@@ -306,6 +306,17 @@ def trace_wrapper(va, body):
             f"re5_trace_exit(c, 0x{va:08X}u); }}")
 
 
+ABI_SIG_RE = re.compile(r"^(static )?void ((?:L_[0-9A-F]{8}(?:_orig|_body)?)|re5_ov_[0-9A-F]{8}|re5_wrap_[0-9A-F]{8})\(", re.M)
+
+
+def abi_mark(text):
+    """RE5_LIFTED (cpu_epilogue.h) em toda declaração/definição de função com a ABI do código gerado:
+    L_*, L_*_orig/_body, re5_ov_*, re5_wrap_*; o ponteiro `orig` dos envoltórios vira re5_lifted_fn.
+    A macro é vazia sem -DRE5_LIFTED_SYSV: o mesmo código gerado serve às duas ABIs."""
+    text = ABI_SIG_RE.sub(lambda m: (m.group(1) or "") + "RE5_LIFTED void " + m.group(2) + "(", text)
+    return text.replace("void (*orig)(CPU *)", "re5_lifted_fn orig")
+
+
 def write_if_changed(path, text):
     """Grava só se o conteúdo mudou: o build incremental recompila só as unidades
     que o lift alterou (as outras mantêm o mtime). Devolve True se gravou."""
@@ -330,6 +341,30 @@ def read_va_list(path):
                 parts = line.split(None, 1)
                 out[int(parts[0], 16)] = parts[1] if len(parts) > 1 else ""
     return out
+
+
+def wrap_function(body, va):
+    """Renomeia o corpo lifted de L_<VA> para L_<VA>_orig e acrescenta o L_<VA> que chama o envoltório."""
+    head = f"void L_{va:08X}(CPU *c)"
+    if head not in body:
+        raise ValueError(f"wrap 0x{va:08X}: assinatura não encontrada no corpo lifted")
+    body = body.replace(head, f"void L_{va:08X}_orig(CPU *c)", 1)
+    return (body + "\n" +
+            f"void re5_wrap_{va:08X}(CPU *c, void (*orig)(CPU *));\n"
+            f"void L_{va:08X}(CPU *c) {{ re5_wrap_{va:08X}(c, L_{va:08X}_orig); }}")
+
+
+def load_switches(path):
+    """lift.switches: o switches.json do Ghidra ({jmp: {"targets": [...]}}) -> {jmp ea: [alvos]}.
+    Vazio sem a chave; com a chave e sem o arquivo, falha (D8): o A/B tem de ser o que diz a config."""
+    if not path:
+        return {}
+    full = rc.repo_path(path)
+    if not os.path.exists(full):
+        sys.exit(f"[!] lift.switches = {path}, mas {full} não existe (exporte do Ghidra ou tire a chave)")
+    with open(full, encoding="utf-8") as f:
+        doc = json.load(f)
+    return {int(k, 16): [int(t, 16) for t in v["targets"]] for k, v in doc.items() if v.get("targets")}
 
 
 def cmd_lift(args, cfg):
@@ -363,13 +398,20 @@ def cmd_lift(args, cfg):
     lifter.tail_calls = bool(cfg["lift"].get("tail_calls", False)) and not getattr(args, "no_tail_calls", False)
     lifter.elide_flag_stores = bool(cfg["lift"].get("elide_flag_stores", False))
     lifter.x87_cache = bool(cfg["lift"].get("x87_cache", False))
+    lifter.call_intrinsics = {int(k, 16): v for k, v in cfg["lift"].get("call_intrinsics", {}).items()}
+    lifter.x87_cross = bool(cfg["lift"].get("x87_cross", False)) or bool(getattr(args, "x87_cross", False))
     lifter.wide_addr = bool(cfg["lift"].get("wide_addr", False))
+    lifter.switch_targets = load_switches(getattr(args, "switches", None) or cfg["lift"].get("switches"))
     pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_BASERELOC"]])
     lifter.reloc_vas = {(base + e.rva) & 0xFFFFFFFF
                         for br in getattr(pe, "DIRECTORY_ENTRY_BASERELOC", [])
                         for e in br.entries if e.type == 3}
 
     overrides = read_va_list(os.path.join(rc.CONFIG_DIR, "overrides.txt"))
+    # Envoltórios (config/wraps.txt): a função continua lifted, como L_<VA>_orig, e L_<VA> chama
+    # re5_wrap_<VA>(c, L_<VA>_orig) (runtime/src/core/menu_ext.c etc.), que decide entre rodar a
+    # original e fazer algo antes/depois. Para estender o jogo sem reescrever a função inteira.
+    wraps = read_va_list(os.path.join(rc.CONFIG_DIR, "wraps.txt"))
     excluded = read_va_list(os.path.join(rc.CONFIG_DIR, "exclude.txt"))
     # Pontos de rastreio (config/tracepoints.txt): a função vira um invólucro que
     # avisa o runtime na entrada e na saída (RE5_TRACE liga a impressão).
@@ -461,7 +503,10 @@ def cmd_lift(args, cfg):
     tool_hash.update(repr(lifter.tail_calls).encode())
     tool_hash.update(repr(lifter.elide_flag_stores).encode())
     tool_hash.update(repr(lifter.x87_cache).encode())
+    tool_hash.update(repr(sorted(lifter.call_intrinsics.items())).encode())
+    tool_hash.update(repr(lifter.x87_cross).encode())
     tool_hash.update(repr(lifter.wide_addr).encode())
+    tool_hash.update(repr(sorted(lifter.switch_targets.items())).encode())
     file_cache = {}
 
     funcs = [fd for fd in cat["functions"] if fd["size"] > 0]
@@ -503,7 +548,7 @@ def cmd_lift(args, cfg):
             continue
         name = f"{prefix}_{idx:04d}.c"
         key = hashlib.sha256(tool_hash.digest() + repr((direct, spin_pause, call_ic)).encode() + repr(
-            [(fd["address"], fd["size"], fd["address"] in overrides, fd["address"] in excluded,
+            [(fd["address"], fd["size"], fd["address"] in overrides, fd["address"] in wraps, fd["address"] in excluded,
               fd["address"] in traced, hot_rank.get(fd["address"])) for fd in fds]
         ).encode()).hexdigest()
         lifted.extend(fd["address"] for fd in fds)
@@ -536,6 +581,14 @@ def cmd_lift(args, cfg):
                 ftodo.update(TODO_RE.findall(body))
                 # Cobertura: cada função gerada marca o próprio byte em re5_cov (trace.c).
                 body = body.replace("\n{\n", f"\n{{\n    RE5_COV(0x{va:08X}u);\n", 1)
+                if va in wraps:
+                    body = wrap_function(body, va)
+                    fcounts["wrapped"] += 1
+                    chunk.append(body)
+                    fcounts["lifted"] += 1
+                    chunk.append("")
+                    done += 1
+                    continue
                 if va in traced:
                     body = trace_wrapper(va, body)
                     fcounts["traced"] += 1
@@ -560,7 +613,7 @@ def cmd_lift(args, cfg):
             decls = [f"void L_{va:08X}(CPU *c);" for va in sorted(used)] + [""]
         if call_ic:
             body = call_site_cache(body)
-        emit(name, "\n".join(header + decls) + body)
+        emit(name, abi_mark("\n".join(header + decls) + body))
         file_cache[name] = {"key": key, "todo": dict(ftodo), "counts": dict(fcounts), "failures": ffail}
         todo.update(ftodo)
         stats.update(fcounts)
@@ -573,9 +626,9 @@ def cmd_lift(args, cfg):
         print(f"[*] fatia {shard[0] + 1}/{shard[1]}: {done} funções refeitas em {time.time() - t:.0f}s")
         return 0
 
-    emit(f"{prefix}_funcs.h",
+    emit(f"{prefix}_funcs.h", abi_mark(
          "/* GERADO por scripts/run_lift.py - não edite. */\n#pragma once\n#include \"cpu.h\"\n" +
-         "".join(f"void L_{va:08X}(CPU *c);\n" for va in lifted))
+         "".join(f"void L_{va:08X}(CPU *c);\n" for va in lifted)))
     emit(f"{prefix}_dispatch_table.c",
          "/* GERADO por scripts/run_lift.py - não edite. */\n"
          f'#include "{prefix}_funcs.h"\n\n'
@@ -632,6 +685,8 @@ def main():
                            help="força lift.tail_calls = false (A/B; use com --out para não sobrescrever)")
             p.add_argument("--shard", help="I/N: só as janelas de posição I, I+N, ... (grava lift_shard_I.json)")
             p.add_argument("--merge", type=int, help="N: junta as N fatias e emite funcs.h, a tabela e as estatísticas")
+            p.add_argument("--switches", help="switches.json do Ghidra: braços de switch exatos (lift.switches)")
+            p.add_argument("--x87-cross", action="store_true", help="liga lift.x87_cross só nesta execução")
     args = ap.parse_args()
     cfg = rc.load_config()
     return {"catalog": cmd_catalog, "lift": cmd_lift}[args.cmd](args, cfg) or 0

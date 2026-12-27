@@ -1,0 +1,25 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+/* Geração de quadros: devolve ao quadro gerado o que está parado na tela (HUD, textos, legendas). Um pixel é "parado" quando ele e
+ * 3 dos 8 vizinhos são iguais nos dois quadros reais (letras finas entram, coincidência solta não); ali o do meio só pode ser o mesmo. O cálculo de movimento não sabe disso e arrasta a
+ * beirada do HUD junto com a cena atrás dele. HUD transparente sobre cena em movimento não é igual nos dois e não é corrigido.
+ * Bindings na convenção de vk2_fg_dxbc.h (tN = 32+N, uN = 48+N). */
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 32) uniform texture2D a;
+layout(set = 0, binding = 33) uniform texture2D b;
+layout(set = 0, binding = 48, rgba8) writeonly uniform highp image2D o;
+
+void main()
+{
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy), s = textureSize(b, 0);
+    if (any(greaterThanEqual(p, s))) return;
+    const vec3 c = texelFetch(b, p, 0).rgb;
+    if (any(greaterThan(abs(c - texelFetch(a, p, 0).rgb), vec3(0.002)))) return;   /* cena em movimento sai aqui */
+    int same = -1;   /* o próprio pixel conta uma vez */
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) {
+            const ivec2 q = clamp(p + ivec2(x, y), ivec2(0), s - 1);
+            if (!any(greaterThan(abs(texelFetch(b, q, 0).rgb - texelFetch(a, q, 0).rgb), vec3(0.002)))) same++;
+        }
+    if (same >= 3) imageStore(o, p, vec4(c, 1.0));
+}

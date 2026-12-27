@@ -35,7 +35,7 @@ Usage:
 funcs.txt lines: "0xADDR  size  name" (IDA/Ghidra export), used for bounds.
 With no addresses given, lifts every function in funcs.txt.
 """
-import os, sys, re
+import collections, os, sys, re
 from capstone import *
 from capstone.x86 import *
 
@@ -491,6 +491,31 @@ def _cpu_h_touch_regs():
 _CPU_H_NAMES, _CPU_H_TOUCH, _CPU_H_FLAGS = _cpu_h_touch_regs()
 
 
+def _x87_sync(text):
+    """Must the x87 run be stored to the CPU struct around this (not yet rewritten) instruction?
+
+    The question _sync_kind answers is a different one - which GPRs/flags a callee sees - and
+    `push32(c, v)` is "full" for it (it moves c->esp) while it never looks at the FPU. x87_cache
+    runs before cache_registers turns it into push32_r, so asking _sync_kind flushed the whole
+    x87 run around every push/pop (seen in 0x00587840). Here only calls that can see the x87
+    state count: the full-sync ones (dispatch, RE5_CALL...) and any callee that is not a cpu.h
+    helper. The cpu.h x87 helpers (fpush, fpop, fst, fcompare, fpu_rint...) are the ones
+    x87_cache rewrites, or bails out of, itself - exactly as when this asked _sync_kind, whose
+    only cpu.h "full" names were push32/pop32."""
+    if "RECOMP_TODO(" in text or "re5_recomp_todo(" in text:
+        return True
+    for m in re.finditer(r"\b([A-Za-z_]\w*)\s*\(\s*&?c\b(?!\s*->)", text):
+        name = m.group(1)
+        if name in _FULL_SYNC:
+            return True
+        if name in _PARTIAL_SYNC or name in _SAFE_MACROS or name.endswith("_r"):
+            continue
+        if _CPU_H_NAMES is not None and name in _CPU_H_NAMES:
+            continue
+        return True                    # unknown callee that sees the CPU: be safe
+    return False
+
+
 def _lname(r):
     return "R_" + r
 
@@ -783,7 +808,7 @@ def x87_cache(items, labels):
                 new[idx - 1][1][-1] += " " + fl
         text = " ".join(lines)
         is_x87 = bool(_X87_ANY.search(text))
-        sync = (_sync_kind(text) == "full" or bool(_X87_RAW.search(text))
+        sync = (_x87_sync(text) or bool(_X87_RAW.search(text))
                 or (is_x87 and _X87_COND.search(text) and re.search(r"\bfpush\(|\bfpop\(", text)))
         if not sync and is_x87:
             st, loads, body = run.copy(), [], []
@@ -813,6 +838,146 @@ def x87_cache(items, labels):
     names = sorted({_x87_name(a) for a in used})
     decl = "int R_ftop = c->fpu_top;" + (" double " + ", ".join(names) + ";" if names else "")
     return [(ins, lines) for ins, lines in new], decl, tail
+
+
+# ---- x87 stack in locals across the CFG (x87_cross) ------------------------------------
+#
+# x87_cache ends every run at a label: the dirty slots go back to c->st, R_ftop moves, and
+# the code after the label reloads what it touches. With x87_cross a label keeps the run
+# when every path into it agrees on the depth d (relative to R_ftop, which every path
+# keeps symbolically): the label's state is the intersection of what its predecessors
+# hold in locals, and each predecessor only stores the dirty slots the label does not
+# keep. A label whose predecessors disagree on d ("CANON") keeps the old behaviour: every
+# predecessor flushes and the label starts empty. Calls, returns and instructions that
+# read the stack through the CPU sync exactly as in x87_cache. The label states are a
+# fixed point (valid sets only shrink, dirty sets only grow, CANON is final).
+
+_X87_CANON = "C"
+
+
+def _x87_state(run):
+    return (run.d, frozenset(a for a in run.valid if run.d - 7 <= a <= run.d),
+            frozenset(a for a in run.dirty if run.d - 7 <= a <= run.d))
+
+
+def _x87_merge(states):
+    if any(s == _X87_CANON for s in states):
+        return _X87_CANON
+    ds = {s[0] for s in states}
+    if len(ds) != 1:
+        return _X87_CANON
+    valid = frozenset.intersection(*[s[1] for s in states])
+    dirty = frozenset.union(*[s[2] for s in states]) & valid
+    return (ds.pop(), valid, dirty)
+
+
+def _x87_run_of(state):
+    r = _X87Run()
+    r.d, r.valid, r.dirty = state[0], set(state[1]), set(state[2])
+    return r
+
+
+def _x87_edge_stores(run, state):
+    """Stores of the slots `run` has dirty and the label `state` does not keep in a local."""
+    return " ".join(f"c->st[(R_ftop - ({a})) & 7] = {_x87_name(a)};"
+                    for a in sorted(run.dirty) if run.d - 7 <= a <= run.d and a not in state[1])
+
+
+def _x87_cross_pass(items, labels, succ, label_state):
+    """One rewrite of the function with the given label states. Returns (new items, used,
+    tail, preds): preds[i] = the states that reach label item i."""
+    index_label = {i for i, (ins, _) in enumerate(items) if ins.address in labels}
+    run = _X87Run()
+    used = set()
+    new = [[ins, list(lines)] for ins, lines in items]
+    preds = collections.defaultdict(list)
+    if 0 in index_label:
+        preds[0].append(_x87_state(run))        # the function entry is a predecessor too
+    for idx, (ins, lines) in enumerate(new):
+        if idx in index_label:
+            prev_falls = idx == 0 or (idx in succ[idx - 1][0])
+            S = label_state.get(idx)
+            if idx and prev_falls:
+                preds[idx].append(_x87_state(run))
+                if S == _X87_CANON:
+                    fl = run.flush(store_top=False)
+                    if fl:
+                        new[idx - 1][1][-1] += " " + fl
+                elif S is not None:
+                    st = _x87_edge_stores(run, S)
+                    if st:
+                        new[idx - 1][1][-1] += " " + st
+            if S == _X87_CANON:
+                run = _X87Run()
+            elif S is not None:
+                run = _x87_run_of(S)
+            # S None: first visit, optimistic - keep the fall-through state
+        text = " ".join(lines)
+        is_x87 = bool(_X87_ANY.search(text))
+        has_goto = "goto " in text
+        sync = (_x87_sync(text) or bool(_X87_RAW.search(text))
+                or (is_x87 and _X87_COND.search(text) and re.search(r"\bfpush\(|\bfpop\(", text))
+                or (is_x87 and has_goto))
+        if not sync and is_x87:
+            st, loads, body = run.copy(), [], []
+            for line in lines:
+                r = _x87_rewrite(line, st, used, loads)
+                if r is None:
+                    body = None
+                    break
+                body.append(r)
+            if body is not None:
+                body[0] = (" ".join(loads) + " " if loads else "") + body[0]
+                new[idx][1] = body
+                run = st
+                continue
+            sync = True
+        targets = [j for j in succ[idx][0] if j in index_label and not (j == idx + 1 and not has_goto)]
+        if sync:
+            fl = run.flush(store_top=True)
+            lines[0] = (fl + " " if fl else "") + lines[0]
+            lines[-1] += " R_ftop = c->fpu_top;"
+            for j in targets:
+                preds[j].append(_x87_state(run))
+            continue
+        if has_goto and targets:
+            if any(label_state.get(j) == _X87_CANON for j in targets):
+                fl = run.flush(store_top=False)
+                if fl:
+                    lines[0] = fl + " " + lines[0]
+            else:
+                st = " ".join(x for x in (_x87_edge_stores(run, label_state[j]) for j in targets
+                                          if label_state.get(j) is not None) if x)
+                if st:
+                    lines[0] = st + " " + lines[0]
+            for j in targets:
+                preds[j].append(_x87_state(run))
+        if "return" in text or (has_goto and succ[idx][1]):
+            fl = run.flush(store_top="return" in text)
+            if fl:
+                lines[0] = fl + " " + lines[0]
+    tail = run.flush(store_top=True)
+    return new, used, tail, preds
+
+
+def x87_cache_cross(items, labels, succ, max_iter=40):
+    """x87_cache with label states over the CFG (see above). None when the function has no
+    x87; falls back to x87_cache when the fixed point does not settle."""
+    if not any(_X87_ANY.search(" ".join(lines)) or _X87_RAW.search(" ".join(lines)) for _, lines in items):
+        return None
+    label_state = {}
+    for _ in range(max_iter):
+        new, used, tail, preds = _x87_cross_pass(items, labels, succ, label_state)
+        nxt = {}
+        for j, ps in preds.items():
+            old = label_state.get(j)
+            nxt[j] = _x87_merge(ps + ([old] if old is not None else []))
+        if nxt == label_state:
+            names = sorted({_x87_name(a) for a in used})
+            decl = "int R_ftop = c->fpu_top;" + (" double " + ", ".join(names) + ";" if names else "")
+            return [(ins, lines) for ins, lines in new], decl, tail
+        label_state = nxt
+    return x87_cache(items, labels)
 
 
 def writes_after_call(text):
@@ -872,6 +1037,25 @@ class Lifter:
             else:
                 break
         return targets
+
+    def switch_arms(self, jmp_ea, table_va):
+        """The arms of the switch whose `jmp [reg*4 + table]` is at jmp_ea.
+
+        resolve_jumptable reads until a dword that is not an image address, and the dword
+        after the last arm is often another table's first arm: in RE5 it read 376 tables too
+        far (+1886 arms that are not cases) and 38 too short. A false arm is a label in the
+        middle of the function - it ends the register and x87 runs there - and, when outside
+        it, a literal dispatch that keeps a dead alias alive. With the analysis' own switch
+        table (`switch_targets`, {jmp ea: [targets]}, from Ghidra's switches.json) its arms
+        win; ours are added back only where the two disagree in both directions, which
+        loses nothing. A case neither saw still reaches dispatch_jmp(c, _jt)."""
+        ours = self.resolve_jumptable(table_va)
+        known = (getattr(self, "switch_targets", None) or {}).get(jmp_ea)
+        if not known:
+            return ours
+        if set(known) <= set(ours) or set(ours) <= set(known):
+            return list(known)
+        return sorted(set(known) | set(ours))
 
     def in_image(self, a):
         return self.image_lo <= (a & 0xffffffff) < self.image_hi
@@ -1404,6 +1588,13 @@ class Lifter:
                 # Every PIC i386 binary opens with this, which is every .so and
                 # every PIE executable.
                 return [f"push32(c, 0x{nxt:08X}u); /* get-PC, no callee */"]
+            if t.type == X86_OP_IMM and t.imm in getattr(self, "call_intrinsics", {}):
+                # lift.call_intrinsics: a pure leaf the compiler would have inlined (sqrtf:
+                # fld [esp+4]; fsqrt; ret). The call becomes its body at the call site: no
+                # register sync, no return address, and the x87 result goes into the run's
+                # locals like any fld. The template sees esp as it is BEFORE the call, so the
+                # callee's [esp+4] is [c->esp] here; the callee leaves esp as it found it.
+                return [self.call_intrinsics[t.imm]]   # o comentário "/* VA: call 0x... */" diz o alvo
             if t.type == X86_OP_IMM:
                 return [f"push32(c, 0x{nxt:08X}u); dispatch(c, {tgt});"]
             # Indirect: resolve the target BEFORE pushing the return address.
@@ -2040,7 +2231,7 @@ class Lifter:
                         # thousands of branch targets out of hint RVAs.
                         if (op.mem.index and op.mem.scale == 4 and
                                 self.in_image(d)):
-                            tgts = self.resolve_jumptable(d)
+                            tgts = self.switch_arms(ins.address, d)
                             if tgts:
                                 self.jumptables[ins.address] = tgts
                                 # Only the arms that are instruction boundaries
@@ -2054,7 +2245,11 @@ class Lifter:
         below = getattr(self, "flags_dead_ret_below", None)
         masks = flag_liveness(items, labels, dead_at_ret=below is not None and start < below)
         items = [(ins, [_apply_masks(l, mask) for l in lines]) for (ins, lines), mask in zip(items, masks)]
-        x87 = x87_cache(items, labels) if getattr(self, "x87_cache", False) and items else None
+        if getattr(self, "x87_cache", False) and items:
+            x87 = (x87_cache_cross(items, labels, flag_liveness.succ) if getattr(self, "x87_cross", False)
+                   else x87_cache(items, labels))
+        else:
+            x87 = None
         if x87:
             items, x87_decl, x87_tail = x87
             out.append(f"    {x87_decl}")

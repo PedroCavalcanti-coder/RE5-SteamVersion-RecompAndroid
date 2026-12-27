@@ -19,6 +19,7 @@
 #include "re5/runtime.h"
 #include "re5/stats.h"
 #include "kernel32_internal.h"
+#include "../core/host_sync.h"
 
 #if defined(RE5_HOST_WINDOWS)
 #include <windows.h>
@@ -128,7 +129,58 @@ static const char *module_name(uint32_t h)
 
 /* ---- handlers ---- */
 
-uint32_t k32_tick_ms(void) { return (uint32_t)(host_ns() / 1000000ull); }
+/* Relógio que o jogo vê (QPC, GetTickCount, timeGetTime). No Android em segundo plano (portão da
+ * superfície, d3d9_host.c) ele para: o Present e o som param juntos, e o jogo não "pula" o tempo
+ * que passou fora (as cenas andavam pelo relógio e o som voltava atrasado). Leitura sem lock:
+ * congelado devolve o valor do momento da pausa; a retomada grava o desvio antes de soltar. */
+static uint64_t g_clk_offset, g_clk_frozen;
+static int g_clk_paused;
+static re5_mutex g_park_mu;
+static re5_cond g_park_cv;
+
+static void park_init(void)
+{
+    static volatile int st;   /* a primeira pausa vem da thread de UI; as outras threads só olham g_clk_paused */
+    if (st) return;
+    st = 1;
+    re5_mutex_init(&g_park_mu);
+    re5_cond_init(&g_park_cv);
+}
+
+int re5_k32_background(void) { return __atomic_load_n(&g_clk_paused, __ATOMIC_ACQUIRE); }
+
+void k32_background_park(void)
+{
+    if (!re5_k32_background() || re5_thread_has_pump()) return;   /* a thread da janela para no Present */
+    re5_mutex_lock(&g_park_mu);
+    while (re5_k32_background()) re5_cond_wait_ms(&g_park_cv, &g_park_mu, 0xFFFFFFFFu);
+    re5_mutex_unlock(&g_park_mu);
+}
+
+static uint64_t guest_ns(void)
+{
+    if (__atomic_load_n(&g_clk_paused, __ATOMIC_ACQUIRE)) return __atomic_load_n(&g_clk_frozen, __ATOMIC_RELAXED);
+    return host_ns() - __atomic_load_n(&g_clk_offset, __ATOMIC_RELAXED);
+}
+
+void re5_k32_clock_pause(int on)
+{
+    static uint64_t since;
+    if (on) park_init();
+    if (on && !g_clk_paused) {
+        since = host_ns();
+        __atomic_store_n(&g_clk_frozen, since - g_clk_offset, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_clk_paused, 1, __ATOMIC_RELEASE);
+    } else if (!on && g_clk_paused) {
+        __atomic_store_n(&g_clk_offset, g_clk_offset + (host_ns() - since), __ATOMIC_RELAXED);
+        re5_mutex_lock(&g_park_mu);
+        __atomic_store_n(&g_clk_paused, 0, __ATOMIC_RELEASE);
+        re5_cond_broadcast(&g_park_cv);
+        re5_mutex_unlock(&g_park_mu);
+    }
+}
+
+uint32_t k32_tick_ms(void) { return (uint32_t)(guest_ns() / 1000000ull); }
 
 static void k_GetTickCount(CPU *c) { c->eax = re5_det_is_enabled() ? re5_det_tick() : k32_tick_ms(); }
 static void k_GetCurrentProcessId(CPU *c) { c->eax = RE5_GUEST_PID; }
@@ -139,7 +191,7 @@ static void k_SetLastError(CPU *c) { re5_set_last_error(re5_arg(c, 0)); }
 
 static void k_GetCurrentThreadId(CPU *c)
 {
-    re5_thread *t = re5_thread_current();
+    re5_thread *t = re5_thread_of(c);
     c->eax = t ? t->tid : 0;
 }
 
@@ -147,6 +199,7 @@ static void k_Sleep(CPU *c)
 {
     uint32_t ms = re5_arg(c, 0);
     RE5_BLOCKING_BEGIN();
+    k32_background_park();
     if (ms) host_sleep_us(k32_guest_sleep_us(ms));
     else host_sleep_ms(0);
     RE5_BLOCKING_END();
@@ -199,7 +252,7 @@ static void k_QueryPerformanceFrequency(CPU *c)
 
 static void k_QueryPerformanceCounter(CPU *c)
 {
-    uint64_t t = re5_det_is_enabled() ? re5_det_qpc() : (host_ns() / (1000000000ull / QPC_FREQUENCY));
+    uint64_t t = re5_det_is_enabled() ? re5_det_qpc() : (guest_ns() / (1000000000ull / QPC_FREQUENCY));
     uint32_t p = re5_arg(c, 0);
     w32(p, (uint32_t)t);
     w32(p + 4, (uint32_t)(t >> 32));
@@ -295,8 +348,8 @@ static const re5_import_def k_defs[] = {
     {"GetCurrentProcess",         k_GetCurrentProcess,         0, 0, RE5_THUNK_NOLOCK},
     {"GetCurrentProcessId",       k_GetCurrentProcessId,       0, 0, RE5_THUNK_NOLOCK},
     {"GetCurrentThread",          k_GetCurrentThread,          0, 0, RE5_THUNK_NOLOCK},
-    {"GetCurrentThreadId",        k_GetCurrentThreadId,        0, 0, RE5_THUNK_NOLOCK},
-    {"GetLastError",              k_GetLastError,              0, 0, RE5_THUNK_NOLOCK},
+    {"GetCurrentThreadId",        k_GetCurrentThreadId,        0, 0, RE5_THUNK_NOLOCK | RE5_THUNK_FAST},
+    {"GetLastError",              k_GetLastError,              0, 0, RE5_THUNK_NOLOCK | RE5_THUNK_FAST},
     {"GetModuleFileNameA",        k_GetModuleFileNameA,       12, 0},
     {"GetModuleHandleA",          k_GetModuleHandleA,          4, 0},
     {"GetProcAddress",            k_GetProcAddress,            8, 0},
@@ -305,7 +358,7 @@ static const re5_import_def k_defs[] = {
     {"OutputDebugStringA",        k_OutputDebugStringA,        4, 0},
     {"QueryPerformanceCounter",   k_QueryPerformanceCounter,   4, 0, RE5_THUNK_NOLOCK},
     {"QueryPerformanceFrequency", k_QueryPerformanceFrequency, 4, 0, RE5_THUNK_NOLOCK},
-    {"SetLastError",              k_SetLastError,              4, 0, RE5_THUNK_NOLOCK},
+    {"SetLastError",              k_SetLastError,              4, 0, RE5_THUNK_NOLOCK | RE5_THUNK_FAST},
     {"Sleep",                     k_Sleep,                     4, 0, RE5_THUNK_NOLOCK},   /* só dorme, sem o lock */
     {0},
 };

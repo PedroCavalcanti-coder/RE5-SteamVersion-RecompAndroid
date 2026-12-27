@@ -50,9 +50,22 @@ if(ANDROID)
     if(RE5_ANDROID_BSYMBOLIC)
         target_link_options(re5 PRIVATE -Wl,-Bsymbolic-functions)
     endif()
+    # O lld deixa cada .text$hNNNNN (config/hot_functions.txt) como uma seção à parte, na ordem dos arquivos: as 100
+    # funções mais quentes ficavam espalhadas em 162 páginas em vez de 103. O script as junta em ordem de calor, com
+    # o dispatch do runtime na frente (RE5_HOT_TEXT). Só muda a ligação.
+    option(RE5_ANDROID_HOT_LAYOUT "Funções quentes juntas e em ordem de calor no libre5.so" OFF)
+    if(RE5_ANDROID_HOT_LAYOUT)
+        target_link_options(re5 PRIVATE "-Wl,-T,${CMAKE_SOURCE_DIR}/config/android_hot.ld")
+        set_target_properties(re5 PROPERTIES LINK_DEPENDS "${CMAKE_SOURCE_DIR}/config/android_hot.ld")
+    endif()
     if(TARGET hook_impl)
         add_dependencies(re5 hook_impl main_hook file_redirect_hook gsl_alloc_hook)
     endif()
+    # Estresse do job system e medida em µs por lote no próprio aparelho, sem o jogo (scripts/teste_jobs_android.sh).
+    # Fora do build normal: ninja test_job_system.
+    add_executable(test_job_system EXCLUDE_FROM_ALL tests/unit/test_job_system.c)
+    set_target_properties(test_job_system PROPERTIES LINKER_LANGUAGE CXX)
+    target_link_libraries(test_job_system PRIVATE re5_runtime -lc++_static -lc++abi log android)
 else()
     add_executable(re5 runtime/src/host/main.c)
     target_link_libraries(re5 PRIVATE re5_runtime re5_generated)

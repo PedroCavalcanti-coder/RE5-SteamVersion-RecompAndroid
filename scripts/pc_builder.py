@@ -40,7 +40,8 @@ PACK_FORMAT = 1
 # Contrato entre o libre5.so do pacote e o app (funções nativas chamadas pelo Java, formato do manifesto).
 # Tem que ser igual a PackManager.ABI no app (tests/python/test_pc_builder.py confere). Suba os dois juntos
 # quando uma mudança no app ou no runtime quebrar libre5.so antigos.
-PACK_ABI = 1
+PACK_ABI = 2
+PACK_RELEASE = "0.3"     # versão do port: o app só aceita código compilado pela mesma (PackManager.RELEASE)
 SDK_VERSION = 2
 STEPS = ("catalogo", "lift", "compilar", "ligar", "empacotar", "limpar")
 
@@ -272,6 +273,39 @@ def seeds_for(seeds, bad_pages, work):
     with open(out, "w", encoding="utf-8") as f:
         f.write("\n".join(code_identity.filter_seeds(lines, bad_pages)) + "\n")
     return out
+
+
+def prune_dead(catalog, dead):
+    """Deixa o catálogo igual ao da versão testada: sem os alias que nada alcança (cópias de pedaços de outras funções,
+    quase metade do código compilado). Linhas "0xENDEREÇO": sai; "0xENDEREÇO 0xFIM start|alias 0|1": limite e tipo
+    certos. As duas coisas andam juntas: com outros limites uma função desviaria para um pedaço removido e o jogo
+    fecharia ali. Por isso só vale para o executável de referência inteiro, e recusa se algo da lista não existir."""
+    out, fix = set(), {}
+    with open(dead, encoding="utf-8") as f:
+        for ln in f:
+            t = ln.split()
+            if not t or t[0].startswith("#"):
+                continue
+            if len(t) == 1:
+                out.add(int(t[0], 16))
+            else:
+                fix[int(t[0], 16)] = (int(t[1], 16), t[2], t[3] == "1")
+    with open(catalog, encoding="utf-8") as f:
+        cat = json.load(f)
+    missing = (out | set(fix)) - {f["address"] for f in cat["functions"]}
+    if missing:
+        raise BuilderError(f"o catálogo não bate com o de referência ({len(missing)} endereços, ex.: 0x{min(missing):08X}).")
+    keep = [f for f in cat["functions"] if f["address"] not in out]
+    for f in keep:
+        if f["address"] in fix:
+            f["end"], f["entry_kind"], f["is_thunk"] = fix[f["address"]]
+            f["size"] = f["end"] - f["address"]
+    n = len(cat["functions"]) - len(keep)
+    cat["functions"], cat["pruned_aliases"] = keep, n
+    with open(catalog + ".part", "w", encoding="utf-8") as f:
+        json.dump(cat, f)
+    os.replace(catalog + ".part", catalog)
+    return n
 
 
 def check_sdk(sdk_dir):
@@ -522,6 +556,7 @@ def make_code_pack(out_zip, info, so_file, sdk, log=print, cancel=lambda: False)
     manifest = {
         "format": PACK_FORMAT,
         "abi": PACK_ABI,
+        "release": PACK_RELEASE,
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "target": sdk["target"],
         "exe": CLEAN_EXE,
@@ -564,6 +599,9 @@ def catalog_cache_key(info, sdk):
     seeds = os.path.join(sdk["_dir"], sdk["catalog_seeds"]) if sdk.get("catalog_seeds") else None
     if seeds and os.path.isfile(seeds) and info["known"]:
         h.update(rc.sha256_file(seeds).encode())
+    dead = os.path.join(sdk["_dir"], sdk["catalog_dead"]) if sdk.get("catalog_dead") else None
+    if dead and os.path.isfile(dead) and info["known"]:
+        h.update(rc.sha256_file(dead).encode())
     pc = rc.PCRECOMP
     for p in (os.path.join(rc.REPO, "scripts", "run_lift.py"),
               os.path.join(pc, "tools", "disasm", "disasm32.py"), os.path.join(pc, "tools", "pe", "pe_analyze.py")):
@@ -614,6 +652,9 @@ def translate(info, sdk, w, run, log=print, progress=lambda step, frac: None, jo
                 log("Acrescentando as entradas conhecidas da versão de referência...")
                 run.run([*base, "--add-seeds", seeds_for(seeds, info.get("bad_pages"), w)], env=env)
                 run.run([*base, "--fix-labels"], env=env)
+                if sdk.get("catalog_dead") and not info.get("bad_pages"):
+                    n = prune_dead(catalog, os.path.join(sdk["_dir"], sdk["catalog_dead"]))
+                    log(f"Cópias que nada usa tiradas do catálogo: {n}.")
             elif not info["known"]:
                 log("[aviso] versão desconhecida: sem as entradas extras da versão de referência.")
             try:
@@ -628,6 +669,9 @@ def translate(info, sdk, w, run, log=print, progress=lambda step, frac: None, jo
     else:
         log("== 2/5 Decompilação do executável (x86 -> C) ==")
         lift = [*script_cmd("run_lift.py"), "lift", "--exe", info["exe"], "--catalog", catalog, "--out", gensrc]
+        if sdk.get("catalog_switches") and info["known"] and not info.get("bad_pages"):
+            # alvos exatos de cada switch: sem isso o tradutor lê tabelas além do fim, e o código não é o testado
+            lift += ["--switches", os.path.join(sdk["_dir"], sdk["catalog_switches"])]
         lift_jobs = min(jobs, pick_jobs(LIFT_MB_PER_PROC)) if jobs else pick_jobs(LIFT_MB_PER_PROC)
         try:
             lift_game(lift, lift_jobs, run, env, lambda f: progress("lift", f), log)

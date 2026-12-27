@@ -159,11 +159,33 @@ static int pass_trace_on(const vk_device *d)
 }
 #define PTRACE(d, ...) do { if (pass_trace_on(d)) RE5_INFO("vk2", "PASS_TRACE " __VA_ARGS__); } while (0)
 
+/* RE5VK2_FRAME_MAP (padrão: ligado só com RE5_FPS_LOG; 0 desliga, 1 liga sempre): a cada 900 quadros, até 12 vezes, escreve no
+ * log um quadro inteiro, uma linha por passe (ou quad por compute), com alvo, draws, shaders e motivo de fechar. */
+static int frame_map_on(const vk_device *d)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RE5VK2_FRAME_MAP");
+        on = e && *e ? *e != '0' : d->tm.on;
+    }
+    return on && d->presents && d->presents % 900u == 0 && d->presents / 900u <= 12u;
+}
+
+static void frame_map(const vk_device *d, const vk_surface *rt, int has_ds, uint32_t draws, const char *why)
+{
+    static uint64_t frame;
+    static uint32_t seq;
+    if (frame != d->presents) frame = d->presents, seq = 0;
+    RE5_INFO("vk2", "mapa do quadro %llu: %02u %ux%u fmt %d nível %u face %u img %llu%s | %u draws, último PS %08X VS %08X | %s", (unsigned long long)frame,
+             seq++, rt ? rt->desc.Width : 0u, rt ? rt->desc.Height : 0u, rt ? (int)rt->img->vkf : 0, rt ? rt->level : 0u, rt ? rt->layer : 0u,
+             (unsigned long long)(rt ? rt->img->id : 0u), has_ds ? " +prof" : "", draws, d->map_ps, d->map_vs, why);
+}
+
 static int pass_matches(const vk_device *d)
 {
     for (int i = 0; i < 4; i++)
         if (d->pass_rt[i] != d->rt[i]) return 0;
-    return d->pass_ds == d->ds;
+    return d->pass_nods || d->pass_ds == d->ds;   /* sem profundidade presa, trocá-la só importa se um draw usar (ds_drop_draw) */
 }
 
 /* Passe aberto com alvos diferentes dos atuais: fecha agora (com o motivo da troca adiada). */
@@ -290,10 +312,159 @@ static void pq_close(vk_device *d)
     d->pass_merge = -1;
 }
 
+/* Estágios que leem uma imagem em GENERAL. 0 = todos (RE5VK2_GENERAL_ALL=1, ou imagem que um vertex shader já leu). */
+static VkPipelineStageFlags general_stages(const vk_image *im, VkPipelineStageFlags use)
+{
+    static int all = -1;
+    if (all < 0) {
+        const char *e = getenv("RE5VK2_GENERAL_ALL");
+        all = e && *e == '1';
+    }
+    return all || im->vs_read || vk2_layout_general() ? 0 : use;
+}
+
+/* RE5VK2_EAGER_BARRIER (padrão 1; =0 volta a dividir o passe): ver vk2_passopt.h. */
+static int eager_barrier(const vk_device *d)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RE5VK2_EAGER_BARRIER");
+        on = e && *e && *e != '0';
+        RE5_INFO("vk2", "barreira da textura recém-desenhada na abertura do passe: %s (RE5VK2_EAGER_BARRIER=1 liga)", on ? "sim" : "não");
+    }
+    return on && !d->pq_on && !vk2_layout_general();
+}
+
+static void late_key(const vk_device *d, uint64_t *rt, uint32_t *sub, uint64_t *ds)
+{
+    *rt = d->rt[0] ? d->rt[0]->img->id : 0;
+    *sub = d->rt[0] ? d->rt[0]->layer << 16 | d->rt[0]->level : 0;
+    *ds = d->ds ? d->ds->img->id : 0;
+}
+
+static int img_is_attached(const vk_device *d, const vk_image *im);
+
+/* O passe vai abrir: põe em leitura as texturas que um draw dele deve amostrar e que foram escritas antes. */
+static void eager_barriers(vk_device *d, VkCommandBuffer cb)
+{
+    uint64_t rt, ds;
+    uint32_t sub, it = 0;
+    late_key(d, &rt, &sub, &ds);
+    for (vk_image *im; (im = vk2_late_next(&d->late, &it, rt, sub, ds)) != NULL;) {
+        const VkImageLayout ro = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        if (img_is_attached(d, im) || !vk2_img_needs_barrier(im, 0, im->levels, 0, im->layers, ro)) continue;
+        vk2_img_transition(d, cb, im, 0, im->levels, 0, im->layers, ro,
+                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | (im->vs_read ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : 0));
+        im->last_use = d->serial;
+        if (!d->tm.eager++) {
+            static int told;
+            if (!told++) RE5_INFO("vk2", "barreira adiantada em uso: textura %ux%u antes do passe %ux%u", im->w, im->h,
+                                  d->rt[0] ? d->rt[0]->desc.Width : 0, d->rt[0] ? d->rt[0]->desc.Height : 0);
+        }
+    }
+}
+
+/* ---- profundidade presa sem uso (RE5VK2_DS_DROP, padrão 1; =0 prende sempre) ----
+ * O jogo desenha as texturas de efeito e vários quads com a profundidade da cena presa e o teste desligado. No tiler o passe
+ * a carregava e gravava de volta sem usar, e esperava a cena terminar de gravá-la. O passe abre sem ela; se um draw no meio
+ * precisar, o passe é dividido uma vez e aqueles alvos não são mais tentados. */
+static int ds_drop_on(const vk_device *d)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RE5VK2_DS_DROP");
+        on = e && *e && *e != '0';
+        RE5_INFO("vk2", "passe sem a profundidade que ele não usa: %s (RE5VK2_DS_DROP=1 liga)", on ? "sim" : "não");
+    }
+    return on && !d->pq_on && !d->tbdr.enabled && !vk2_layout_general();
+}
+
+static int ds_needed(const vk_device *d)
+{
+    for (int i = 0; i < 4; i++)   /* profundidade menor que o alvo limita a área do passe */
+        if (d->rt[i] && (d->ds->desc.Width < d->rt[i]->desc.Width || d->ds->desc.Height < d->rt[i]->desc.Height)) return 1;
+    if (RS(d, D3DRS_ZENABLE) != D3DZB_FALSE || RS(d, D3DRS_STENCILENABLE)) return 1;
+    for (int s = 0; s < VK_MAX_SAMPLERS; s++)   /* lida e presa no mesmo draw: o caminho de sempre cuida do layout */
+        if (d->tex[s] && d->tex[s]->kind == VKO_TEXTURE && &((const vk_texture *)d->tex[s])->img == d->ds->img) return 1;
+    return 0;
+}
+
+static void ds_split(vk_device *d, const char *why)
+{
+    uint64_t rt, ds;
+    uint32_t sub;
+    late_key(d, &rt, &sub, &ds);
+    if (d->pass_ds == d->ds) vk2_late_learn(&d->ds_used, rt, sub, ds, d);   /* aberto com ela e sem usá-la: a previsão errou */
+    else why = "SetDS:usada";                                               /* o jogo trocou a profundidade no meio do passe */
+    d->split_why = why;
+    vk2_end_rendering(d);
+}
+
+/* Com os alvos já conferidos (pass_sync): o draw que vem roda num passe sem a profundidade? */
+static int ds_drop_draw(vk_device *d)
+{
+    if (!d->ds) return 0;
+    if (d->rendering) {
+        if (!d->pass_nods) return 0;
+        if (!ds_needed(d)) return 1;
+        ds_split(d, "divisao:profundidade");
+        return 0;
+    }
+    if (!d->rt[0] || !ds_drop_on(d) || ds_needed(d)) return 0;
+    const DWORD zf = d->pending_clear.on ? d->pending_clear.flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL) : 0;
+    if (zf && !vk2_park_on(d)) return 0;
+    uint64_t rt, ds;
+    uint32_t sub, it = 0;
+    late_key(d, &rt, &sub, &ds);
+    if (vk2_late_next(&d->ds_used, &it, rt, sub, ds)) return 0;
+    if (zf) {   /* limpa junto com a cor e não usa: o Clear dela fica guardado para quem a usar (RE5VK2_CLEAR_PARK) */
+        const vk2_parked c = {.im = d->ds->img, .layer = d->ds->layer, .level = d->ds->level, .z = d->pending_clear.z,
+                              .stencil = d->pending_clear.stencil,
+                              .asp = (zf & D3DCLEAR_ZBUFFER ? VK2_PARK_DEPTH : 0u) | (zf & D3DCLEAR_STENCIL ? VK2_PARK_STENCIL : 0u)};
+        vk2_park_clear(d, &c);
+        d->pending_clear.flags &= ~zf;
+        if (!d->pending_clear.flags) d->pending_clear.on = 0;
+    }
+    return 1;
+}
+
+/* Clear pendente sem draw: guarda por alvo em vez de abrir um passe só para ele. */
+static void park_pending(vk_device *d)
+{
+    const DWORD f = d->pending_clear.flags;
+    for (int i = 0; i < 4; i++) {
+        if (!d->rt[i] || !(f & D3DCLEAR_TARGET)) continue;
+        vk2_parked c = {.im = d->rt[i]->img, .layer = d->rt[i]->layer, .level = d->rt[i]->level, .asp = VK2_PARK_COLOR};
+        memcpy(c.color, d->pending_clear.color[0], sizeof c.color);
+        vk2_park_clear(d, &c);
+    }
+    if (d->ds && (f & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL))) {
+        vk2_parked c = {.im = d->ds->img, .layer = d->ds->layer, .level = d->ds->level, .z = d->pending_clear.z,
+                        .stencil = d->pending_clear.stencil,
+                        .asp = (f & D3DCLEAR_ZBUFFER ? VK2_PARK_DEPTH : 0u) | (f & D3DCLEAR_STENCIL ? VK2_PARK_STENCIL : 0u)};
+        vk2_park_clear(d, &c);
+    }
+    d->pending_clear.on = 0;
+}
+
+/* Clear guardado do alvo s, se o passe (área w x h) o cobre inteiro: sai da tabela e vira loadOp. Num alvo maior que a
+ * área, o loadOp não limparia tudo: fica na tabela e a transição do anexo o executa. */
+static int park_for_pass(vk_device *d, const vk_surface *s, VkExtent2D area, vk2_parked *out)
+{
+    if (!d->park.n || s->desc.Width != area.width || s->desc.Height != area.height ||
+        !vk2_park_take(&d->park, s->img, s->layer, s->level, out))
+        return 0;
+    d->tm.park_load++;
+    static int told;
+    if (!told++) RE5_INFO("vk2", "Clear guardado em uso: dobrado no loadOp do passe %ux%u", area.width, area.height);
+    return 1;
+}
+
 static void begin_rendering_with_layouts(vk_device *d, const VkImageLayout rt_layouts[4], VkImageLayout ds_layout)
 {
     pass_sync(d);
     if (d->rendering) return;
+    if (d->late.n && eager_barrier(d)) eager_barriers(d, vk2_cmd_nf(d));
     int gen = vk2_layout_general();
     vk2_pass pass;
     memset(&pass, 0, sizeof pass);
@@ -309,9 +480,39 @@ static void begin_rendering_with_layouts(vk_device *d, const VkImageLayout rt_la
     int clr_z   = d->pending_clear.on && (d->pending_clear.flags & D3DCLEAR_ZBUFFER);
     int clr_st  = d->pending_clear.on && (d->pending_clear.flags & D3DCLEAR_STENCIL);
 
+    /* Clears guardados dos alvos deste passe. O Clear pendente é mais novo: vence nos aspectos que ele limpa. */
+    float col_v[4][4];
+    int col_clr[4];
+    float ds_z = d->pending_clear.z;
+    uint32_t ds_st = d->pending_clear.stencil;
+    {
+        VkExtent2D full = {0xFFFFFFFFu, 0xFFFFFFFFu};
+        for (int i = 0; i < 5; i++) {
+            const vk_surface *s = i < 4 ? d->rt[i] : d->ds;
+            if (!s) continue;
+            if (s->desc.Width < full.width) full.width = s->desc.Width;
+            if (s->desc.Height < full.height) full.height = s->desc.Height;
+        }
+        vk2_parked p;
+        for (int i = 0; i < 4; i++) {
+            col_clr[i] = clr_col;
+            memcpy(col_v[i], d->pending_clear.color[0], sizeof col_v[i]);
+            if (d->rt[i] && park_for_pass(d, d->rt[i], full, &p) && !clr_col) {
+                col_clr[i] = 1;
+                memcpy(col_v[i], p.color, sizeof col_v[i]);
+            }
+        }
+        if (d->ds && !d->drop_ds && park_for_pass(d, d->ds, full, &p)) {
+            if (!clr_z && (p.asp & VK2_PARK_DEPTH)) clr_z = 1, ds_z = p.z;
+            if (!clr_st && (p.asp & VK2_PARK_STENCIL)) clr_st = 1, ds_st = p.stencil;
+        }
+    }
+
     ti.is_split = d->pass_was_split ? 1u : 0u;
     d->pass_was_split = 0;
 
+    vk_surface *const ds = d->drop_ds ? NULL : d->ds;   /* RE5VK2_DS_DROP: d->ds continua sendo a do jogo */
+    d->pass_nods = !ds && ds_drop_on(d);
     for (uint32_t i = 0; i < 4; i++) {
         vk_surface *s = d->rt[i];
         d->render_rt_layouts[i] = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -321,10 +522,9 @@ static void begin_rendering_with_layouts(vk_device *d, const VkImageLayout rt_la
         ti.color_subs[i] = &s->img->tbdr_subs[ti.color_sub[i]];
         ti.color_is_backbuffer[i] = (s == d->backbuffer) ? 1u : 0u;
         ti.color_is_texture[i] = (s->container != NULL || (s->img && (s->img->view != VK_NULL_HANDLE))) ? 1u : 0u;
-        if (clr_col) ti.color_cleared |= (uint8_t)(1u << i);
+        if (col_clr[i]) ti.color_cleared |= (uint8_t)(1u << i);
         else ti.color_loaded |= (uint8_t)(1u << i);
     }
-    vk_surface *ds = d->ds;
     d->render_ds_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (ds) {
         ti.ds_img = ds->img->id;
@@ -358,19 +558,22 @@ static void begin_rendering_with_layouts(vk_device *d, const VkImageLayout rt_la
         VkImageLayout l = gen ? VK_IMAGE_LAYOUT_GENERAL : rt_layouts[i];
         if (merge < 0) {   /* juntando a um pendente, o alvo já está no layout e marcado como escrito */
             pq_hook(d, s->img, s->level, 1, s->layer, 1, l);
-            vk2_img_transition(d, cb, s->img, s->level, 1, s->layer, 1, l, 0);
+            vk2_img_transition(d, cb, s->img, s->level, 1, s->layer, 1, l,
+                               l == VK_IMAGE_LAYOUT_GENERAL ? general_stages(s->img, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                                                                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT) : 0);
             vk2_img_mark_written(s->img, s->level, 1, s->layer, 1);
         }
         d->render_rt_layouts[i] = l;
         vk2_att *a = &pass.color[i];
         a->format = s->img->vkf;
         a->layout = l;
-        a->load = clr_col ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        a->load = col_clr[i] ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                  : i == 0 && d->full_cover ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
         a->store = (to.color_store_dont_care & (1u << i)) ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
         a->stencil_load = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         a->stencil_store = VK_ATTACHMENT_STORE_OP_DONT_CARE;
         memset(&clears[nviews], 0, sizeof clears[nviews]);
-        if (clr_col) memcpy(clears[nviews].color.float32, d->pending_clear.color[0], 16);
+        if (col_clr[i]) memcpy(clears[nviews].color.float32, col_v[i], 16);
         views[nviews++] = vk2_image_rt_view(d, s->img, s->layer, s->level);
         if (s->desc.Width < area.width) area.width = s->desc.Width;
         if (s->desc.Height < area.height) area.height = s->desc.Height;
@@ -397,8 +600,8 @@ static void begin_rendering_with_layouts(vk_device *d, const VkImageLayout rt_la
         pass.ds.stencil_store = (!st || to.stencil_store_dont_care) ? VK_ATTACHMENT_STORE_OP_DONT_CARE
                                                                     : VK_ATTACHMENT_STORE_OP_STORE;
         memset(&clears[nviews], 0, sizeof clears[nviews]);
-        clears[nviews].depthStencil.depth = d->pending_clear.z;
-        clears[nviews].depthStencil.stencil = d->pending_clear.stencil;
+        clears[nviews].depthStencil.depth = ds_z;
+        clears[nviews].depthStencil.stencil = ds_st;
         views[nviews++] = vk2_image_rt_view(d, ds->img, ds->layer, ds->level);
         if (ds->desc.Width < area.width) area.width = ds->desc.Width;
         if (ds->desc.Height < area.height) area.height = ds->desc.Height;
@@ -449,6 +652,10 @@ static void begin_rendering_with_layouts(vk_device *d, const VkImageLayout rt_la
         vk2_occ_pass_begin(d, cb);
     }
     d->tm.passes++;
+    if (d->drop_ds && !d->tm.ds_drop++) {
+        static int told;
+        if (!told++) RE5_INFO("vk2", "passe sem a profundidade em uso: alvo %ux%u, profundidade %ux%u", area.width, area.height, d->ds->desc.Width, d->ds->desc.Height);
+    }
     PTRACE(d, "abre rt0 %p nivel %u (%ux%u) rt1 %p ds %p", d->rt[0] ? (void *)d->rt[0]->img : NULL,
            d->rt[0] ? d->rt[0]->level : 0u, area.width, area.height,
            d->rt[1] ? (void *)d->rt[1]->img : NULL, d->ds ? (void *)d->ds->img : NULL);
@@ -464,6 +671,8 @@ static void begin_rendering_with_layouts(vk_device *d, const VkImageLayout rt_la
             uint32_t m = 0;
             for (int i = 1; i < 4; i++) m |= (d->rt[i] ? 1u : 0u) << i;
             if (m != d->last_pass_mrt) d->tm.reopen_mrt++;
+        } else if (rt0 && rt0 == d->last_pass_rt0 && sub0 == d->last_pass_sub0) {
+            d->tm.reopen_ds++;
         }
     }
     d->pass_draws = 0;
@@ -677,9 +886,13 @@ static void rt_dump(vk_device *d, vk_surface *s)
 
 void vk2_end_rendering_why(vk_device *d, const char *why)
 {
-    if (!d->rendering && d->pending_clear.on) begin_rendering(d);   /* um Clear sem draw: aplica */
+    if (!d->rendering && d->pending_clear.on) {   /* um Clear sem draw: guarda para o próximo passe do alvo, ou aplica */
+        if (vk2_park_on(d)) park_pending(d);
+        else begin_rendering(d);
+    }
     if (!d->rendering) { d->split_why = NULL; return; }
     PTRACE(d, "fecha (%u draws) por %s", d->pass_draws, d->split_why ? d->split_why : why);
+    if (frame_map_on(d)) frame_map(d, d->pass_rt[0], d->pass_ds && !d->pass_nods, d->pass_draws, d->split_why ? d->split_why : why);
     pass_why_count(d, why);
     if (d->pq_on) {
         pq_close(d);
@@ -880,6 +1093,7 @@ static HRESULT STDMETHODCALLTYPE v_Clear(IDirect3DDevice9 *self, DWORD count, co
     pass_sync(d);   /* troca de alvo adiada: o Clear é do conjunto atual */
     float c[4] = {(float)((color >> 16) & 0xFF) / 255.0f, (float)((color >> 8) & 0xFF) / 255.0f,
                   (float)(color & 0xFF) / 255.0f, (float)(color >> 24) / 255.0f};
+    if (d->rendering && d->pass_nods && (flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL))) ds_split(d, "divisao:clear_profundidade");
     VkExtent2D full = target_size(d);
     /* área: viewport, com o scissor se ligado, e os retângulos */
     VkRect2D base = {{(int32_t)d->vp.X, (int32_t)d->vp.Y}, {d->vp.Width, d->vp.Height}};
@@ -900,7 +1114,10 @@ static HRESULT STDMETHODCALLTYPE v_Clear(IDirect3DDevice9 *self, DWORD count, co
     /* todos os anexos do tamanho do alvo (senão o loadOp limparia além do viewport) */
     for (int i = 0; i < 4 && whole; i++)
         if (d->rt[i] && (d->rt[i]->desc.Width != full.width || d->rt[i]->desc.Height != full.height)) whole = 0;
-    if (whole && d->ds && (d->ds->desc.Width != full.width || d->ds->desc.Height != full.height)) whole = 0;
+    if (whole && d->ds && (d->ds->desc.Width != full.width || d->ds->desc.Height != full.height)) {
+        /* só a cor, com uma profundidade maior presa: o passe tem a área do alvo e o loadOp limpa só ele */
+        whole = !(flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL)) && ds_drop_on(d) && d->ds->desc.Width >= full.width && d->ds->desc.Height >= full.height;
+    }
 #if defined(__ANDROID__)
     /* Clear(TARGET) seguido de Clear(ZBUFFER) antes do draw: junta os dois no mesmo loadOp CLEAR
      * (sem isso o segundo abria o passe e virava vkCmdClearAttachments). O Clear mais novo vence
@@ -1459,7 +1676,11 @@ static VkFormat vertex_format_dev_locked(vk_device *d, BYTE type, int *intk)
     vkGetPhysicalDeviceFormatProperties(d->phys, vf, &fp);
     RE5_INFO("vk2", "D3DDECLTYPE %u -> formato Vulkan %d: %s", (unsigned)type, (int)vf,
              (fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) ? "suportado" : "SEM suporte");
-    if (fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) {
+    /* RE5VK2_VTX_INT=1 (DIAGNÓSTICO): índice de osso e afins sempre pelo caminho inteiro, mesmo que a GPU aceite *SCALED
+     * (o driver da Qualcomm no Adreno 740 não aceita): separa o formato de vértice do resto num boneco em T-pose. */
+    const char *vi = getenv("RE5VK2_VTX_INT");
+    const int scaled = type == D3DDECLTYPE_UBYTE4 || type == D3DDECLTYPE_SHORT2 || type == D3DDECLTYPE_SHORT4 || type == D3DDECLTYPE_UDEC3;
+    if ((fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) && !(scaled && vi && *vi == '1')) {
         if (type < 32) {
             dev_cache[type].fmt = vf;
             dev_cache[type].intk = 0;
@@ -2206,10 +2427,58 @@ static int conflict_subs(vk_device *d, vk_image *im, int apply)
     for (uint32_t k = 0; k < n; k++) {
         pq_hook(d, im, idx[k] % im->levels, 1, idx[k] / im->levels, 1, VK_IMAGE_LAYOUT_GENERAL);
         vk2_img_transition(d, vk2_cmd_nf(d), im, idx[k] % im->levels, 1, idx[k] / im->levels, 1,
-                             VK_IMAGE_LAYOUT_GENERAL,
-                             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                             VK_IMAGE_LAYOUT_GENERAL, general_stages(im, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT));
     }
     return n != 0;
+}
+
+/* Quem desenha nos alvos pequenos (até 256 de lado): resumo a cada 600 quadros, por shader e tamanho. É barato (um teste de
+ * tamanho por draw) e fica ligado: foi por adivinhar esses alvos que o t6 converteu os passes errados. RE5VK2_SMALL_LOG=0 desliga. */
+static void small_note(const vk_device *d)
+{
+    typedef struct { uint32_t ps, vs, psn, passes, draws; uint16_t w, h, tw, th; uint8_t blend, depth, cube, fmt; } ent;
+    static ent t[96];
+    static uint32_t n, lost;
+    static uint64_t from;
+    static int on = -1, laps;
+    const vk_surface *rt = d->rt[0];
+    if (!rt || rt->desc.Width > 256u || rt->desc.Height > 256u || !d->ps || !d->vs) return;
+    if (on < 0) { const char *e = getenv("RE5VK2_SMALL_LOG"); on = !(e && *e == '0'); from = d->presents; }
+    if (!on) return;
+    if (d->presents - from >= 600u) {
+        const uint64_t f = d->presents - from;
+        uint32_t tot = 0;
+        for (uint32_t i = 0; i < n; i++) tot += t[i].passes;
+        if (tot >= f && laps++ < 60) {
+            RE5_INFO("vk2", "alvos pequenos: %.1f passes por quadro (%u de fora)", (double)tot / (double)f, lost);
+            for (int k = 0; k < 14; k++) {
+                uint32_t b = 0;
+                for (uint32_t i = 1; i < n; i++) if (t[i].passes > t[b].passes) b = i;
+                const ent *x = &t[b];
+                if (!n || (uint64_t)x->passes * 10u < f) break;   /* menos de 1 a cada 10 quadros */
+                RE5_INFO("vk2", "  %ux%u PS %08X(%u) VS %08X: %.1f passes %.1f draws | mistura %u prof %u fmt %u origem %ux%u%s", x->w, x->h, x->ps,
+                         x->psn, x->vs, (double)x->passes / (double)f, (double)x->draws / (double)f, x->blend, x->depth, x->fmt, x->tw, x->th,
+                         x->cube ? " cubo" : "");
+                t[b].passes = 0;
+            }
+        }
+        memset(t, 0, sizeof t);
+        n = lost = 0;
+        from = d->presents;
+    }
+    const vk_texture *tx = (const vk_texture *)d->tex[0];
+    const ent k = {.ps = d->ps->hash, .vs = d->vs->hash, .psn = d->ps->ndw, .w = (uint16_t)rt->desc.Width, .h = (uint16_t)rt->desc.Height,
+                   .tw = (uint16_t)(tx ? tx->img.w : 0), .th = (uint16_t)(tx ? tx->img.h : 0), .blend = RS(d, D3DRS_ALPHABLENDENABLE) != 0,
+                   .depth = d->ds && RS(d, D3DRS_ZENABLE), .cube = rt->img->layers == 6, .fmt = (uint8_t)rt->img->vkf};
+    uint32_t i = 0;
+    while (i < n && !(t[i].ps == k.ps && t[i].vs == k.vs && t[i].w == k.w && t[i].h == k.h && t[i].tw == k.tw && t[i].blend == k.blend &&
+                      t[i].depth == k.depth && t[i].cube == k.cube && t[i].fmt == k.fmt)) i++;
+    if (i == n) {
+        if (n == 96u) { lost++; return; }
+        t[n++] = k;
+    }
+    t[i].draws++;
+    if (d->pass_draws == 1u) t[i].passes++;
 }
 
 static void prepare(vk_device *d, D3DPRIMITIVETYPE pt)
@@ -2233,7 +2502,8 @@ static void prepare(vk_device *d, D3DPRIMITIVETYPE pt)
     const vk2_shader *vsi, *psi;
     VkPipeline pipe;
     uint32_t tc = 100u + (uint32_t)topology(pt);
-    if (d->last_pipe && d->last_gen == d->pipe_gen && d->last_topo == tc) {
+    const int drop = ds_drop_draw(d);   /* entra na chave: o pipeline tem de casar com os anexos do passe */
+    if (d->last_pipe && d->last_gen == d->pipe_gen && d->last_topo == tc && d->last_drop == drop) {
         pipe = d->last_pipe;
         vsi = d->last_vsi;
         psi = d->last_psi;
@@ -2304,6 +2574,10 @@ static void prepare(vk_device *d, D3DPRIMITIVETYPE pt)
         }
         k.depth = d->ds ? d->ds->img->vkf : VK_FORMAT_UNDEFINED;
         k.stencil = d->ds ? d->ds->img->fmt->stencil : 0;
+        if (drop) {   /* teste e escrita já estão desligados: igual a desenhar sem profundidade presa */
+            k.depth = VK_FORMAT_UNDEFINED;
+            k.stencil = k.c_bias = 0;
+        }
         uint64_t kh = key_hash(&k);
         pipe = pipe_get(&k, kh);
         if (!pipe) {
@@ -2313,6 +2587,7 @@ static void prepare(vk_device *d, D3DPRIMITIVETYPE pt)
         d->last_pipe = pipe;
         d->last_gen = d->pipe_gen;
         d->last_topo = tc;
+        d->last_drop = drop;
         d->last_vsi = vsi;
         d->last_psi = psi;
         d->last_psv = psv;
@@ -2347,6 +2622,7 @@ static void prepare(vk_device *d, D3DPRIMITIVETYPE pt)
         samp_dep[nsamp] = dep;
         samp_slot[nsamp] = 16 + s;
         samp_is_vs[nsamp] = 1;
+        im->vs_read = 1;
         samp_conflict[nsamp] = conf;
         samp_layout[nsamp] = (gen || conf) ? VK_IMAGE_LAYOUT_GENERAL
                                            : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -2463,7 +2739,7 @@ static void prepare(vk_device *d, D3DPRIMITIVETYPE pt)
         int need_split = 0;
         for (int i = 0; i < 4 && !need_split; i++)
             if (d->rt[i] && d->render_rt_layouts[i] != want_rt_l[i]) need_split = 1, d->split_why = "divisao:layout_rt";
-        if (!need_split && d->ds && d->render_ds_layout != want_ds_l) need_split = 1, d->split_why = "divisao:layout_ds";
+        if (!need_split && d->ds && !drop && d->render_ds_layout != want_ds_l) need_split = 1, d->split_why = "divisao:layout_ds";
         for (uint32_t j = 0; j < nsamp && !need_split; j++) {
             vk_image *im = samp_im[j];
             if (samp_conflict[j]) {
@@ -2474,6 +2750,15 @@ static void prepare(vk_device *d, D3DPRIMITIVETYPE pt)
                 need_split = 1, d->split_why = img_any_dirty(im) ? "divisao:textura_recem_desenhada" : "divisao:transicao_textura";
         }
         if (need_split) {
+            if (eager_barrier(d)) {   /* da próxima vez, a barreira sai antes de o passe abrir */
+                uint64_t rt, dsid;
+                uint32_t sub;
+                late_key(d, &rt, &sub, &dsid);
+                for (uint32_t j = 0; j < nsamp; j++)
+                    if (!samp_conflict[j] && samp_im[j]->attach &&
+                        vk2_img_needs_barrier(samp_im[j], 0, samp_im[j]->levels, 0, samp_im[j]->layers, samp_layout[j]))
+                        vk2_late_learn(&d->late, rt, sub, dsid, samp_im[j]);
+            }
             d->pass_was_split = 1;
             vk2_end_rendering(d);
         }
@@ -2543,8 +2828,14 @@ static void prepare(vk_device *d, D3DPRIMITIVETYPE pt)
             if (k == d->prep_nreads) d->prep_reads[d->prep_nreads++] = samp_im[j];
         }
     }
+    d->drop_ds = drop;
     begin_rendering_with_layouts(d, want_rt_l, want_ds_l);
+    d->drop_ds = 0;
+    d->full_cover = 0;   /* vale só para o passe que este draw abre */
     d->pass_draws++;
+    d->map_ps = d->ps->hash;   /* o Pixel Shader atual já pode ser outro quando o passe fechar */
+    d->map_vs = d->vs->hash;
+    small_note(d);
     if (d->pq_on)   /* acumula as leituras do passe aberto (vão para o pendente ao fechar) */
         for (uint8_t j = 0; j < d->prep_nreads && d->pass_ent.nrd < 32; j++) {
             uint8_t k = 0;
@@ -2561,8 +2852,7 @@ static void prepare(vk_device *d, D3DPRIMITIVETYPE pt)
          * RE5VK2_REBIND_VB=0 desliga, =1 liga em qualquer GPU. */
         static int rb = -1;
         if (rb < 0) {
-            const char *e = getenv("RE5VK2_REBIND_VB");
-            rb = e && (*e == '0' || *e == '1') ? *e == '1' : d->props.vendorID == 0x13B5u;
+            rb = vk2_profile_get()->rebind_vb;   /* RE5VK2_REBIND_VB e fornecedor: vk2_profile.c */
             RE5_INFO("vk2", "religar vertex buffers a cada pipeline (bug da Mali r38): %s (RE5VK2_REBIND_VB=0|1)", rb ? "sim" : "não");
         }
         if (rb) d->vb_valid = 0;
@@ -2736,11 +3026,226 @@ static int skip_rel_draw(const vk_device *d)
     return 0;
 }
 
+/* Um nível de mip gerado pelo jogo (quad de tela cheia com um dos dois shaders conhecidos)? Faz por compute e devolve 1.
+ * Qualquer estado fora do esperado: 0, e o draw segue pelo caminho normal. */
+/* Um desenho com shader conhecido que ficou no passe: diz o motivo uma vez, para o log explicar por que o FPS não mudou. */
+static int mipgen_no(int mode, int bit, const char *why)
+{
+    static uint32_t told[4];
+    if (!(told[mode] >> bit & 1u)) {
+        told[mode] |= 1u << bit;
+        RE5_INFO("vk2", "compute recusado (modo %d): %s", mode, why);
+    }
+    return 0;
+}
+
+/* Vértices do quad (stream 0): POSITION float3 e TEXCOORD0 float2 em out[nv][4], ou no cubo float2 e float3 em out[nv][5].
+ * NULL, ou o motivo de não dar para ler. */
+static const char *quad_vertices(const vk_device *d, const vk_buffer *ib, INT base, UINT start, int nv, int cube, float *out)
+{
+    int pos = -1, uv = -1;
+    for (uint32_t i = 0; d->decl && i < d->decl->n; i++) {
+        const D3DVERTEXELEMENT9 *e = &d->decl->el[i];
+        if (e->Stream || e->UsageIndex) continue;
+        if (e->Usage == D3DDECLUSAGE_POSITION && e->Type == (cube ? D3DDECLTYPE_FLOAT2 : D3DDECLTYPE_FLOAT3)) pos = e->Offset;
+        if (e->Usage == D3DDECLUSAGE_TEXCOORD && e->Type == (cube ? D3DDECLTYPE_FLOAT3 : D3DDECLTYPE_FLOAT2)) uv = e->Offset;
+    }
+    const uint32_t uvb = cube ? 12u : 8u;
+    const vk_buffer *vb = d->streams[0].vb;
+    const uint32_t st = d->streams[0].stride;
+    if (pos < 0 || uv < 0 || !vb || !vb->mem.map || st < (uint32_t)pos + 8u || st < (uint32_t)uv + uvb) return "formato dos vértices";
+    for (int i = 0; i < nv; i++, out += cube ? 5 : 4) {
+        int64_t ix = (int64_t)start + i;
+        if (ib) {
+            const uint32_t sz = ib->format == D3DFMT_INDEX32 ? 4u : 2u;
+            uint32_t q = 0;
+            if (!ib->mem.map || ((uint64_t)ix + 1u) * sz > ib->size) return "índices";
+            memcpy(&q, ib->mem.map + (uint64_t)ix * sz, sz);
+            ix = (int64_t)q + base;
+        }
+        const int64_t off = (int64_t)d->streams[0].off + ix * st;
+        if (off < 0 || (uint64_t)off + st > vb->size) return "vértices fora do buffer";
+        memcpy(out, vb->mem.map + off + pos, 8);
+        memcpy(out + 2, vb->mem.map + off + uv, uvb);
+    }
+    return NULL;
+}
+
+/* ib != NULL: índices (DrawIndexedPrimitive), a partir de start, somados a base. */
+static int draw_as_mipgen(vk_device *d, D3DPRIMITIVETYPE pt, const vk_buffer *ib, INT base, UINT start, UINT n)
+{
+    int mode;
+    if (!d->ps || !d->vs || n != 2) return 0;
+    if (d->ps->hash == 0xAF2736C2u && d->ps->ndw == 79) mode = VK2_MIP_COPY;
+    else if (d->ps->hash == 0x8AA4F37Au && d->ps->ndw == 151) mode = VK2_MIP_NORMAL;
+    else if (d->ps->hash == 0x5E74CCE2u && d->ps->ndw == 120) mode = VK2_CUBE_MIX;
+    else if (d->ps->hash == 0x90E88E7Au && d->ps->ndw == 228) mode = VK2_CUBE_BLUR;
+    else return 0;
+    const int by_compute = vk2_mipgen_on(d);
+    if (!by_compute && !vk2_profile_get()->mip_dontcare) return 0;
+    const int cube = mode >= VK2_CUBE_MIX, two = mode == VK2_CUBE_MIX;
+    if (d->vs->hash != (cube ? 0xD6BA8F6Du : 0xA3904E47u)) return mipgen_no(mode, 0, "outro vertex shader");
+    if (d->occ.nactive) return mipgen_no(mode, 1, "dentro de consulta de oclusão");   /* os pixels contam */
+    const int nv = pt == D3DPT_TRIANGLESTRIP || pt == D3DPT_TRIANGLEFAN ? 4 : pt == D3DPT_TRIANGLELIST ? 6 : 0;
+    vk_surface *rt = d->rt[0];
+    if (!nv || !rt || d->rt[1] || d->rt[2] || d->rt[3]) return mipgen_no(mode, 2, "primitiva ou alvos");
+    if (by_compute && !rt->img->stor_views) return mipgen_no(mode, 3, "alvo sem vista gravável (formato, tamanho ou um nível só)");
+    const uint32_t w = rt->desc.Width, h = rt->desc.Height;
+    const vk2_mip_state ms = {.depth = d->ds && (RS(d, D3DRS_ZENABLE) || RS(d, D3DRS_STENCILENABLE)), .blend = RS(d, D3DRS_ALPHABLENDENABLE) != 0,
+                              .alpha_func = RS(d, D3DRS_ALPHATESTENABLE) ? RS(d, D3DRS_ALPHAFUNC) : 0, .scissor = RS(d, D3DRS_SCISSORTESTENABLE) != 0,
+                              .clip = RS(d, D3DRS_CLIPPLANEENABLE) != 0, .srgb = RS(d, D3DRS_SRGBWRITEENABLE) != 0, .cull = RS(d, D3DRS_CULLMODE),
+                              .write = RS(d, D3DRS_COLORWRITEENABLE) & 0xF, .sc = {d->scissor.left, d->scissor.top, d->scissor.right, d->scissor.bottom}};
+    if (!vk2_mip_state_ok(&ms, w, h)) {
+        static uint32_t told;
+        if (!(told >> mode & 1u)) {
+            told |= 1u << mode;
+            RE5_INFO("vk2", "compute recusado (modo %d), alvo %ux%u: profundidade %d mistura %d alfa %u clip %d srgb %d faces %u escrita %u recorte %d (%d,%d)-(%d,%d)",
+                     mode, w, h, ms.depth, ms.blend, ms.alpha_func, ms.clip, ms.srgb, ms.cull, ms.write, ms.scissor, ms.sc[0], ms.sc[1], ms.sc[2], ms.sc[3]);
+        }
+        return 0;
+    }
+    if (d->vp.X || d->vp.Y || d->vp.Width != w || d->vp.Height != h) return mipgen_no(mode, 5, "viewport menor que o alvo");
+    const float lod = d->psf[mode == VK2_CUBE_BLUR ? 3 : 0][0];
+    if (!(lod >= 0.0f && lod < 16.0f) || lod != floorf(lod)) return mipgen_no(mode, 6, "LOD fracionário");
+    vk_image *src[2] = {NULL, NULL};
+    VkSampler smp[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    for (int k = 0; k <= two; k++) {
+        vk_texture *tx = (vk_texture *)d->tex[k];
+        if (!tx || tx->o.kind != (cube ? VKO_CUBE : VKO_TEXTURE) || tx->img.layers != (cube ? 6u : 1u) || tx->img.fmt->depth || !tx->img.view ||
+            d->ss[k][D3DSAMP_SRGBTEXTURE])
+            return mipgen_no(mode, 7, "textura de origem");
+        const uint32_t lv = (uint32_t)lod < tx->img.levels ? (uint32_t)lod : tx->img.levels - 1u;
+        if (&tx->img == rt->img && lv == rt->level) return mipgen_no(mode, 8, "lê e grava o mesmo nível");
+        src[k] = &tx->img;
+        smp[k] = sampler_cached(d, k, 0, tx->img.levels > 1, !format_linear(d, tx->img.vkf));
+    }
+    float v2[6][4], v3[6][5];
+    const char *bad = quad_vertices(d, ib, base, start, nv, cube, cube ? v3[0] : v2[0]);
+    if (bad) return mipgen_no(mode, 9, bad);
+    vk2_mip_push p = {.size = {(int32_t)w, (int32_t)h}, .lod = lod, .scale = d->psf[1][0], .mode = mode};
+    vk2_cube_push q = {.size = {(int32_t)w, (int32_t)h}, .lod = lod, .mode = mode};
+    if (two) q.weight = d->psf[1][0];
+    else {
+        memcpy(q.axis, d->psf[0], 12);
+        q.step = d->psf[1][0];
+        q.power = d->psf[2][0];
+    }
+    if (!(cube ? vk2_cube_quad((const float (*)[5])v3, nv, w, h, &q) : vk2_mip_quad((const float (*)[4])v2, nv, w, h, p.uv)))
+        return mipgen_no(mode, 12, "o quad não cobre o alvo inteiro");
+    if (!by_compute) {   /* RE5VK2_MIP_DONTCARE: fica no desenho do jogo, mas o passe não carrega o que vai ser todo regravado */
+        d->full_cover = 1;
+        static uint32_t said;
+        if (!(said & 1u << mode)) {
+            said |= 1u << mode;
+            RE5_INFO("vk2", "passe sem carregar o alvo em uso (modo %d), %ux%u", mode, w, h);
+        }
+        return 0;
+    }
+    pass_sync(d);
+    if (d->pending_clear.on) {
+        if (d->pending_clear.flags & ~(DWORD)D3DCLEAR_TARGET) return mipgen_no(mode, 13, "Clear de profundidade pendente");
+        d->pending_clear.on = 0;   /* o nível inteiro é regravado agora */
+    }
+    vk2_end_rendering(d);
+    d->tm.park_dead += (uint32_t)vk2_park_take(&d->park, rt->img, rt->layer, rt->level, NULL);   /* regravado inteiro agora */
+    if (!vk2_mipgen_run(d, src, smp, rt->img, rt->layer, rt->level, lod, cube, cube ? (const void *)&q : (const void *)&p, p.size))
+        return mipgen_no(mode, 14, "muitos no mesmo envio");
+    if (frame_map_on(d)) d->map_ps = d->ps->hash, d->map_vs = d->vs->hash, frame_map(d, rt, 0, 1, "compute");
+    static uint32_t told;
+    if (!(told & 1u << mode)) {
+        static const char *const nm[4] = {"cópia", "relevo", "mistura de cubos", "borrão de cubo"};
+        told |= 1u << mode;
+        RE5_INFO("vk2", "compute em uso: %s, %ux%u nível %u face %u", nm[mode], w, h, rt->level, rt->layer);
+    }
+    return 1;
+}
+
+static int quad_no(int id, int bit, const char *why)
+{
+    static uint32_t told[VK2_QUAD_IDS];
+    if (!(told[id] >> bit & 1u)) {
+        told[id] |= 1u << bit;
+        RE5_INFO("vk2", "quad por compute recusado (%s, PS %08X): %s", vk2_quad_ids[id].name, vk2_quad_ids[id].ps, why);
+    }
+    return 0;
+}
+
+/* Um dos outros quads conhecidos do jogo (vk2_quad.h)? Mesmo contrato do draw_as_mipgen. */
+static int draw_as_quad(vk_device *d, D3DPRIMITIVETYPE pt, const vk_buffer *ib, INT base, UINT start, UINT n)
+{
+    if (n != 2 || !d->ps || !d->vs || !vk2_quad_on(d)) return 0;
+    const int id = vk2_quad_find(d->ps->hash, d->ps->ndw);
+    if (id < 0) return 0;
+    const int mode = vk2_quad_ids[id].mode;
+    vk_surface *rt = d->rt[0];
+    if (mode == VK2_QUAD_COPY && rt && !rt->img->stor_views) return 0;   /* cópia de tela cheia: é passe mesmo, sem aviso */
+    if (d->vs->hash != vk2_quad_ids[id].vs) return quad_no(id, 0, "outro vertex shader");
+    if (d->occ.nactive) return quad_no(id, 1, "dentro de consulta de oclusão");
+    const int nv = pt == D3DPT_TRIANGLESTRIP || pt == D3DPT_TRIANGLEFAN ? 4 : pt == D3DPT_TRIANGLELIST ? 6 : 0;
+    if (!nv || !rt || d->rt[1] || d->rt[2] || d->rt[3]) return quad_no(id, 2, "primitiva ou alvos");
+    if (!rt->img->stor_views) return quad_no(id, 3, "alvo sem vista gravável (formato ou tamanho)");
+    const uint32_t w = rt->desc.Width, h = rt->desc.Height;
+    const vk2_mip_state ms = {.depth = d->ds && (RS(d, D3DRS_ZENABLE) || RS(d, D3DRS_STENCILENABLE)), .blend = RS(d, D3DRS_ALPHABLENDENABLE) != 0,
+                              .alpha_func = RS(d, D3DRS_ALPHATESTENABLE) ? RS(d, D3DRS_ALPHAFUNC) : 0, .scissor = RS(d, D3DRS_SCISSORTESTENABLE) != 0,
+                              .clip = RS(d, D3DRS_CLIPPLANEENABLE) != 0, .srgb = RS(d, D3DRS_SRGBWRITEENABLE) != 0, .cull = RS(d, D3DRS_CULLMODE),
+                              .write = RS(d, D3DRS_COLORWRITEENABLE) & 0xF, .sc = {d->scissor.left, d->scissor.top, d->scissor.right, d->scissor.bottom}};
+    if (!vk2_mip_state_ok(&ms, w, h)) {
+        char why[160];
+        snprintf(why, sizeof why, "estado: profundidade %d mistura %d alfa %u clip %d srgb %d faces %u escrita %u recorte %d", ms.depth, ms.blend,
+                 ms.alpha_func, ms.clip, ms.srgb, ms.cull, ms.write, ms.scissor);
+        return quad_no(id, 4, why);
+    }
+    if (d->vp.X || d->vp.Y || d->vp.Width != w || d->vp.Height != h) return quad_no(id, 5, "viewport menor que o alvo");
+    vk_texture *tx = (vk_texture *)d->tex[0];
+    if (!tx || tx->o.kind != VKO_TEXTURE || tx->img.layers != 1u || tx->img.levels != 1u || tx->img.fmt->depth || !tx->img.view ||
+        &tx->img == rt->img || d->ss[0][D3DSAMP_SRGBTEXTURE])
+        return quad_no(id, 6, "textura de origem");
+    float v[6][4];
+    const char *bad = quad_vertices(d, ib, base, start, nv, 0, v[0]);
+    if (bad) return quad_no(id, 7, bad);
+    vk2_quad_push p;
+    memset(&p, 0, sizeof p);
+    if (!vk2_quad_taps(mode, (const float (*)[4])v, nv, w, h, (const float (*)[4])d->vsf, (const float (*)[4])d->psf, &p))
+        return quad_no(id, 8, "o quad não cobre o alvo inteiro");
+    const int nolin = !format_linear(d, tx->img.vkf);
+    p.lod = vk2_quad_lod(p.t[0], tx->img.w, tx->img.h, nolin || filter_of(d->ss[0][D3DSAMP_MINFILTER]) == filter_of(d->ss[0][D3DSAMP_MAGFILTER]));
+    if (p.lod < 0.0f) return quad_no(id, 9, "filtros diferentes na escala 1:1");
+    const int point = nolin || filter_of(d->ss[0][p.lod > 0.0f ? D3DSAMP_MINFILTER : D3DSAMP_MAGFILTER]) == VK_FILTER_NEAREST;
+    if (point && !(vk2_quad_on(d) == 2 && (mode == VK2_QUAD_AVG16 || mode == VK2_QUAD_LOG4)) && vk2_quad_tie(&p, tx->img.w, tx->img.h))
+        return quad_no(id, 12, "filtro de ponto na divisa de dois texels");
+    pass_sync(d);
+    if (d->pending_clear.on) {
+        if (d->pending_clear.flags & ~(DWORD)D3DCLEAR_TARGET) return quad_no(id, 10, "Clear de profundidade pendente");
+        d->pending_clear.on = 0;   /* o alvo inteiro é regravado agora */
+    }
+    vk2_end_rendering(d);
+    d->tm.park_dead += (uint32_t)vk2_park_take(&d->park, rt->img, rt->layer, rt->level, NULL);
+    vk_image *const src[2] = {&tx->img, NULL};
+    const VkSampler smp[2] = {sampler_cached(d, 0, 0, 0, nolin), VK_NULL_HANDLE};
+    if (!vk2_mipgen_run(d, src, smp, rt->img, rt->layer, rt->level, 0.0f, 2, &p, p.size)) return quad_no(id, 11, "muitos no mesmo envio");
+    if (frame_map_on(d)) d->map_ps = d->ps->hash, d->map_vs = d->vs->hash, frame_map(d, rt, 0, 1, "compute");
+    static uint32_t told;
+    if (!(told & 1u << id)) {
+        told |= 1u << id;
+        RE5_INFO("vk2", "quad por compute em uso: %s (PS %08X), %ux%u -> %ux%u nível %u face %u", vk2_quad_ids[id].name, d->ps->hash, tx->img.w,
+                 tx->img.h, w, h, rt->level, rt->layer);
+    }
+    return 1;
+}
+
 static HRESULT STDMETHODCALLTYPE v_DrawPrimitive(IDirect3DDevice9 *self, D3DPRIMITIVETYPE t, UINT start, UINT n)
 {
     vk_device *d = (vk_device *)self;
     if (!n) return D3D_OK;
     vk2_lock(d);
+    if (draw_as_mipgen(d, t, NULL, 0, start, n)) {
+        vk2_unlock(d);
+        return D3D_OK;
+    }
+    if (draw_as_quad(d, t, NULL, 0, start, n)) {
+        vk2_unlock(d);
+        return D3D_OK;
+    }
     prepare(d, t);
     if (skip_rel_draw(d)) {
         vk2_unlock(d);
@@ -2817,6 +3322,14 @@ static HRESULT STDMETHODCALLTYPE v_DrawIndexedPrimitive(IDirect3DDevice9 *self, 
     if (!n) return D3D_OK;
     if (!d->ib) return D3DERR_INVALIDCALL;
     vk2_lock(d);
+    if (draw_as_mipgen(d, t, d->ib, base, start, n)) {
+        vk2_unlock(d);
+        return D3D_OK;
+    }
+    if (draw_as_quad(d, t, d->ib, base, start, n)) {
+        vk2_unlock(d);
+        return D3D_OK;
+    }
     prepare(d, t);
     if (skip_rel_draw(d)) {
         vk2_unlock(d);
@@ -2852,6 +3365,21 @@ static HRESULT STDMETHODCALLTYPE v_StretchRect(IDirect3DDevice9 *self, IDirect3D
     vk2_tbdr_mark_read(&d->tbdr, &s->img->tbdr_subs[(size_t)s->layer * s->img->levels + s->level], s_amask);
     RECT a = sr ? *sr : (RECT){0, 0, (LONG)s->desc.Width, (LONG)s->desc.Height};
     RECT b = dr ? *dr : (RECT){0, 0, (LONG)t->desc.Width, (LONG)t->desc.Height};
+    if (vk2_park_on(d) && s->img != t->img && !t->img->fmt->depth && b.left == 0 && b.top == 0 &&
+        b.right == (LONG)t->desc.Width && b.bottom == (LONG)t->desc.Height) {
+        /* o destino vai ser regravado inteiro: um Clear guardado nele não tem leitor */
+        d->tm.park_dead += (uint32_t)vk2_park_take(&d->park, t->img, t->layer, t->level, NULL);
+        const vk2_parked *p = vk2_park_find(&d->park, s->img, s->layer, s->level);
+        if (p && s->img->vkf == t->img->vkf && t->img->attach) {   /* cópia de alvo só limpo = o mesmo Clear no destino */
+            vk2_parked c = *p;
+            c.im = t->img;
+            c.layer = t->layer;
+            c.level = t->level;
+            vk2_park_clear(d, &c);
+            vk2_unlock(d);
+            return D3D_OK;
+        }
+    }
     VkCommandBuffer cb = vk2_cmd(d);
     int gen = vk2_layout_general();
     int same_sub = s->img == t->img && s->level == t->level && s->layer == t->layer;
@@ -2929,6 +3457,19 @@ void vk2_draw_vtable(struct IDirect3DDevice9Vtbl *vt)
     vt->StretchRect = v_StretchRect;
 }
 
+/* A variante do VS guardada no manifesto (entradas float x inteiras) ainda é a desta GPU com este driver? O manifesto
+ * sobrevive à troca de driver, e no mesmo Snapdragon um driver pode aceitar os formatos *SCALED e o outro não. */
+static int warm_variant_ok(vk_device *d, const vk2_dxso_variant *v, const vk2_shader *vsi, const vk_decl *decl)
+{
+    for (uint32_t r = 0; r < 16; r++) {
+        const D3DVERTEXELEMENT9 *e = (vsi->inputs >> r & 1) ? decl_elem_of(decl, vsi, r) : NULL;
+        int intk = 0;
+        if (e) vertex_format_dev(d, e->Type, &intk);
+        if (intk != ((v->in_uint >> r & 1) ? 1 : (v->in_sint >> r & 1) ? 2 : (v->in_udec3 >> r & 1) ? 3 : 0)) return 0;
+    }
+    return 1;
+}
+
 /* Pré-aquecimento (vk2_warm.c): cria o pipeline de uma chave gravada num arranque anterior, numa thread auxiliar, e o
  * deixa na tabela para o primeiro draw do jogo achar pronto. Não aborta: chave velha ou shader que não traduz é pulada. */
 void vk2_draw_warm_one(vk_device *d, const void *key, uint32_t keysz, const uint32_t *vs, uint32_t nvs,
@@ -2953,9 +3494,15 @@ void vk2_draw_warm_one(vk_device *d, const void *key, uint32_t keysz, const uint
     const vk2_shader *vsi, *psi;
     char err[256];
     if (vk2_shader_variant_try(d, vss, &k.vsv, &vsm, &vsi, err, sizeof err) == D3D_OK &&
-        vk2_shader_variant_try(d, pss, &k.psv, &psm, &psi, err, sizeof err) == D3D_OK)
-        pipe_put(d, &k, kh, pipeline_create(d, &k, vsm, vsi, psm, psi, &decl));
-    else
+        vk2_shader_variant_try(d, pss, &k.psv, &psm, &psi, err, sizeof err) == D3D_OK) {
+        if (warm_variant_ok(d, &k.vsv, vsi, &decl)) {
+            pipe_put(d, &k, kh, pipeline_create(d, &k, vsm, vsi, psm, psi, &decl));
+        } else {   /* antes o pipeline_create abortava o jogo aqui; o draw de verdade cria o pipeline com a variante certa */
+            static int said;
+            if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+                RE5_INFO("vk2", "pré-aquecimento: pipelines de outro driver (formato de vértice diferente) pulados");
+        }
+    } else
         RE5_WARN("vk2", "pré-aquecimento: shader %08x/%08x pulado (%s)", (unsigned)k.vs_hash, (unsigned)k.ps_hash, err);
     vk2_shader_raw_free(d, vss);   /* os pipelines criados continuam válidos sem os módulos */
     vk2_shader_raw_free(d, pss);

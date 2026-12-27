@@ -34,16 +34,13 @@ public final class GameFilesProvider extends DocumentsProvider {
             Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED, Document.COLUMN_FLAGS,
     };
 
-    private File base;
-
     @Override
     public boolean onCreate() {
         return true;
     }
 
     private File base() {
-        if (base == null) base = GameStorage.gameDir(getContext());
-        return base;
+        return GameStorage.gameDir(getContext());   // pode mudar com o app aberto
     }
 
     private File fileFor(String docId) throws FileNotFoundException {

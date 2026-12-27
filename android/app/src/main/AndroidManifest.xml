@@ -18,12 +18,18 @@
 
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x00401000" android:required="true" />
 
+    <!-- Porta de saves: confere quem pede (só o RecompLauncher). -->
+    <queries>
+        <package android:name="com.recomplauncher.app" />
+    </queries>
+
     <application
         android:label="Resident Evil 5"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:requestLegacyExternalStorage="true"
         android:allowBackup="false"
+        android:hasFragileUserData="true"
         android:appCategory="game"
         android:isGame="true"
         android:resizeableActivity="true"
@@ -37,6 +43,7 @@
 
         <activity
             android:name=".LauncherActivity"
+            android:launchMode="singleTop"
             android:exported="true"
             android:showWhenLocked="true"
             android:turnScreenOn="true"
@@ -56,7 +63,7 @@
             android:exported="true"
             android:showWhenLocked="true"
             android:turnScreenOn="true"
-            android:resizeableActivity="true"
+            android:resizeableActivity="false"
             android:process=":game"
             android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density|fontScale"
@@ -110,6 +117,14 @@
             <intent-filter>
                 <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
             </intent-filter>
+        </provider>
+
+        <!-- Saves na nuvem do RecompLauncher (docs/DEVELOPERS.md, "Save door"): só ele, conferido pela assinatura, e só esta pasta. -->
+        <provider
+            android:name="com.recomplauncher.savedoor.RecompSaveDoor"
+            android:authorities="${applicationId}.recompsaves"
+            android:exported="true">
+            <meta-data android:name="recomplauncher.saves" android:value="{external}/game/user/drive_c/Users/Player/SteamCloud/21690" />
         </provider>
 
     </application>

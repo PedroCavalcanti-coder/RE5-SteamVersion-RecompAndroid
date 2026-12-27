@@ -58,6 +58,9 @@ public final class LauncherActivity extends Activity {
     private static final int REQUEST_ARCHIVE_PICK = 1001;
     private static final int REQUEST_CODE_PICK = 1005;     // zip do código gerado no PC (RE5Builder)
     private static final int REQUEST_EXE_PICK = 1006;      // re5dx9.clean.exe para gerar o código aqui (BuildService)
+    private View moveToAppButton, savesCard;
+    private volatile boolean codeReady;   // etapa 2, conferida fora da thread de UI
+    private static final int REQUEST_SAVE_FOLDER = 1008;
     private static final int REQUEST_STORAGE_PERMISSION = 1002;
     private static final int REQUEST_NOTIFICATIONS = 1003;
 
@@ -74,7 +77,7 @@ public final class LauncherActivity extends Activity {
     private final Handler main = new Handler(Looper.getMainLooper());
 
     private TextView statusChip;
-    private TextView rowState, rowSize, rowWhere, rowDevice, achievementsCount;
+    private TextView rowState, rowSize, rowWhere, rowSaves, rowDevice, achievementsCount;
     private TextView summaryView;
     private View migrateCard, installCard, permCard, rarCleanCard, progressCard, filesActions, codeCard;
     private TextView codeState, progressCancel;
@@ -94,6 +97,13 @@ public final class LauncherActivity extends Activity {
         getWindow().setStatusBarColor(Color.TRANSPARENT);
         getWindow().setNavigationBarColor(BG);
         setContentView(buildScreen());
+    }
+
+    /** O RecompLauncher abriu o app com esta tela já aberta: vale a sessão nova (RL_SESSION). */
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
     }
 
     /** Girou a tela: refaz o layout (duas colunas na horizontal, uma só na vertical) e reaplica o estado. */
@@ -116,12 +126,30 @@ public final class LauncherActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        dropLostFolder();
         refresh();
         watchExtraction();
         watchBuild();
-        if (SaveSync.externalDir(this) != null) new Thread(() -> SaveSync.push(this), "re5-save-push").start();   // o jogo pode ter gravado
+        if (SaveSync.externalDir(this) != null && !ExtractService.state.running) new Thread(() -> SaveSync.push(this), "re5-save-push").start();   // o jogo pode ter gravado
+        explainOnce();
         String launchedAt = GameSession.consumeLaunch(this);
         if (launchedAt != null) reportLastRun(launchedAt);
+    }
+
+    /** Uma vez por versão, antes de o jogador baixar ou copiar qualquer coisa: o que é preciso e por que compilar de novo. */
+    private void explainOnce() {
+        android.content.SharedPreferences p = getSharedPreferences(ControlsOptions.PREFS, MODE_PRIVATE);
+        if (PackManager.RELEASE.equals(p.getString("aviso_versao", ""))) return;
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(L.t("Antes de começar") + " · " + PackManager.RELEASE)
+                .setMessage(L.t("Para jogar são precisas 3 coisas:")
+                        + "\n\n1. " + L.t("Os arquivos do jogo (.zip, .rar ou .7z com a pasta nativePC_MT).")
+                        + "\n2. " + L.t("O executável limpo da sua cópia (re5dx9.clean.exe). Só os arquivos do jogo não bastam: sem ele não dá para compilar nem jogar.")
+                        + "\n3. " + L.t("Uma pasta para os saves.")
+                        + "\n\n" + L.t("Atualizou o app? Compile o jogo de novo.") + " " + L.t("Toda versão nova do app precisa compilar o jogo de novo: é no código compilado que ficam as correções. Muita gente usou o código da versão antiga no app novo, e os erros já corrigidos continuaram.")
+                        + "\n\n" + L.t("Seus saves e os arquivos do jogo continuam no lugar: só esta etapa precisa ser refeita."))
+                .setPositiveButton(L.t("Entendi"), (d, w) -> p.edit().putString("aviso_versao", PackManager.RELEASE).apply())
+                .setCancelable(false).show();
     }
 
     // ------------------------------------------------------------------ estado
@@ -132,13 +160,27 @@ public final class LauncherActivity extends Activity {
                 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
     }
 
+    /** A pasta do jogador não tem mais o jogo (apagada, ou só com o save): volta à do app, levando o save que restar.
+     *  Só com o acesso concedido: sem ele não dá para saber, e a escolha fica. */
+    private void dropLostFolder() {
+        if (busy || !hasStoragePermission() || !GameStorage.isCustom(this) || ExtractService.state.running) return;
+        File old = GameStorage.gameDir(this);
+        if (GameStorage.hasData(old)) return;
+        try {
+            GameFolders.carrySave(old, GameStorage.appDir(this));
+            GameStorage.setGameDir(this, null);
+        } catch (java.io.IOException e) {
+            alert(L.t("Não consegui copiar os saves"), String.valueOf(e.getMessage()));   // sem copiar, não troca de pasta
+        }
+    }
+
     private void refresh() {
         File dir = GameStorage.gameDir(this);
         boolean installed = GameStorage.isInstalled(this, dir);
         boolean perm = hasStoragePermission();
         File legacy = GameStorage.legacyDir();
-        boolean legacyData = perm && GameStorage.hasData(legacy);
-        File rar = GameStorage.downloadedRar();
+        boolean legacyData = perm && !legacy.equals(dir) && GameStorage.hasData(legacy);
+        File rar = GameStorage.downloadedRar(this);
         boolean rarExists = perm && rar.isFile();
 
         if (achievementsCount != null) {
@@ -147,7 +189,12 @@ public final class LauncherActivity extends Activity {
         }
         rowState.setText(installed ? L.t("Instalados") : L.t("Não instalados"));
         rowState.setTextColor(installed ? GREEN : AMBER);
-        rowWhere.setText(L.t("Pasta do app — apagada junto ao desinstalar"));
+        rowWhere.setText(GameStorage.isCustom(this) ? GameStorage.shortPath(dir) + "\n" + L.t("Sua pasta: fica no aparelho ao desinstalar")
+                : L.t("Pasta do app — apagada junto ao desinstalar"));
+        moveToAppButton.setVisibility(GameStorage.isCustom(this) ? View.VISIBLE : View.GONE);
+        File saves = SaveSync.externalDir(this);
+        rowSaves.setText(saves != null ? GameStorage.shortPath(saves) + "\n" + L.t("Sua pasta: fica no aparelho ao desinstalar")
+                : L.t("Junto dos arquivos do jogo"));
         rowDevice.setText(Build.MANUFACTURER.substring(0, 1).toUpperCase(Locale.ROOT) + Build.MANUFACTURER.substring(1)
                 + " " + Build.MODEL + L.t(" · Android ") + Build.VERSION.RELEASE + " · " + vulkanVersion()
                 + (localIpv4().isEmpty() ? "" : "\nIP: " + localIpv4()));
@@ -164,28 +211,41 @@ public final class LauncherActivity extends Activity {
 
         installCard.setVisibility(!installed && !legacyData && !busy ? View.VISIBLE : View.GONE);
         installRarButton.setVisibility(rarExists ? View.VISIBLE : View.GONE);
-        if (rarExists) installRarButton.setText(L.t("Extrair Download/game.rar (") + GameStorage.formatSize(rar.length()) + ")");
+        if (rarExists) installRarButton.setText(L.t("Extrair ") + GameStorage.shortPath(rar) + " (" + GameStorage.formatSize(rar.length()) + ")");
 
         // Código do jogo (zip gerado no PC): sempre à mostra fora da extração, com o estado dele
-        PackManager.describeAsync(dir, (text, ok) -> main.post(() -> {   // confere SHA-256 fora da thread de UI
-            codeState.setText(text);
-            codeState.setTextColor(ok ? GREEN : AMBER);
-        }));
+        new Thread(() -> {   // confere SHA-256 fora da thread de UI
+            boolean ready = PackManager.codeReady(this, dir);
+            String desc = ready && PackManager.read(dir) == null ? L.t("Pronto (já vem neste app)") : PackManager.describe(dir, new boolean[1]);
+            main.post(() -> {
+                codeReady = ready;
+                codeState.setText(desc);
+                codeState.setTextColor(ready ? GREEN : AMBER);
+                refreshPlay(installed);
+            });
+        }, "re5-code-state").start();
         codeCard.setVisibility(!busy ? View.VISIBLE : View.GONE);
 
         permCard.setVisibility(!perm && !installed && !busy ? View.VISIBLE : View.GONE);
 
         rarCleanCard.setVisibility(installed && rarExists && !busy ? View.VISIBLE : View.GONE);
-        if (rarExists) rarCleanText.setText(L.t("Download/game.rar ainda ocupa ") + GameStorage.formatSize(rar.length())
+        if (rarExists) rarCleanText.setText(GameStorage.shortPath(rar) + L.t(" ainda ocupa ") + GameStorage.formatSize(rar.length())
                 + L.t(". O jogo já está instalado; pode apagar."));
 
-        boolean ready = installed && !busy;
+        savesCard.setVisibility(!SaveSync.ready(this) && !busy ? View.VISIBLE : View.GONE);
+        refreshPlay(installed);
+    }
+
+    /** Jogar só com as três etapas: arquivos do jogo, executável limpo compilado e pasta dos saves. */
+    private void refreshPlay(boolean installed) {
+        int missing = (installed ? 0 : 1) + (codeReady ? 0 : 1) + (SaveSync.ready(this) ? 0 : 1);
+        boolean ready = missing == 0 && !busy;
         playButton.setEnabled(ready);
         playButton.setBackground(ready ? playBackground : flat(SURFACE_2, 14));
         playButton.setTextColor(ready ? Color.WHITE : 0xFF5C6168);
         if (busy) setChip(L.t("TRABALHANDO…"), AMBER);
-        else if (installed) setChip(L.t("PRONTO"), GREEN);
-        else setChip(L.t("FALTAM ARQUIVOS"), AMBER);
+        else if (missing == 0) setChip(L.t("PRONTO"), GREEN);
+        else setChip(L.t("ETAPAS PRONTAS") + ": " + (3 - missing) + "/3", AMBER);
     }
 
     private long sizeAt;
@@ -244,6 +304,10 @@ public final class LauncherActivity extends Activity {
     // ------------------------------------------------------------------ ações
 
     private void launchGame() {
+        if (!SaveSync.ready(this)) {   // a pasta pode ter sido apagada, ou o acesso retirado, com a tela aberta
+            refresh();
+            return;
+        }
         if (ModInstaller.busy()) {
             Toast.makeText(this, L.t("Espere: os arquivos dos mods ainda estão sendo passados."), Toast.LENGTH_SHORT).show();
             return;
@@ -303,6 +367,11 @@ public final class LauncherActivity extends Activity {
         GameSession.markStarted(this);
         Intent intent = new Intent(this, GameActivity.class);
         intent.putExtra("GAME_DIR", dir.getAbsolutePath());
+        // Aberto pelo RecompLauncher: as conquistas (rl_achievements) leem a sessão do intent do GameActivity
+        for (String k : new String[]{"RL_SESSION", "RECOMPLAUNCHER"}) {
+            String v = getIntent().getStringExtra(k);
+            if (v != null) intent.putExtra(k, v);
+        }
         intent.putExtra("LAUNCH_ID", Long.toString(System.currentTimeMillis()) + "-" + System.nanoTime());
         // O jogo abre na mesma tela do launcher (ex.: a tela externa do Z Flip, aberta por um
         // mod/MultiStar): sem isso o Android manda a activity nova para a tela principal.
@@ -347,6 +416,71 @@ public final class LauncherActivity extends Activity {
                     Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE
             }, REQUEST_STORAGE_PERMISSION);
         }
+    }
+
+    /** Pasta do jogo ou dos saves escolhida pelo jogador: precisa do acesso a todos os arquivos. */
+    private void pickFolder(int request) {
+        if (busy) return;
+        if (!hasStoragePermission()) {
+            Toast.makeText(this, L.t("Permita o acesso a todos os arquivos para usar uma pasta externa."), Toast.LENGTH_LONG).show();
+            requestStorageAccess();
+            return;
+        }
+        try {
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), request);
+        } catch (ActivityNotFoundException e) {
+            Toast.makeText(this, L.t("Não achei um seletor de arquivos."), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** Jogo na pasta do app some ao desinstalar: pede uma pasta separada para os saves. */
+    private void offerSaveFolder() {
+        if (SaveSync.externalDir(this) != null || GameStorage.isCustom(this)) return;
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(L.t("Onde guardar os saves?"))
+                .setMessage(L.t("Escolha uma pasta sua. O jogo fica na pasta do app e é apagado ao desinstalar; os saves ficam nessa pasta e voltam sozinhos."))
+                .setPositiveButton(L.t("Escolher a pasta dos saves…"), (d, w) -> pickFolder(REQUEST_SAVE_FOLDER))
+                .setNegativeButton(L.t("Agora não"), null)
+                .show();
+    }
+
+    /** Traz o jogo de uma pasta do jogador para a do app (sem espaço extra: arquivo por arquivo). */
+    private void confirmMoveToApp() {
+        File old = GameStorage.gameDir(this), app = GameStorage.appDir(this);
+        if (busy || !GameStorage.isCustom(this)) return;
+        if (!GameStorage.hasData(old)) { alert(L.t("Pasta"), L.t("Não consegui usar essa pasta.")); return; }
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(L.t("Mover o jogo para a pasta do app?"))
+                .setMessage(L.t("Não precisa de espaço extra. Nela o jogo é apagado ao desinstalar, então escolha também uma pasta para os saves."))
+                .setPositiveButton(L.t("Mover"), (d, w) -> switchGameFolder(old, app, true))
+                .setNegativeButton(L.t("Cancelar"), null)
+                .show();
+    }
+
+    private void switchGameFolder(File old, File dir, boolean move) {
+        setBusy(true, move ? (dir.equals(GameStorage.appDir(this)) ? L.t("Movendo arquivos para a pasta do app…") : L.t("Movendo o jogo para a sua pasta…")) : L.t("Trocando a pasta do jogo…"));
+        new Thread(() -> {
+            String err = null;
+            try {
+                if (!dir.isDirectory() && !dir.mkdirs()) throw new java.io.IOException(L.t("não foi possível criar ") + dir);
+                if (move) GameStorage.moveTree(old, dir, (file, done, total) -> main.post(() -> showProgress(file, done, total)));
+                else GameFolders.carrySave(old, dir);
+                GameStorage.setGameDir(this, dir.equals(GameStorage.appDir(this)) ? null : dir);
+            } catch (Exception e) {
+                err = String.valueOf(e.getMessage());
+            }
+            String finalErr = err;
+            main.post(() -> {
+                setBusy(false, null);
+                if (finalErr != null) alert(L.t("Não consegui usar essa pasta."), finalErr
+                        + (move ? "\n\n" + L.t("Nada foi perdido: escolha a mesma pasta de novo para continuar.") : ""));
+                else {
+                    Toast.makeText(this, GameStorage.hasData(dir) ? L.t("Pasta escolhida: ") + dir.getAbsolutePath()
+                            : L.t("Pasta vazia: o jogo será instalado nela."), Toast.LENGTH_LONG).show();
+                    if (move) offerSaveFolder();
+                }
+            });
+        }, "re5-game-folder").start();
     }
 
     private void migrateLegacy() {
@@ -418,6 +552,11 @@ public final class LauncherActivity extends Activity {
     }
 
     private void openArchivePicker() {
+        if (!hasStoragePermission()) {   // sem ele o app não lê o .rar direto, e copiar antes dobraria o espaço
+            Toast.makeText(this, L.t("Permita o acesso a todos os arquivos para extrair direto do arquivo, sem copiar."), Toast.LENGTH_LONG).show();
+            requestStorageAccess();
+            return;
+        }
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
@@ -441,7 +580,14 @@ public final class LauncherActivity extends Activity {
                 getContentResolver().takePersistableUriPermission(data.getData(), Intent.FLAG_GRANT_READ_URI_PERMISSION);
             } catch (SecurityException ignored) {
             }
-            startExtraction(data.getData(), null);
+            Uri uri = data.getData();
+            startExtraction(uri, GameStorage.pathFromDocument(this, uri));   // com o caminho, extrai sem copiar o arquivo antes
+        }
+        if (requestCode == REQUEST_SAVE_FOLDER && resultCode == RESULT_OK
+                && data != null && data.getData() != null) {
+            File picked = SaveSync.pathFromTree(data.getData());
+            if (picked == null || !picked.isDirectory()) alert(L.t("Pasta"), L.t("Não consegui usar essa pasta."));
+            else SaveSync.choose(this, picked, this::refresh);
         }
         if (requestCode == REQUEST_EXE_PICK && resultCode == RESULT_OK && data != null && data.getData() != null)
             startBuild(data.getData());
@@ -509,6 +655,7 @@ public final class LauncherActivity extends Activity {
                     } else if (problem == null) {
                         Toast.makeText(this, L.t("Jogo instalado."), Toast.LENGTH_LONG).show();
                         if (uri != null) offerDeleteArchive(uri);
+                        offerSaveFolder();
                     } else {
                         alert(r.hasData ? L.t("Jogo incompleto") : L.t("Arquivo sem os dados do jogo"), problem);
                     }
@@ -541,9 +688,9 @@ public final class LauncherActivity extends Activity {
     }
 
     private void confirmDeleteRar() {
-        File rar = GameStorage.downloadedRar();
+        File rar = GameStorage.downloadedRar(this);
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle(L.t("Apagar Download/game.rar?"))
+                .setTitle(L.t("Apagar ") + GameStorage.shortPath(rar) + "?")
                 .setMessage(L.t("Libera ") + GameStorage.formatSize(rar.length()) + L.t(". O jogo instalado não é afetado."))
                 .setPositiveButton(L.t("Apagar"), (d, w) -> {
                     Toast.makeText(this, rar.delete() ? L.t("game.rar apagado.") : L.t("Não foi possível apagar."),
@@ -556,6 +703,19 @@ public final class LauncherActivity extends Activity {
 
     private void confirmDeleteGame() {
         File dir = GameStorage.gameDir(this);
+        if (GameStorage.isCustom(this)) {   // pasta do jogador: o app nunca a apaga
+            new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle(L.t("Parar de usar essa pasta?"))
+                    .setMessage(L.t("O app volta à pasta dele. Nada é apagado: para liberar espaço, apague a pasta pelo app Arquivos.") + "\n\n" + dir.getAbsolutePath())
+                    .setPositiveButton(L.t("Parar de usar"), (d, w) -> {
+                        GameStorage.setGameDir(this, null);
+                        gameSize = -1;
+                        refresh();
+                    })
+                    .setNegativeButton(L.t("Cancelar"), null)
+                    .show();
+            return;
+        }
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(L.t("Apagar os arquivos do jogo?"))
                 .setMessage(L.t("Remove ") + (gameSize > 0 ? GameStorage.formatSize(gameSize) + " " : "")
@@ -633,6 +793,7 @@ public final class LauncherActivity extends Activity {
             return;
         }
         String msg = L.t("O port roda a decompilação do executável limpo da sua cópia original: o app decompila o re5dx9.clean.exe aqui e compila o resultado para o celular. O re5dx9.clean.exe é o executável do Resident Evil 5 da Steam sem a proteção de cópia. O app não remove essa proteção e não indica como fazer isso.")
+                + "\n\n" + L.t("Toda versão nova do app precisa compilar o jogo de novo: é no código compilado que ficam as correções. Muita gente usou o código da versão antiga no app novo, e os erros já corrigidos continuaram.")
                 + "\n\n" + L.t("A geração leva tempo (pode passar de uma hora), usa uns 4 GB livres enquanto roda e esquenta o aparelho: deixe-o na tomada. Pode sair do app; o progresso fica na notificação.");
         AlertDialog.Builder b = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(L.t("Decompilar o jogo no celular"))
@@ -806,32 +967,42 @@ public final class LauncherActivity extends Activity {
         permCard = perm;
         perm.addView(cardTitle(L.t("Acesso aos arquivos"), AMBER));
         perm.addView(text(L.t("Permita o acesso para o app achar o game.rar em Download ou uma instalação antiga em /sdcard/re5. ")
-                + L.t("Não é preciso para importar escolhendo o arquivo."), 13, TEXT_DIM, false));
+                + L.t("Ele também é preciso para extrair o jogo e usar a pasta dos saves."), 13, TEXT_DIM, false));
         perm.addView(button(L.t("Permitir acesso"), SURFACE_2, TEXT, v -> requestStorageAccess()), buttonLp());
 
         // Instalar
         LinearLayout inst = card(body);
         installCard = inst;
-        inst.addView(cardTitle(L.t("Instalar o jogo"), TEXT));
-        inst.addView(text(L.t("Escolha o game.rar (ou .zip) com a pasta do jogo: re5dx9.exe e nativePC_MT/."), 13, TEXT_DIM, false));
-        installRarButton = button("", RED, TEXT, v -> startExtraction(null, GameStorage.downloadedRar().getAbsolutePath()));
+        inst.addView(cardTitle("1. " + L.t("Arquivos do jogo"), TEXT));
+        inst.addView(text(L.t("Escolha o .zip, .rar ou .7z com a pasta do jogo (nativePC_MT). Ele é extraído direto para a pasta do app, sem ser copiado antes."), 13, TEXT_DIM, false));
+        inst.addView(text(L.t("Além dele, você vai precisar do executável limpo (re5dx9.clean.exe), pedido na etapa 2."), 13, AMBER, false));
+        installRarButton = button("", RED, TEXT, v -> startExtraction(null, GameStorage.downloadedRar(this).getAbsolutePath()));
         inst.addView(installRarButton, buttonLp());
         inst.addView(button(L.t("Escolher arquivo…"), SURFACE_2, TEXT, v -> openArchivePicker()), buttonLp());
 
         // Código do jogo (gerado no PC a partir do executável do jogador)
         LinearLayout code = card(body);
         codeCard = code;
-        code.addView(cardTitle(L.t("Jogo decompilado"), TEXT));
+        code.addView(cardTitle("2. " + L.t("Executável limpo (re5dx9.clean.exe)"), TEXT));
         boolean canBuild = BuilderTools.available(this);
         code.addView(text(canBuild
                 ? L.t("O port não traz o jogo: ele roda a decompilação do executável limpo (re5dx9.clean.exe) da sua cópia, compilada para o celular. Decompile aqui no celular ou escolha o .zip gerado no PC pelo RE5Builder. Os arquivos do jogo e os mods continuam sendo importados como antes.")
                 : L.t("O port não traz o jogo: ele roda a decompilação do executável limpo (re5dx9.clean.exe) da sua cópia, compilada para o celular. Ela é feita no PC, com o RE5Builder. Escolha o .zip que ele ")
                         + L.t("gerou: o app o extrai na pasta do jogo. O jogo e os mods continuam sendo importados como antes."),
                 13, TEXT_DIM, false));
+        code.addView(text(L.t("Só os arquivos do jogo não bastam: sem este executável não dá para compilar nem jogar. Ele vem da sua cópia; o app não o fornece."), 13, AMBER, false));
+        code.addView(text(L.t("Toda versão nova do app precisa compilar o jogo de novo: é no código compilado que ficam as correções. Muita gente usou o código da versão antiga no app novo, e os erros já corrigidos continuaram."), 13, TEXT_DIM, false));
         codeState = text("", 13, AMBER, false);
         code.addView(codeState);
         if (canBuild) code.addView(button(L.t("Decompilar aqui no celular…"), RED, TEXT, v -> confirmBuild()), buttonLp());
         code.addView(button(L.t("Escolher o zip do jogo decompilado…"), SURFACE_2, TEXT, v -> openCodePicker()), buttonLp());
+
+        // Pasta dos saves
+        LinearLayout sv = card(body);
+        savesCard = sv;
+        sv.addView(cardTitle("3. " + L.t("Pasta dos saves"), TEXT));
+        sv.addView(text(L.t("Escolha uma pasta sua. Se já houver um save nela, o jogo começa por ele; os novos são gravados nela e não somem ao desinstalar."), 13, TEXT_DIM, false));
+        sv.addView(button(L.t("Escolher a pasta dos saves…"), RED, TEXT, v -> pickFolder(REQUEST_SAVE_FOLDER)), buttonLp());
 
         // Arquivos do jogo
         LinearLayout info = card(body);
@@ -839,6 +1010,10 @@ public final class LauncherActivity extends Activity {
         rowState = infoRow(info, L.t("Situação"));
         rowSize = infoRow(info, L.t("Tamanho"));
         rowWhere = infoRow(info, L.t("Local"));
+        rowSaves = infoRow(info, L.t("Saves"));
+        moveToAppButton = button(L.t("Mover o jogo para a pasta do app…"), SURFACE_2, TEXT, v -> confirmMoveToApp());
+        info.addView(moveToAppButton, buttonLp());
+        info.addView(button(L.t("Escolher a pasta dos saves…"), SURFACE_2, TEXT, v -> pickFolder(REQUEST_SAVE_FOLDER)), buttonLp());
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
         actions.addView(button(L.t("Ver arquivos"), SURFACE_2, TEXT, v -> browse(GameStorage.gameDir(this))), weightLp());

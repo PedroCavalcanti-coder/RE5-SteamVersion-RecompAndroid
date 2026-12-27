@@ -35,6 +35,7 @@
 #include "re5/coldebug.h"
 #include "re5/d3d9_bridge.h"
 #include "re5/lan_menu.h"
+#include "re5/menu_ext.h"
 #include "re5/runtime.h"
 #include "re5/touch.h"
 #include "re5/touch_ui.h"
@@ -1135,6 +1136,7 @@ void re5_user32_handle_event(const SDL_Event *e)
     const SDL_Event ev = *e;
     window *w = NULL;
     if (re5_lan_menu_pending_event(e)) return;   /* co-op: aceitar/recusar quem pede para entrar (vale no Android) */
+    if (re5_menu_ext_sdl_event(e)) return;       /* digitação inline de nome/IP no menu nativo Multiplayer LAN */
     if (re5_touch_ui_event(e)) return;   /* dedos: controles nativos (touch_ui.c) */
 #if !defined(__ANDROID__)
     if (re5_lan_menu_event(e)) return;   /* menu LAN aberto (F12 / três dedos): a entrada é dele */

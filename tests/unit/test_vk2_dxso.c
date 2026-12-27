@@ -183,8 +183,78 @@ static const uint32_t ps_flow[] = {
     END,
 };
 
+/* RE5VK2_FP16: que resultados saem com RelaxedPrecision (0). Conta as decorações e quantas caem em amostras de textura. */
+static uint32_t relaxed(const uint32_t *code, size_t n, const vk2_dxso_variant *v, uint32_t *samples)
+{
+    static uint8_t on[4096];
+    vk2_shader s;
+    char err[256];
+    memset(on, 0, sizeof on);
+    *samples = 0;
+    CHECK(vk2_dxso_compile(code, n, v, &s, err, sizeof err) == 0);
+    uint32_t cnt = 0;
+    for (size_t w = 5; w < s.nwords;) {
+        uint32_t op = s.spv[w] & 0xFFFF, len = s.spv[w] >> 16;
+        if (op == 71 && len == 3 && s.spv[w + 2] == 0) { cnt++; on[s.spv[w + 1] & 4095] = 1; }
+        if (op >= 87 && op <= 94 && on[s.spv[w + 2] & 4095]) (*samples)++;
+        w += len ? len : 1;
+    }
+    CHECK_EQ_U32(cnt, s.n_relaxed);
+    if (validate(&s, "fp16") != 0) g_fail++;
+    free(s.spv);
+    return cnt;
+}
+
+#define PP (1u << 21)
+static void run_fp16(void)
+{
+    const char *e = getenv("RE5VK2_FP16");
+    const uint32_t lv = e ? (uint32_t)(*e - '0') : 0, on = lv != 0;
+    const vk2_dxso_variant plain = {0}, dep = {.depth_samplers = 1};
+    uint32_t t;
+#define DCLS2D INS(31, 2), DCL(5, 0), DST(INPUT, 0, 0xF), INS(31, 2), DCLS(2), DST(SAMPLER, 0, 0xF)
+#define RX(name, v) relaxed(name, sizeof name / 4, v, &t)
+    /* texld_pp e mad_sat_pp: amostra, mul, add e clamp */
+    static const uint32_t a[] = {PS3, DCLS2D, INS(66, 3), DST(TEMP, 0, 0xF) | PP, SRC(INPUT, 0), SRC(SAMPLER, 0),
+                                 INS(4, 4), DSTSAT(COLOROUT, 0, 0xF) | PP, SRC(TEMP, 0), SRC(CONST, 0), SRC(CONST, 1), END};
+    uint32_t n = RX(a, &plain);
+    if (!getenv("RE5VK2_FLOATEMU")) CHECK_EQ_U32(n, on * 4u);
+    CHECK_EQ_U32(t, on);
+    n = RX(a, &dep);   /* comparação de sombra: a amostra fica em 32 bits */
+    CHECK_EQ_U32(t, 0);
+    /* sem _pp: nada */
+    static const uint32_t b[] = {PS3, INS(5, 3), DST(COLOROUT, 0, 0xF), SRC(CONST, 0), SRC(CONST, 1), END};
+    CHECK_EQ_U32(RX(b, &plain), 0);
+    /* rcp_pp, rsq_pp e dp3_pp r, v, v (comprimento ao quadrado): 32 bits */
+    static const uint32_t d[] = {PS3, INS(31, 2), DCL(5, 0), DST(INPUT, 0, 0xF), INS(8, 3), DST(TEMP, 0, 0xF) | PP, SRC(INPUT, 0), SRC(INPUT, 0),
+                                 INS(7, 2), DST(TEMP, 0, 0xF) | PP, SRCSW(TEMP, 0, XXXX), INS(6, 2), DST(COLOROUT, 0, 0xF) | PP, SRCSW(TEMP, 0, XXXX), END};
+    CHECK_EQ_U32(RX(d, &plain), 0);
+    /* mul_pp que vira coordenada: 32 bits; regravado antes de virar: pode */
+    static const uint32_t f[] = {PS3, DCLS2D, INS(5, 3), DST(TEMP, 1, 0x3) | PP, SRC(INPUT, 0), SRC(CONST, 0),
+                                 INS(66, 3), DST(COLOROUT, 0, 0xF), SRC(TEMP, 1), SRC(SAMPLER, 0), END};
+    CHECK_EQ_U32(RX(f, &plain), 0);
+    static const uint32_t g[] = {PS3, DCLS2D, INS(5, 3), DST(TEMP, 1, 0x3) | PP, SRC(INPUT, 0), SRC(CONST, 0), INS(1, 2), DST(COLOROUT, 1, 0xF), SRC(TEMP, 1),
+                                 INS(1, 2), DST(TEMP, 1, 0x3), SRC(INPUT, 0), INS(66, 3), DST(COLOROUT, 0, 0xF), SRC(TEMP, 1), SRC(SAMPLER, 0), END};
+    CHECK((RX(g, &plain) != 0) == (on != 0));
+    /* no loop, o uso como coordenada vem antes no texto */
+    static const uint32_t h[] = {PS3, DCLS2D, INS(48, 5), DST(CONSTINT, 0, 0xF), 2, 0, 1, 0, INS(1, 2), DST(TEMP, 1, 0xF), SRC(INPUT, 0),
+                                 INS(38, 1), SRC(CONSTINT, 0), INS(66, 3), DST(TEMP, 0, 0xF), SRC(TEMP, 1), SRC(SAMPLER, 0),
+                                 INS(2, 3), DST(TEMP, 1, 0xF) | PP, SRC(TEMP, 1), SRC(CONST, 0), INS(39, 0), INS(1, 2), DST(COLOROUT, 0, 0xF), SRC(TEMP, 0), END};
+    CHECK_EQ_U32(RX(h, &plain), 0);
+    /* entrada _pp só no nível 2, e nunca se for coordenada */
+    static const uint32_t v[] = {PS3, INS(31, 2), DCL(5, 0), DST(INPUT, 0, 0xF) | PP, INS(31, 2), DCL(10, 0), DST(INPUT, 1, 0xF) | PP,
+                                 INS(31, 2), DCLS(2), DST(SAMPLER, 0, 0xF), INS(66, 3), DST(TEMP, 0, 0xF), SRC(INPUT, 0), SRC(SAMPLER, 0),
+                                 INS(2, 3), DST(COLOROUT, 0, 0xF), SRC(TEMP, 0), SRC(INPUT, 1), END};
+    CHECK_EQ_U32(RX(v, &plain), lv == 2);
+    /* o VS nunca muda (a posição tem de bater entre a passada de profundidade e a de cor) */
+    static const uint32_t vs[] = {VS3, INS(31, 2), DCL(0, 0), DST(INPUT, 0, 0xF), INS(31, 2), DCL(0, 0), DST(OUTPUT, 0, 0xF),
+                                  INS(5, 3), DST(OUTPUT, 0, 0xF) | PP, SRC(INPUT, 0), SRC(CONST, 0), END};
+    CHECK_EQ_U32(RX(vs, &plain), 0);
+}
+
 static void run_builtin(void)
 {
+    run_fp16();
     vk2_dxso_variant plain = {0}, depth = {.depth_samplers = 1u << 3, .alpha_func = 5 /* GREATER */};
     /* Adreno sem *SCALED: v1 sem sinal e v2 com sinal chegam como inteiro e viram float */
     vk2_dxso_variant ints = {.in_uint = 1u << 1, .in_sint = 1u << 2};

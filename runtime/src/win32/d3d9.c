@@ -29,6 +29,8 @@
 #include <SDL2/SDL.h>
 
 #include "re5/fast_tls.h"
+#include "re5/shadow_mark.h"
+#include "re5/shadow_pages.h"
 #include "re5/stream_copy.h"
 #include "re5/coldebug.h"
 #include "re5/guest_base.h"
@@ -37,6 +39,7 @@
 #include "re5/touch_ui.h"
 #include "re5/perf_hint.h"
 #include "re5/d3d9_bridge.h"
+#include "re5/game_clock.h"
 #include "re5/stats.h"
 #include "re5/user32.h"
 #include "kernel32_internal.h"
@@ -110,6 +113,8 @@ typedef struct d9_obj {
     uint32_t        refs;                  /* referências que o guest tem */
     struct d9_obj  *hnext;                 /* hash host -> objeto */
     uint32_t        shadow, shadow_size;   /* vertex/index buffer */
+    uint8_t         marked, discards, unmarks;   /* TRACK_*; DISCARDs seguidos; vezes que saiu */
+    uint8_t         heavy;                       /* Unlocks seguidos em que o jogo escreveu muito */
     d9_lock        *locks;
     uint32_t        nlocks, caplocks;
     uint32_t        focus_hwnd, behavior;  /* device: o que o guest passou ao CreateDevice */
@@ -1069,7 +1074,7 @@ static uint64_t frame_cap(void)
  * enquanto a CPU monta o quadro seguinte; com ~75% de uso o governador da GPU móvel (Mali/Adreno)
  * não sobe de clock e a CPU espera em D3DGETDATA_FLUSH em todo quadro.
  * RE5_FPS_LOG conta as chamadas de GetData e quantas devolveram S_FALSE ("ainda não").
- * RE5_QUERY_LAG=<n> (padrão 2 no Android, 0 no PC): evento emitido há n ou mais Present conta como
+ * RE5_QUERY_LAG=<n> (padrão 3 no Android, 0 no PC): evento emitido há n ou mais Present conta como
  * pronto ANTES de chamar o backend (evita lock/flush por D3DGETDATA_FLUSH); quem limita os quadros em
  * voo passa a ser o RE5VK_LATENCY / swapchain da DXVK.
  * Desligado no Android em 11/11 (suspeita de lixo por Lock(NOOVERWRITE) sobre dados que a GPU ainda
@@ -1082,7 +1087,7 @@ static int query_lag(void)
     if (lag < 0) {
         const char *e = getenv("RE5_QUERY_LAG");
 #if defined(__ANDROID__)
-        lag = e ? atoi(e) : 2;
+        lag = e ? atoi(e) : 3;
 #else
         lag = e ? atoi(e) : 0;
 #endif
@@ -1123,6 +1128,42 @@ static void q_GetData(CPU *c)
     c->eax = (uint32_t)hr;
 }
 
+/* Limitador de quadro do PRÓPRIO jogo. O objeto de tempo (ponteiro global em 0x012340A4) guarda
+ * em +0x3C o teto de fps como float, gravado uma vez em 0x00425F76 a partir da constante 120.0f
+ * (0x010BCDDC, compartilhada com dezenas de outros usos: não dá para trocar a constante). O laço de
+ * 0x00427039 espera até (1000 / teto) ms por quadro, daí o limite de 120 fps mesmo sem vsync
+ * (config.ini com VSYNC=OFF e FrameRate=VARIABLE). Mudar o teto não mexe no passo de tempo: o jogo
+ * continua medindo o delta pelo relógio, só deixa de dormir/girar esperando.
+ * RE5_GAME_FPS_CAP=<fps> escolhe o teto (120 = comportamento original); padrão: sem teto. */
+#define RE5_GAME_TIMER_PTR 0x012340A4u
+#define RE5_GAME_TIMER_CAP 0x3Cu
+static float game_f(uint32_t va) { uint32_t b = rd32(va); float f; memcpy(&f, &b, 4); return f; }
+static void game_fps_cap_lift(void)
+{
+    static float want;
+    static int told, laps;
+    static re5_game_speed sp;
+    uint32_t t = re5_mem_is_mapped(RE5_GAME_TIMER_PTR, 4) ? rd32(RE5_GAME_TIMER_PTR) : 0;
+    if (!t || !re5_mem_is_mapped(t + 0x38u, 0x40u)) return;   /* o jogo ainda não criou o objeto */
+    if (want == 0.0f) {
+        const char *e = getenv("RE5_GAME_FPS_CAP");
+        long fps = e && *e ? strtol(e, NULL, 10) : 0;
+        want = fps > 0 ? (float)fps : 100000.0f;
+    }
+    const float cap = game_f(t + RE5_GAME_TIMER_CAP), nw = re5_game_cap_fix(cap, want);
+    if (nw != 0.0f) {   /* também depois de o jogador mexer na opção de FPS: o jogo regrava 120 */
+        uint32_t b;
+        memcpy(&b, &nw, 4);
+        wr32(t + RE5_GAME_TIMER_CAP, b);
+        if (told++ < 3) RE5_INFO("d3d9", "teto de fps do jogo: %.0f -> %.0f (RE5_GAME_FPS_CAP=<fps>; 120 = original)", cap, nw);
+    }
+    double r;
+    if (re5_game_speed_frame(&sp, re5_stat_now_ns(), game_f(t + 0x38u), game_f(t + 0x68u), game_f(t + 0x74u), 10000000000ull, &r) &&
+        (laps++ % 30 == 0 || r > 1.03) && laps < 400)
+        RE5_INFO("d3d9", "velocidade do jogo: %.3f do tempo real (teto %.0f fps, escala %.2f)%s", r, cap, game_f(t + 0x74u),
+                 r > 1.03 ? " ACELERADO" : "");
+}
+
 static void d_Present(CPU *c)
 {
     IDirect3DDevice9 *dev = d9_self(c, D9K_DEVICE);
@@ -1130,11 +1171,9 @@ static void d_Present(CPU *c)
     HWND over = host_hwnd(re5_arg(c, 3), "IDirect3DDevice9::Present");
     const RGNDATA *dirty = d9_ptr(re5_arg(c, 4));
     HRESULT hr;
-    uint64_t cap_idle = 0;
+    uint64_t cap_idle = 0, present_ns = 0;
     re5_coldebug_draw(dev);
-#if !defined(__ANDROID__)
     re5_lan_menu_draw(dev);
-#endif
     re5_touch_ui_draw(dev);   /* toque nativo (Android por padrão; PC com RE5_TOUCH_NATIVE=1) */
     if (shot_wanted(g_presents + 1)) shot(dev, g_presents + 1);
     re5_dump_at_present(g_presents + 1);
@@ -1142,8 +1181,15 @@ static void d_Present(CPU *c)
     re5_det_on_present();
     {
         RE5_BLOCKING_BEGIN();
-        uint64_t t0 = re5_stats_on ? re5_stat_now_ns() : 0;
+#if defined(__ANDROID__)
+        re5_android_present_enter();   /* segundo plano ou fechando: espera a janela voltar */
+#endif
+        uint64_t t0 = re5_stat_now_ns();   /* sempre: o ADPF recebe a espera no Present como GPU */
         hr = dev->lpVtbl->Present(dev, src, dst, over, dirty);
+        present_ns = re5_stat_now_ns() - t0;
+#if defined(__ANDROID__)
+        re5_android_present_leave();
+#endif
         if (re5_stats_on) {
             uint64_t dt = re5_stat_now_ns() - t0;
             RE5_STAT_ADD(RE5_ST_PRESENT_NS, dt);
@@ -1152,7 +1198,8 @@ static void d_Present(CPU *c)
         cap_idle = frame_cap();
         RE5_BLOCKING_END();
     }
-    re5_perf_note_present(cap_idle);   /* Android: núcleos grandes + ADPF (fase A2) */
+    game_fps_cap_lift();
+    re5_perf_note_present(cap_idle, present_ns);   /* Android: núcleos grandes + ADPF (fase A2) */
     if (++g_presents == 1) RE5_INFO("d3d9", "primeiro Present -> 0x%08X", (uint32_t)hr);
     else if (g_presents == 100u || g_presents == 1000u || g_presents == 10000u || g_presents % 100000u == 0)
         RE5_INFO("d3d9", "%u Present (último -> 0x%08X)", g_presents, (uint32_t)hr);
@@ -1202,6 +1249,70 @@ static int lock_find(const d9_obj *o, uint32_t sub)
  * O Unlock do vertex buffer foi o maior item de CPU do D3D9 no perfil de 23/11 (73 por s, ~800 us cada). */
 
 
+enum { TRACK_NONE, TRACK_MARK, TRACK_PAGES };   /* shadow_mark.h, shadow_pages.h */
+
+/* RE5_UNLOCK_PARTIAL=0: copia a faixa travada inteira no Unlock, como até a 0.2.2. =mark: só o método da marca. */
+static int unlock_partial(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RE5_UNLOCK_PARTIAL");
+        on = e && *e == '0' ? 0 : e && *e == 'm' ? TRACK_MARK : TRACK_PAGES;
+        RE5_INFO("d3d9", "Unlock de buffer: copia %s (RE5_UNLOCK_PARTIAL)", on ? "só o que o jogo escreveu" : "a faixa inteira");
+    }
+    return on;
+}
+
+#define MARK_MIN_SIZE  65536u   /* buffer menor que isto: a cópia inteira já é barata */
+#define MARK_DISCARDS  3u       /* DISCARDs seguidos até marcar (enche a sombra uma vez) */
+#define MARK_MAX_EXITS 4u       /* o jogo alterna DISCARD e leitura neste buffer: desiste dele */
+
+/* No Lock: decide se a sombra deste buffer fica com a marca. `base` = começo do buffer no host. */
+static void mark_on_lock(d9_obj *o, const uint8_t *base, uint32_t flags)
+{
+    int discard = (flags & D3DLOCK_DISCARD) && !(flags & D3DLOCK_READONLY);
+    if (!discard) {
+        if (o->marked) {
+            if (o->marked == TRACK_PAGES) re5_pages_restore(re5_g2h(o->shadow), base, o->shadow_size);
+            else re5_mark_restore(re5_g2h(o->shadow), base, o->shadow_size);
+            o->marked = TRACK_NONE;
+            o->unmarks++;
+        }
+        o->discards = 0;
+        return;
+    }
+    if (o->marked && o->heavy >= 8 && !o->nlocks) {   /* escreve quase tudo: rastrear custa mais que copiar */
+        o->marked = TRACK_NONE;
+        o->unmarks = MARK_MAX_EXITS;
+        RE5_INFO("d3d9", "%s de %u KB: o jogo escreve mais de 1/%u por trava, cópia inteira", kind_name(o->kind),
+                 o->shadow_size >> 10, RE5_PAGES_HEAVY);
+    }
+    if (o->marked || o->shadow_size < MARK_MIN_SIZE || o->unmarks >= MARK_MAX_EXITS || !unlock_partial()) return;
+    if (o->discards < MARK_DISCARDS) o->discards++;
+    if (o->discards < MARK_DISCARDS || o->nlocks) return;   /* com outra trava aberta, encher apagaria o que ela escreveu */
+    if (unlock_partial() == TRACK_PAGES && re5_pages_begin(re5_g2h(o->shadow), o->shadow_size)) {
+        o->marked = TRACK_PAGES;
+    } else {
+        re5_mark_fill(re5_g2h(o->shadow), 0, o->shadow_size);
+        o->marked = TRACK_MARK;
+    }
+    static int told;
+    if (!__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED))
+        RE5_INFO("d3d9", "Unlock parcial: rastreio por %s", o->marked == TRACK_PAGES ? "páginas (pagemap)" : "marca na sombra");
+}
+
+/* Quanto do que foi travado chegou a ser copiado: uma linha no log aos 2000 Unlock, para conferir no aparelho. */
+static void mark_report(uint64_t locked, uint64_t copied)
+{
+    static uint64_t tl, tc;
+    static uint32_t n;
+    uint64_t l = __atomic_add_fetch(&tl, locked, __ATOMIC_RELAXED), c = __atomic_add_fetch(&tc, copied, __ATOMIC_RELAXED);
+    uint32_t k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+    if (k == 2000u || k == 20000u)
+        RE5_INFO("d3d9", "Unlock parcial: %u travas, %llu MB travados, %llu MB copiados (%.1f%%)", k,
+                 (unsigned long long)(l >> 20), (unsigned long long)(c >> 20), l ? (double)c * 100.0 / (double)l : 0.0);
+}
+
 static void lock_finish(d9_obj *o, int idx)
 {
     d9_lock l = o->locks[idx];   /* a trava sai da lista antes da cópia, que roda sem o lock */
@@ -1242,14 +1353,24 @@ static void lock_finish(d9_obj *o, int idx)
             const uint8_t *g = re5_g2h(l.guest);
             int is_buf = o->kind == D9K_VERTEXBUFFER || o->kind == D9K_INDEXBUFFER;
             uint64_t b0 = re5_stats_on && is_buf ? re5_stat_now_ns() : 0;
-            for (uint32_t z = 0; z < (l.slices ? l.slices : 1); z++) {
-                size_t base = (size_t)z * l.slice_pitch;
-                for (uint32_t r = 0; r < l.rows; r++)
-                    re5_copy_big(l.host + base + (size_t)r * l.pitch, g + base + (size_t)r * l.pitch, l.row_bytes);
+            uint64_t by = (uint64_t)l.row_bytes * l.rows;
+            if (is_buf && o->marked) {
+                if (o->marked == TRACK_PAGES)
+                    by = re5_pages_flush(re5_g2h(o->shadow), o->shadow_size, l.host, l.guest - o->shadow, l.row_bytes);
+                else
+                    by = re5_mark_flush(re5_g2h(o->shadow), l.host, l.guest - o->shadow, l.row_bytes);
+                if (by > l.row_bytes / RE5_PAGES_HEAVY) o->heavy += o->heavy < 255;
+                else o->heavy = 0;
+                mark_report(l.row_bytes, by);
+            } else {
+                for (uint32_t z = 0; z < (l.slices ? l.slices : 1); z++) {
+                    size_t base = (size_t)z * l.slice_pitch;
+                    for (uint32_t r = 0; r < l.rows; r++)
+                        re5_copy_big(l.host + base + (size_t)r * l.pitch, g + base + (size_t)r * l.pitch, l.row_bytes);
+                }
             }
             if (b0) {
                 int k = o->kind == D9K_INDEXBUFFER;
-                uint64_t by = (uint64_t)l.row_bytes * l.rows;
                 __atomic_fetch_add(&g_buf_n[k], 1, __ATOMIC_RELAXED);
                 __atomic_fetch_add(&g_buf_bytes[k], by, __ATOMIC_RELAXED);
                 __atomic_fetch_add(&g_buf_ns[k], re5_stat_now_ns() - b0, __ATOMIC_RELAXED);
@@ -1318,6 +1439,7 @@ static void b_Lock(CPU *c)
         /* Primeira trava sem DISCARD: o que o host já tem nessa faixa vale. */
         if (!(flags & D3DLOCK_DISCARD)) memcpy(re5_g2h(o->shadow + off), hp, size);
     }
+    if (hp) mark_on_lock(o, (const uint8_t *)hp - off, flags);
     d9_lock *l = lock_push(o);
     l->guest = o->shadow + off;
     l->host = hp;

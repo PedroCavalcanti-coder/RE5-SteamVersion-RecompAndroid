@@ -284,6 +284,8 @@ static int create_device(vk2_device *out)
     want.textureCompressionETC2 = have.textureCompressionETC2;
     want.textureCompressionASTC_LDR = have.textureCompressionASTC_LDR;
     want.occlusionQueryPrecise = have.occlusionQueryPrecise;   /* D3DQUERYTYPE_OCCLUSION devolve contagem de pixels */
+    const char *fg = getenv("RE5VK2_FRAMEGEN");
+    if (fg && *fg == '1') want.shaderStorageImageExtendedFormats = have.shaderStorageImageExtendedFormats;   /* R8 gravável (vk2_framegen.c) */
     uint32_t ne;
     VkExtensionProperties *ex = dev_exts(g.phys, &ne);
     const char *names[4];
@@ -379,6 +381,7 @@ static int swapchain_build(const vk2_swap_req *rq, vk2_swapchain *sc)
     if (count < caps.minImageCount) count = caps.minImageCount;
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > VK2_MAX_SWAP_IMAGES) count = VK2_MAX_SWAP_IMAGES;
+    if (count < caps.minImageCount) count = caps.minImageCount;   /* a especificação exige >= minImageCount, mesmo acima do nosso teto */
 
     VkExtent2D ext = caps.currentExtent;
     if (ext.width == 0xFFFFFFFFu) {

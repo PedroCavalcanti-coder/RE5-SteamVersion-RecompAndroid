@@ -14,6 +14,11 @@
 #include <string.h>
 
 #include "re5/runtime.h"
+#include "re5/host_cpu.h"
+
+/* Marcadores (comparados pelo ponteiro): o valor vem do host na hora da consulta. */
+static const char HOST_CPU_NAME[] = "<nome do processador do host>";
+static const char HOST_CPU_MHZ[] = "<MHz do host>";
 
 #define HKEY_CLASSES_ROOT  0x80000000u
 #define HKEY_CURRENT_USER  0x80000001u
@@ -42,8 +47,10 @@ static const reg_value k_values[] = {
     {"HKLM\\Software\\CAPCOM\\RESIDENT EVIL 5", "GUID", REG_SZ, "", 0},
     {"HKLM\\Software\\CAPCOM\\RESIDENT EVIL 5", "launch", REG_DWORD, NULL, 1},
     {"HKCU\\Software\\CAPCOM\\RESIDENT EVIL 5", "language", REG_SZ, "1033", 0},
-    {"HKLM\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString", REG_SZ, "Intel(R) Core(TM)2 Duo CPU     E6850  @ 3.00GHz", 0},
-    {"HKLM\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "~MHz", REG_DWORD, NULL, 3000},
+    /* Nome e clock do processador do aparelho (host_cpu.c, resolvidos na consulta; o benchmark do jogo
+     * mostra este nome). VendorIdentifier e Identifier ficam com o que o CPUID do guest anuncia. */
+    {"HKLM\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString", REG_SZ, HOST_CPU_NAME, 0},
+    {"HKLM\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "~MHz", REG_DWORD, HOST_CPU_MHZ, 0},
     {"HKLM\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "VendorIdentifier", REG_SZ, "GenuineIntel", 0},
     {"HKLM\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "Identifier", REG_SZ, "x86 Family 6 Model 15 Stepping 11", 0},
 };
@@ -126,6 +133,10 @@ static void a_RegQueryValueExA(CPU *c)
         c->eax = A32_ERROR_FILE_NOT_FOUND;
         return;
     }
+    reg_value host = *v;   /* valores do aparelho (marcadores HOST_CPU_*) */
+    if (v->sz == HOST_CPU_NAME) host.sz = re5_host_cpu_name();
+    else if (v->sz == HOST_CPU_MHZ) host.dword = re5_host_cpu_mhz();
+    v = &host;
     uint32_t need = v->type == REG_SZ ? (uint32_t)strlen(v->sz) + 1 : 4;
     if (type_va) memcpy(re5_g2h(type_va), &v->type, 4);
     uint32_t have = 0;

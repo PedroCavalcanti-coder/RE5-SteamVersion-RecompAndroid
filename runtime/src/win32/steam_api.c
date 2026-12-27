@@ -719,13 +719,14 @@ static void ach_table_load(void)
  * GameActivity; no PC no ambiente), a biblioteca conecta ao launcher; fora dele toda chamada é nula. As já
  * desbloqueadas antes desta sessão vão como "earlier" (o launcher as guarda, sem contar como Ranked). */
 #define RL_RECOMP_ID "re5-steamversion-recompandroid"
+#define RE5_PORT_VERSION "0.3"   /* = versionName do android/app/build.gradle (tests/python/test_versao.py) */
 
 static void rl_start(void)
 {
     static int started;
     if (started) return;
     started = 1;
-    rl_ach_set_info(RL_RECOMP_ID, "0.2.1");
+    rl_ach_set_info(RL_RECOMP_ID, RE5_PORT_VERSION);
     int on = rl_ach_init("", NULL, NULL);
     RE5_INFO("steam_api", "Recomp Achievements: %s", on ? "conectado ao RecompLauncher" : "sem RecompLauncher (nada a enviar)");
     for (uint32_t i = 0; i < g_nstats; i++)

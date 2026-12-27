@@ -37,5 +37,10 @@ uint32_t re5_lan_hud_rects(float w, float h, re5_lan_rect *out, uint32_t max);
 
 /* Aviso independente do renderizador (toast no Android, titulo da janela no PC). */
 void re5_lan_notice_show(const char *text, int kind);
+/* Banner nativo de pedido de entrada no host (botoes Aceitar/Recusar no Android; NULL oculta). */
+void re5_lan_pending_ui(const char *who);
+/* 1 = o pedido de entrada tem botoes proprios fora do quadro do jogo (banner do Android): o HUD nao o desenha
+ * nem reserva area de toque. re5_lan_pending_ui liga sozinho quando o banner aparece. */
+void re5_lan_set_native_prompt(int on);
 
 #endif

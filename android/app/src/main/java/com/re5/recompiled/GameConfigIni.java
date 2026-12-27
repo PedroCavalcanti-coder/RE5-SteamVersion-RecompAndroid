@@ -25,6 +25,9 @@ public final class GameConfigIni {
         } catch (Exception ignored) {}
     }
 
+    /** Pasta do config.ini. */
+    public File dir() { return file.getParentFile(); }
+
     /** O arquivo existe (o jogo cria na primeira vez que abre). */
     public boolean exists() { return file.isFile(); }
 

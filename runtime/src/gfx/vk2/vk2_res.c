@@ -173,6 +173,11 @@ static void layout_stage_src(VkImageLayout l, uint32_t read_stages, VkPipelineSt
         *acc = 0;
         break;
     default: /* GENERAL */
+        if (read_stages == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) {   /* só o vk2_mipgen.c leu ou gravou desde a última barreira */
+            *stg = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            *acc = VK_ACCESS_SHADER_WRITE_BIT;
+            break;
+        }
         *stg = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         *acc = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
         break;
@@ -214,6 +219,14 @@ static void layout_stage_dst(VkImageLayout l, VkPipelineStageFlags shader_stages
         *acc = 0;
         break;
     default: /* GENERAL */
+        if (shader_stages) {   /* quem usa a imagem agora é conhecido: não segurar o vértice do passe seguinte (Mali: 353 -> 173 us) */
+            *stg = shader_stages;
+            *acc = VK_ACCESS_SHADER_READ_BIT;
+            if (shader_stages & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) *acc |= VK_ACCESS_SHADER_WRITE_BIT;
+            if (shader_stages & VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
+                *acc |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            break;
+        }
         *stg = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
                VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -250,12 +263,65 @@ void vk2_img_mark_written(vk_image *im, uint32_t base_level, uint32_t level_coun
     }
 }
 
+/* RE5VK2_CLEAR_PARK (padrão 1; =0 volta ao passe só com Clear). Fora dos modos de diagnóstico que contam com o passe:
+ * tudo em GENERAL, fila de passes e oráculo TBDR. */
+int vk2_park_on(const vk_device *d)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RE5VK2_CLEAR_PARK");
+        on = e && *e && *e != '0';
+        RE5_INFO("vk2", "Clear sem draw guardado para o próximo passe do alvo: %s (RE5VK2_CLEAR_PARK=1 liga)", on ? "sim" : "não");
+    }
+    return on && !vk2_layout_general() && !d->pq_on && !d->tbdr.enabled;
+}
+
+/* Executa um Clear já tirado da tabela, fora de passe. */
+static void park_exec(vk_device *d, VkCommandBuffer cb, const vk2_parked *c)
+{
+    vk_image *im = c->im;
+    const VkImageLayout l = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    vk2_img_transition(d, cb, im, c->level, 1, c->layer, 1, l, 0);
+    VkImageSubresourceRange r = {0, c->level, 1, c->layer, 1};
+    if (c->asp & VK2_PARK_COLOR) {
+        VkClearColorValue v;
+        memcpy(v.float32, c->color, sizeof v.float32);
+        r.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        vkCmdClearColorImage(cb, im->image, l, &v, 1, &r);
+    } else {
+        const VkClearDepthStencilValue v = {c->z, c->stencil};
+        r.aspectMask = (c->asp & VK2_PARK_DEPTH ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (c->asp & VK2_PARK_STENCIL ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+        vkCmdClearDepthStencilImage(cb, im->image, l, &v, 1, &r);
+    }
+    vk2_img_mark_written(im, c->level, 1, c->layer, 1);
+    im->last_use = d->serial;
+    d->tm.park_exec++;
+}
+
+/* O sub-recurso fica "escrito" desde já: quem for amostrá-lo pede barreira, e a barreira executa o Clear. */
+void vk2_park_clear(vk_device *d, const vk2_parked *c)
+{
+    int dead = vk2_park_put(&d->park, c);
+    if (dead < 0) {   /* tabela cheia: o mais antigo sai agora (quem guarda está fora de passe) */
+        vk2_parked old = d->park.e[0];
+        vk2_park_take(&d->park, old.im, old.layer, old.level, NULL);
+        park_exec(d, vk2_cmd(d), &old);
+        dead = vk2_park_put(&d->park, c);
+    }
+    d->tm.park_n++;
+    d->tm.park_dead += (uint32_t)dead;
+    vk2_img_mark_written(c->im, c->level, 1, c->layer, 1);
+}
+
 void vk2_img_transition(vk_device *d, VkCommandBuffer cb, vk_image *im, uint32_t base_level, uint32_t level_count,
                           uint32_t base_layer, uint32_t layer_count, VkImageLayout new_layout,
                           VkPipelineStageFlags shader_stages)
 {
-    (void)d;
     if (!im || !im->sub_layouts || !level_count || !layer_count) return;
+    if (d->park.n) {   /* todo uso da imagem passa por aqui antes: é onde um Clear guardado vira trabalho de GPU */
+        vk2_parked c;
+        while (vk2_park_take_range(&d->park, im, base_layer, layer_count, base_level, level_count, &c)) park_exec(d, cb, &c);
+    }
     VkImageAspectFlags asp = aspect_of(im->fmt, 0);
     int is_ro = (new_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
                  new_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
@@ -353,6 +419,13 @@ void vk2_img_transition(vk_device *d, VkCommandBuffer cb, vk_image *im, uint32_t
     if (nb) vkCmdPipelineBarrier(cb, ss_union, ds_union, 0, 0, NULL, 0, NULL, nb, bars);
 }
 
+/* Imagem com STORAGE (mips por compute): as vistas BGRA8/sRGB têm de dizer que não gravam por shader. */
+static const void *view_usage(const vk_image *im, VkImageUsageFlags u, VkImageViewUsageCreateInfo *vu)
+{
+    *vu = (VkImageViewUsageCreateInfo){.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = u};
+    return im->stor_views ? vu : NULL;
+}
+
 int vk2_image_create(vk_device *d, vk_image *im, VkImageType type, const vk_format *fmt, uint32_t w, uint32_t h,
                        uint32_t depth, uint32_t levels, uint32_t layers, int cube, int rt, int ds)
 {
@@ -371,16 +444,17 @@ int vk2_image_create(vk_device *d, vk_image *im, VkImageType type, const vk_form
         }
         if (force32 && format_ok(d, VK_FORMAT_D32_SFLOAT_S8_UINT, need)) vf = VK_FORMAT_D32_SFLOAT_S8_UINT;
     }
+    const int no_bc = fmt->bw == 4 && !rt && !ds && vk2_profile_get()->bc_off;   /* RE5VK2_BC=0 */
     if (fmt->bw == 4 && !rt && !ds) {
         static int said;
         if (!said) {
             said = 1;
-            if (format_ok(d, vf, need)) RE5_INFO("vk2", "texturas DXT: BC nativo");
+            if (!no_bc && format_ok(d, vf, need)) RE5_INFO("vk2", "texturas DXT: BC nativo");
             else RE5_INFO("vk2", "texturas DXT: transcodificadas para ETC2/EAC (cache em disco, versão %u)",
                           (unsigned)RE5_TEX_CACHE_VERSION);
         }
     }
-    if (!format_ok(d, vf, need)) {
+    if (no_bc || !format_ok(d, vf, need)) {
         /* D24S8 não existe na AMD: D32F+S8, como a DXVK */
         if (vf == VK_FORMAT_D24_UNORM_S8_UINT && format_ok(d, VK_FORMAT_D32_SFLOAT_S8_UINT, need)) {
             vf = VK_FORMAT_D32_SFLOAT_S8_UINT;
@@ -444,10 +518,19 @@ int vk2_image_create(vk_device *d, vk_image *im, VkImageType type, const vk_form
         im->srgb_dropped = 1;
     }
 #endif
-    VkFormat views[2] = {vf, sv};
+    /* Alvo com mips que o jogo gera nível a nível: gravável por compute pela vista RGBA8 (vk2_mipgen.c). Perde a compressão
+     * de framebuffer, que nesses tamanhos não faz falta. */
+    const int mip = rt && !ds && type == VK_IMAGE_TYPE_2D && layers == (cube ? 6u : 1u) && vf == VK_FORMAT_B8G8R8A8_UNORM &&
+                    (levels > 1 ? w <= 1024 && h <= 1024 && vk2_mipgen_on(d) : !cube && vk2_quad_target_ok(w, h) && vk2_quad_on(d));
+    VkFormat views[3] = {vf, sv, VK_FORMAT_R8G8B8A8_UNORM};
+    if (mip && sv == VK_FORMAT_UNDEFINED) views[1] = VK_FORMAT_R8G8B8A8_UNORM;
     VkImageFormatListCreateInfo fl = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
-                                      .viewFormatCount = 2, .pViewFormats = views};
-    if (sv != VK_FORMAT_UNDEFINED) {
+                                      .viewFormatCount = mip && sv != VK_FORMAT_UNDEFINED ? 3u : 2u, .pViewFormats = views};
+    if (mip) {
+        ci.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;   /* o BGRA8 em si não aceita STORAGE */
+        ci.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    }
+    if (sv != VK_FORMAT_UNDEFINED || mip) {
         ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
 #if defined(__ANDROID__)
         if (d->has_fmt_list) ci.pNext = &fl;   /* Vulkan 1.1 sem VK_KHR_image_format_list: a lista é inválida */
@@ -473,12 +556,15 @@ int vk2_image_create(vk_device *d, vk_image *im, VkImageType type, const vk_form
     im->sub_dirty = calloc(nsub, sizeof *im->sub_dirty);
     im->sub_stages = calloc(nsub, sizeof *im->sub_stages);
     im->tbdr_subs = calloc(nsub, sizeof *im->tbdr_subs);
+    if (mip) im->stor_views = calloc(nsub, sizeof *im->stor_views);
     if (!im->sub_layouts || !im->sub_dirty || !im->sub_stages || !im->tbdr_subs)
         re5_fatal("vk2", "sem memória");
     for (size_t i = 0; i < nsub; i++) vk2_tbdr_sub_reset(&im->tbdr_subs[i]);
     if (usage & VK_IMAGE_USAGE_SAMPLED_BIT) {
+        VkImageViewUsageCreateInfo vu;
         VkImageViewCreateInfo vi = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .pNext = view_usage(im, VK_IMAGE_USAGE_SAMPLED_BIT, &vu),
             .image = im->image,
             .viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : type == VK_IMAGE_TYPE_3D ? VK_IMAGE_VIEW_TYPE_3D
                                                                                  : VK_IMAGE_VIEW_TYPE_2D,
@@ -526,8 +612,10 @@ VkImageView vk2_image_rt_view(vk_device *d, vk_image *im, uint32_t layer, uint32
 {
     VkImageView *v = &im->rt_views[layer * im->levels + level];
     if (*v) return *v;
+    VkImageViewUsageCreateInfo vu;
     VkImageViewCreateInfo vi = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .pNext = view_usage(im, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &vu),
         .image = im->image,
         .viewType = VK_IMAGE_VIEW_TYPE_2D,
         .format = im->vkf,
@@ -551,8 +639,10 @@ VkImageView vk2_image_sampled_view(vk_device *d, vk_image *im, int srgb)
 #endif
     if (!srgb || im->srgb == VK_FORMAT_UNDEFINED) return im->view;
     if (im->view_srgb) return im->view_srgb;
+    VkImageViewUsageCreateInfo vu;
     VkImageViewCreateInfo vi = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .pNext = view_usage(im, VK_IMAGE_USAGE_SAMPLED_BIT, &vu),
         .image = im->image,
         .viewType = im->layers == 6 && im->type == VK_IMAGE_TYPE_2D ? VK_IMAGE_VIEW_TYPE_CUBE
                   : im->type == VK_IMAGE_TYPE_3D                    ? VK_IMAGE_VIEW_TYPE_3D
@@ -568,12 +658,17 @@ VkImageView vk2_image_sampled_view(vk_device *d, vk_image *im, int srgb)
 void vk2_image_destroy(vk_device *d, vk_image *im)
 {
     if (!im->image) return;
+    vk2_late_forget(&d->late, im);
+    vk2_park_forget(&d->park, im);
     if (im->view_srgb) vk2_destroy_later(d, 3, (uint64_t)(uintptr_t)im->view_srgb, (vk_alloc){0});
     for (uint32_t i = 0; i < im->levels * im->layers; i++)
         if (im->rt_views && im->rt_views[i]) vk2_destroy_later(d, 3, (uint64_t)(uintptr_t)im->rt_views[i], (vk_alloc){0});
+    for (uint32_t i = 0; im->stor_views && i < im->levels * im->layers; i++)
+        if (im->stor_views[i]) vk2_destroy_later(d, 3, (uint64_t)(uintptr_t)im->stor_views[i], (vk_alloc){0});
     if (im->view) vk2_destroy_later(d, 3, (uint64_t)(uintptr_t)im->view, (vk_alloc){0});
     vk2_destroy_later(d, 2, (uint64_t)(uintptr_t)im->image, im->mem);
     free(im->rt_views);
+    free(im->stor_views);
     free(im->sub_layouts);
     free(im->sub_dirty);
     free(im->sub_stages);
@@ -583,6 +678,19 @@ void vk2_image_destroy(vk_device *d, vk_image *im)
 
 /* Sobe a região [x, y, z] x [w, h, depth] de `data` (linhas de `pitch` bytes, fatias de
  * `slice` bytes) para o nível/camada da imagem. */
+/* RE5VK2_UPLOAD_RO (padrão 1): a textura já sai do upload pronta para amostrar. Antes a condição olhava im->rt_views, que
+ * existe em toda imagem: a barreira nunca saía aqui e ficava para o primeiro draw, que dividia o passe da cena. */
+static int upload_ro(const vk_image *im)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RE5VK2_UPLOAD_RO");
+        on = e && *e && *e != '0';
+        RE5_INFO("vk2", "textura pronta para leitura já no upload: %s (RE5VK2_UPLOAD_RO=1 liga)", on ? "sim" : "não");
+    }
+    return on ? !im->attach : !im->rt_views;
+}
+
 static int upload_cb_on(void)
 {
     static int on = -1;
@@ -695,7 +803,7 @@ static void upload(vk_device *d, vk_image *im, uint32_t layer, uint32_t level, u
     vk2_img_mark_written(im, level, 1, layer, 1);
     vk2_tbdr_mark_external_write(&im->tbdr_subs[(size_t)layer * im->levels + level],
                                    RE5VK2_TBDR_COLOR | RE5VK2_TBDR_DEPTH | RE5VK2_TBDR_STENCIL);
-    if (!vk2_layout_general() && !im->rt_views && !im->fmt->depth) {
+    if (!vk2_layout_general() && upload_ro(im) && !im->fmt->depth) {
         vk2_img_transition(d, cb, im, level, 1, layer, 1,
                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                              VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
@@ -1439,6 +1547,14 @@ HRESULT vk2_shader_variant_try(vk_device *d, vk_shader *s, const vk2_dxso_varian
     }
     vk2_shader *out = &s->v[s->nv].info;
     if (vk2_dxso_compile(s->code, s->ndw, var, out, err, errsz) != 0) return E_FAIL;
+    if (out->pixel) {   /* RE5VK2_FP16: prova de uso no log (a tradução também roda nas threads do pré-aquecimento) */
+        static uint32_t nps, nrel, npp;
+        const uint32_t p = __atomic_add_fetch(&npp, out->n_pp, __ATOMIC_RELAXED), r = __atomic_add_fetch(&nrel, out->n_relaxed, __ATOMIC_RELAXED);
+        const uint32_t k = __atomic_add_fetch(&nps, 1, __ATOMIC_RELAXED);
+        if (k == 1 || k % 50 == 0)
+            RE5_INFO("vk2", "precisão reduzida (RE5VK2_FP16=0|1|2): %u resultados em FP16, de %u instruções _pp em %u pixel shaders%s", r, p, k,
+                     r ? "" : " (desligada ou sem uso até aqui)");
+    }
     VkShaderModuleCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
                                    .codeSize = out->nwords * 4, .pCode = out->spv};
     if (vkCreateShaderModule(d->dev, &ci, NULL, &s->v[s->nv].mod) != VK_SUCCESS) {

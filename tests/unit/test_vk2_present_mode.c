@@ -20,9 +20,9 @@ int main(void)
             vk2_present_modes("off", game, android, m);
             CHECK(same(m, IMM, MBX, FIF));
         }
-    /* como o jogo pedir: sem vsync -> IMMEDIATE; reserva FIFO no Android, MAILBOX no PC */
+    /* como o jogo pedir: sem vsync não pode cair no FIFO, que prende na taxa da tela */
     vk2_present_modes(NULL, 1, 1, m);
-    CHECK(same(m, IMM, FIF, FIF));
+    CHECK(same(m, IMM, MBX, FIF));
     vk2_present_modes("", 1, 0, m);
     CHECK(same(m, IMM, MBX, FIF));
     /* jogo com vsync: FIFO */

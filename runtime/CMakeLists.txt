@@ -59,7 +59,27 @@ else()
 endif()
 set(RE5_MARCH "${RE5_MARCH_DEFAULT}" CACHE STRING "-march= para o host x86-64 (vazio = padrão do compilador)")
 if(NOT MSVC)
-    if(RE5_PGO STREQUAL "gen")
+    # Android (Clang do NDK): o formato é outro. gen: o runtime grava o perfil em RE5_PGO_OUT (pgo.c);
+    # scripts/pgo_android.py puxa e junta com o llvm-profdata num .profdata; use: RE5_PGO_FILE aponta para ele.
+    set(RE5_PGO_FILE "${RE5_PGO_DIR}/re5.profdata" CACHE FILEPATH "Perfil juntado (.profdata) do PGO com Clang")
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang" AND RE5_PGO STREQUAL "gen")
+        # -disable-vp: sem o perfil de valores (alvo de cada chamada indireta), que pega trava e memória em
+        # cada uma das ~6 milhões de chamadas por segundo e não ajuda o dispatch_ic.
+        target_compile_options(re5_cpu INTERFACE -fprofile-generate "SHELL:-mllvm -disable-vp")
+        target_link_options(re5_cpu INTERFACE -fprofile-generate)
+        target_compile_definitions(re5_cpu INTERFACE RE5_PGO_CLANG_GEN=1)
+    elseif(CMAKE_C_COMPILER_ID MATCHES "Clang" AND RE5_PGO STREQUAL "use")
+        if(NOT EXISTS "${RE5_PGO_FILE}")
+            message(FATAL_ERROR "RE5_PGO=use sem o perfil: ${RE5_PGO_FILE} não existe (scripts/pgo_android.py juntar)")
+        endif()
+        # O hash na linha de comando recompila tudo quando o perfil muda, e aparece no log do jogo.
+        file(SHA256 "${RE5_PGO_FILE}" RE5_PGO_HASH)
+        string(SUBSTRING "${RE5_PGO_HASH}" 0 12 RE5_PGO_HASH)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${RE5_PGO_FILE}")
+        target_compile_options(re5_cpu INTERFACE "-fprofile-use=${RE5_PGO_FILE}" -Wno-profile-instr-unprofiled
+                               -Wno-profile-instr-out-of-date -Wno-backend-plugin)
+        target_compile_definitions(re5_cpu INTERFACE RE5_PGO_CLANG_USE="${RE5_PGO_HASH}")
+    elseif(RE5_PGO STREQUAL "gen")
         target_compile_options(re5_cpu INTERFACE -fprofile-generate -fprofile-update=atomic -fprofile-dir=${RE5_PGO_DIR})
         target_link_options(re5_cpu INTERFACE -fprofile-generate)
     elseif(RE5_PGO STREQUAL "use")
@@ -93,6 +113,11 @@ endif()
 # Cobertura de funções (RE5_COV, teclas F8/F9 com RE5_COV=1): uma leitura numa tabela de 11 MB a
 # cada chamada de função gerada, 5,8% do tempo do código gerado (perfil por linha, 28/10). Só para
 # depuração; vale para o runtime e o código gerado (interface do re5_cpu).
+# Sem o contador em cada chamada direta (só o modo paralelo, hle; thread.c recusa o outro).
+option(RE5_CALL_SAFEPOINT "Chamadas diretas do código gerado contam ncalls e cedem a vez (modo global do lock)" ON)
+if(NOT RE5_CALL_SAFEPOINT)
+    target_compile_definitions(re5_cpu INTERFACE RE5_CALL_NO_SAFEPOINT=1)
+endif()
 option(RE5_COVERAGE "Código gerado marca a cobertura de funções (RE5_COV)" OFF)
 if(RE5_COVERAGE)
     target_compile_definitions(re5_cpu INTERFACE RE5_COVERAGE=1)
@@ -100,11 +125,17 @@ endif()
 
 add_library(re5_runtime STATIC
     src/core/cpu_ext.c
+    src/core/host_cpu.c
+    src/core/ai_mod.c
+    src/core/menu_ext.c
+    src/core/port_config.c
+    src/core/port_tweaks.c
     src/core/crash.c
     src/core/dispatch.c
     src/core/guest_memory.c
     src/core/handle_table.c
     src/core/perf_hint.c
+    src/core/pgo.c
     src/core/image.c
     src/core/imports.c
     src/core/log.c
@@ -123,9 +154,15 @@ add_library(re5_runtime STATIC
     src/gfx/vk2/vk2_draw.c
     src/gfx/vk2/vk2_dxso.c
     src/gfx/vk2/vk2_etc2_pool.c
+    src/gfx/vk2/vk2_fg_dll.c
+    src/gfx/vk2/vk2_fg_dxbc.c
+    src/gfx/vk2/vk2_fg_graph.c
+    src/gfx/vk2/vk2_framegen.c
     src/gfx/vk2/vk2_fsr.c
+    src/gfx/vk2/vk2_mipgen.c
     src/gfx/vk2/vk2_fsr_math.c
     src/gfx/vk2/vk2_layout.c
+    src/gfx/vk2/vk2_profile.c
     src/gfx/vk2/vk2_res.c
     src/gfx/vk2/vk2_tbdr.c
     src/gfx/vk2/vk2_warm.c
@@ -174,10 +211,10 @@ endif()
 target_link_libraries(re5_runtime PRIVATE re5_d3d9_headers)
 # vk2 (RE5_GFX=vk2): só os headers do Vulkan (com Win32 e Android); o libvulkan é aberto em tempo de execução.
 set_source_files_properties(
-    src/gfx/vk2/vk2_ctx.c src/gfx/vk2/vk2_dev.c src/gfx/vk2/vk2_draw.c src/gfx/vk2/vk2_fsr.c src/gfx/vk2/vk2_res.c src/gfx/vk2/vk2_layout.c src/gfx/vk2/vk2_warm.c
+    src/gfx/vk2/vk2_ctx.c src/gfx/vk2/vk2_dev.c src/gfx/vk2/vk2_draw.c src/gfx/vk2/vk2_fg_graph.c src/gfx/vk2/vk2_framegen.c src/gfx/vk2/vk2_fsr.c src/gfx/vk2/vk2_mipgen.c src/gfx/vk2/vk2_res.c src/gfx/vk2/vk2_layout.c src/gfx/vk2/vk2_warm.c
     PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/dxvk-2.6.2/include/vulkan/include")
 if(WIN32)
-    target_link_libraries(re5_runtime PUBLIC ws2_32 iphlpapi winmm)   # sockets do Winsock; timeBeginPeriod do host
+    target_link_libraries(re5_runtime PUBLIC ws2_32 synchronization iphlpapi winmm)   # sockets do Winsock; timeBeginPeriod do host
 endif()
 
 # FFmpeg mínimo (asf + vc1/wmapro) para o wmvcore (etapa 4.5), compilado por

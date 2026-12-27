@@ -132,13 +132,16 @@ typedef struct {
 /* Canal confiavel sobre UDP (send_type >= 2): sequencia, ACK acumulativo e reenvio.
  * Sem isso o runtime tratava "reliable" como UDP puro: um pacote perdido ou fora de
  * ordem virava dessincronia (personagem deslizando, teleporte). */
-#define REL_WIN     64
-#define UNREL_DEPTH 24    /* nao confiaveis na fila por canal: o jogo le o mais novo, nao um atraso de segundos */
+#define REL_WIN        64
+#define UNREL_DEPTH    4     /* fila curta por canal: descarta posicoes velhas e evita lag acumulado entre FPS diferentes */
+#define P2P_POOL_SIZE  128   /* pool estatico sem malloc/free por pacote em gameplay */
+#define UNREL_PACE_CH  8     /* canais monitorados para pacing de pacotes nao-confiaveis em FPS alto */
 typedef struct { uint32_t seq, sent_ms; uint16_t len; uint8_t pkt[RE5_LAN_MAX_PACKET_SIZE]; } rel_out;
 typedef struct { int used; uint16_t channel, len; uint8_t data[RE5_LAN_MAX_PACKET_SIZE]; } rel_in;
 typedef struct {
     uint32_t tx_seq, rx_next, unrel_tx, unrel_last;
-    int      have_unrel, n_out;
+    int      have_unrel, n_out, ack_dirty;
+    uint32_t unrel_tx_ms[UNREL_PACE_CH];
     rel_out  out[REL_WIN];
     rel_in   in[REL_WIN];
 } lan_rel;
@@ -219,6 +222,9 @@ static struct {
     uint32_t           started, last_req;
 } g_pend;
 static int g_auto_accept;
+
+void steam_lan_set_auto_accept(int on) { __atomic_store_n(&g_auto_accept, on ? 1 : 0, __ATOMIC_RELEASE); }
+int  steam_lan_get_auto_accept(void)   { return __atomic_load_n(&g_auto_accept, __ATOMIC_ACQUIRE); }
 
 /* O pedido de entrada é UDP: repete até a resposta do host, desiste no prazo. */
 #define JOIN_RESEND_MS  300u
@@ -384,7 +390,7 @@ static void sock_fix_connreset(hsock_t s)
 
 static void sanitize_name(const char *in, char *out, size_t cap);
 static lan_peer *peer_find(uint64_t steam_id);
-static void write_identity(const char *path);
+static int write_identity(const char *path);
 static uint32_t lan_random(void);
 
 /* Avisos para o jogador (toast desenhado por lan_menu.c): quem quer entrar, quem
@@ -755,6 +761,8 @@ static void send_join_req(void)
     send_raw_udp(g_p2p_sock, &g_join.host, buf, sizeof buf);
 }
 
+static void send_keepalives(uint32_t now);
+
 /* Host: alguém pediu para entrar. O pedido pode chegar repetido (o cliente
  * reenvia até a resposta), então quem já é membro só recebe a confirmação de novo. */
 static void handle_join_req(const lan_hdr *h, const uint8_t *payload, size_t len, const struct sockaddr_in *from)
@@ -808,12 +816,18 @@ static void handle_join_req(const lan_hdr *h, const uint8_t *payload, size_t len
                 g_pend.started = now_ms;
                 RE5_INFO("steam_lan", "'%s #%u' pede para entrar: aguardando o host aceitar (F10) ou recusar (F11)", name,
                          (uint32_t)h->sender_steam_id);
+                {
+                    char who_buf[64];
+                    snprintf(who_buf, sizeof who_buf, "%s #%u", g_pend.name, (uint32_t)g_pend.id);
+                    re5_lan_pending_ui(who_buf);
+                }
             }
             g_pend.last_req = now_ms;
             resp_code = ENTER_PENDING;
         }
     } else {
         g_pend.active = 0;
+        re5_lan_pending_ui(NULL);
         int idx = g_active_lobby.member_count++;
         g_active_lobby.members[idx] = h->sender_steam_id;
         snprintf(g_active_lobby.member_names[idx], sizeof g_active_lobby.member_names[idx], "%s", name);
@@ -857,6 +871,7 @@ static void handle_join_req(const lan_hdr *h, const uint8_t *payload, size_t len
     }
     notice_push(2, "%s #%u entrou na sua sessao (%u/%u)", name, (uint32_t)h->sender_steam_id,
                 g_active_lobby.member_count, g_active_lobby.max_members);
+    send_keepalives(get_ticks_ms()); /* mede RTT imediatamente ao entrar */
     RE5_INFO("steam_lan", "Jogador '%s #%u' entrou no lobby (%u/%u)", name, (uint32_t)h->sender_steam_id,
              g_active_lobby.member_count, g_active_lobby.max_members);
 }
@@ -897,6 +912,7 @@ static void handle_join_resp(const lan_hdr *h, const uint8_t *payload, size_t le
             push_event(RE5_LAN_EVT_P2P_SESSION_REQUEST, 0, 0, h->sender_steam_id, 0, 0);
         }
         notice_push(2, "Entrou na sessao de %s #%u", g_active_lobby.owner_name, (uint32_t)g_active_lobby.owner_id);
+        send_keepalives(get_ticks_ms()); /* mede RTT imediatamente ao entrar */
         RE5_INFO("steam_lan", "Conectado ao lobby de '%s #%u'", g_active_lobby.owner_name,
                  (uint32_t)g_active_lobby.owner_id);
     } else {
@@ -1021,10 +1037,46 @@ static void rel_reset(lan_peer *p)
     if (p->rel) memset(p->rel, 0, sizeof *p->rel);
 }
 
+/* Pool estatico de mensagens P2P (evita malloc/free por pacote no loop de rede). */
+static lan_p2p_msg  g_p2p_pool[P2P_POOL_SIZE];
+static lan_p2p_msg *g_p2p_free;
+static int          g_p2p_pool_ready;
+static uint32_t     g_unrel_pace_ms = 12u; /* ~83 Hz max por canal (evita inundacao com FPS > 100) */
+
+static lan_p2p_msg *p2p_msg_alloc(void)
+{
+    if (!g_p2p_pool_ready) {
+        g_p2p_free = NULL;
+        for (int i = P2P_POOL_SIZE - 1; i >= 0; i--) {
+            g_p2p_pool[i].next = g_p2p_free;
+            g_p2p_free = &g_p2p_pool[i];
+        }
+        g_p2p_pool_ready = 1;
+    }
+    if (g_p2p_free) {
+        lan_p2p_msg *m = g_p2p_free;
+        g_p2p_free = m->next;
+        m->next = NULL;
+        return m;
+    }
+    return malloc(sizeof(lan_p2p_msg));
+}
+
+static void p2p_msg_free(lan_p2p_msg *m)
+{
+    if (!m) return;
+    if (m >= &g_p2p_pool[0] && m < &g_p2p_pool[P2P_POOL_SIZE]) {
+        m->next = g_p2p_free;
+        g_p2p_free = m;
+    } else {
+        free(m);
+    }
+}
+
 /* Fila de leitura do jogo. Nao confiavel: no maximo UNREL_DEPTH por canal (o mais velho cai). */
 static void p2p_enqueue(uint64_t from_id, uint16_t ch, const uint8_t *d, uint32_t len, int reliable)
 {
-    lan_p2p_msg *msg = malloc(sizeof(lan_p2p_msg));
+    lan_p2p_msg *msg = p2p_msg_alloc();
     if (!msg) return;
     msg->remote_id = from_id;
     msg->channel = ch;
@@ -1044,7 +1096,7 @@ static void p2p_enqueue(uint64_t from_id, uint16_t ch, const uint8_t *d, uint32_
             if (n < UNREL_DEPTH || !oldest) break;
             lan_p2p_msg *old = *oldest;
             *oldest = old->next;
-            free(old);
+            p2p_msg_free(old);
             g_st_qdrop++;
         }
     }
@@ -1059,6 +1111,18 @@ static void send_p2p_ack(const lan_peer *p, uint32_t next)
     fill_hdr((lan_hdr *)buf, PKT_P2P_ACK);
     memcpy(buf + sizeof(lan_hdr), &next, 4);
     send_raw_udp(g_p2p_sock, &p->addr, buf, sizeof buf);
+}
+
+/* Envia um unico ACK acumulativo por par ao fim de cada lote drenado do socket. */
+static void flush_pending_acks_locked(void)
+{
+    for (int i = 0; i < g_num_peers; i++) {
+        lan_rel *r = g_peers[i].rel;
+        if (r && r->ack_dirty) {
+            r->ack_dirty = 0;
+            send_p2p_ack(&g_peers[i], r->rx_next);
+        }
+    }
 }
 
 static void handle_p2p_ack(const lan_hdr *h, const uint8_t *payload, size_t len)
@@ -1132,7 +1196,7 @@ static void handle_p2p_data(const lan_hdr *h, const uint8_t *payload, size_t len
             memcpy(b->data, data, ph->payload_len);
         }
     }
-    send_p2p_ack(p, r->rx_next);
+    r->ack_dirty = 1;
 }
 
 /* Reenvia o que o par ainda nao confirmou. */
@@ -1141,9 +1205,9 @@ static void rel_tick(uint32_t now)
     for (int i = 0; i < g_num_peers; i++) {
         lan_rel *r = g_peers[i].rel;
         if (!r || !r->n_out) continue;
-        uint32_t rto = g_peers[i].rtt_ms > 0 ? (uint32_t)g_peers[i].rtt_ms * 2u + 20u : 120u;
-        if (rto < 50u) rto = 50u;
-        if (rto > 500u) rto = 500u;
+        uint32_t rto = g_peers[i].rtt_ms > 0 ? (uint32_t)g_peers[i].rtt_ms * 2u + 10u : 45u;
+        if (rto < 18u) rto = 18u;
+        if (rto > 300u) rto = 300u;
         for (int k = 0; k < r->n_out; k++) {
             if (now - r->out[k].sent_ms < rto) continue;
             send_raw_udp(g_p2p_sock, &g_peers[i].addr, r->out[k].pkt, r->out[k].len);
@@ -1197,6 +1261,7 @@ void steam_lan_answer_pending(int accept)
                  (uint32_t)g_pend.id);
     }
     lan_unlock();
+    re5_lan_pending_ui(NULL);
 }
 
 int steam_lan_coop_active(void)
@@ -1570,14 +1635,89 @@ static void poll_sockets_once(void)
             lan_unlock();
         }
     }
+
+    lan_lock();
+    flush_pending_acks_locked();
+    lan_unlock();
 }
+
+/* Drena o socket P2P ja sob lan_lock() para reduzir latencia no thread do jogo. */
+static void drain_p2p_locked(void)
+{
+    if (g_p2p_sock == HBAD_SOCK) return;
+    uint8_t buf[RE5_LAN_MAX_PACKET_SIZE];
+    struct sockaddr_in from;
+    for (;;) {
+#if defined(_WIN32)
+        int fromlen = sizeof from;
+        int n = recvfrom(g_p2p_sock, (char *)buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen);
+        if (n <= 0) {
+            int err = WSAGetLastError();
+            if (err == WSAECONNRESET) continue;
+            break;
+        }
+#else
+        socklen_t fromlen = sizeof from;
+        int n = recvfrom(g_p2p_sock, (char *)buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen);
+        if (n <= 0) break;
+#endif
+        parse_packet(buf, (size_t)n, &from);
+    }
+    flush_pending_acks_locked();
+}
+
+/* Espera por pacotes nos sockets UDP ate timeout_ms (acorda em microssegundos ao chegar pacote,
+ * eliminando o jitter de 6-15ms que Sleep(5) causava em rede local). */
+static void wait_sockets_ms(int timeout_ms)
+{
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    int maxfd = -1;
+    if (g_disc_sock != HBAD_SOCK) {
+        FD_SET(g_disc_sock, &rfds);
+#if !defined(_WIN32)
+        if ((int)g_disc_sock > maxfd) maxfd = (int)g_disc_sock;
+#endif
+    }
+    if (g_p2p_sock != HBAD_SOCK) {
+        FD_SET(g_p2p_sock, &rfds);
+#if !defined(_WIN32)
+        if ((int)g_p2p_sock > maxfd) maxfd = (int)g_p2p_sock;
+#endif
+    }
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = timeout_ms * 1000;
+#if defined(_WIN32)
+    (void)maxfd;
+    if (select(0, &rfds, NULL, NULL, &tv) < 0) re5_host_sleep_ms(1);
+#else
+    if (maxfd >= 0) select(maxfd + 1, &rfds, NULL, NULL, &tv);
+    else re5_host_sleep_ms(1);
+#endif
+}
+
+/* Quanto a thread da rede dorme no select. Pacote que chega acorda na hora de qualquer jeito; os 2 ms sao para o reenvio
+ * com alguem na sala, a entrada em curso e o Bluetooth (que nao tem socket no select). Sozinho, 2 ms eram 500 acordadas
+ * por segundo o tempo todo, no jogo e minimizado (A54, 2026-12-23: 3,6% de um nucleo). */
+/* Minimizado: com alguém na sala a rede segue devagar, só para a sessão não cair; sozinho, para de vez (nem anuncia a sala:
+ * ninguém entra num jogo parado). */
+int re5_lan_session_live(void) { return (g_has_active_lobby && g_active_lobby.member_count >= 2) || g_join.active; }
+
+int re5_lan_wait_ms(int members, int joining, int bt) { return members >= 2 || joining || bt ? 2 : 20; }
 
 static void lan_worker(void *arg)
 {
     (void)arg;
     re5_thread_set_host_name("re5-lan");
     uint32_t last_beacon_ms = 0;
+    uint32_t last_ka_ms = 0;
     while (g_running) {
+        const int bg = re5_k32_background(), live = re5_lan_session_live();
+        if (bg && !live) {
+            re5_host_sleep_ms(1000);
+            continue;
+        }
         poll_sockets_once();
 
         lan_lock();
@@ -1589,8 +1729,15 @@ static void lan_worker(void *arg)
             refresh_interfaces();
             g_iface_at = now;
         }
-        if (now - last_beacon_ms >= KEEPALIVE_MS) {
+        /* Nao dispara broadcast UDP a cada 1s quando a sala co-op ja esta cheia: no Wi-Fi,
+         * broadcast IPv4 derruba o AP para taxa multicast legada e gera travadas periodicas! */
+        int lobby_open = g_has_active_lobby && g_active_lobby.owner_id == g_local_steam_id &&
+                         g_active_lobby.joinable && g_active_lobby.member_count < g_active_lobby.max_members;
+        if (lobby_open && now - last_beacon_ms >= 2000u) {
             broadcast_beacon();
+            last_beacon_ms = now;
+        }
+        if (now - last_ka_ms >= KEEPALIVE_MS) {
             send_keepalives(now);
             if (g_have_srv && !g_lan_off) {
                 lan_hdr hello;
@@ -1602,7 +1749,7 @@ static void lan_worker(void *arg)
                     notice_push(3, "Servidor sem resposta");
                 }
             }
-            last_beacon_ms = now;
+            last_ka_ms = now;
         }
         check_member_timeouts(now);
         rel_tick(now);
@@ -1615,14 +1762,18 @@ static void lan_worker(void *arg)
                 notice_push(up ? 2 : 3, up ? "Bluetooth conectado" : "Bluetooth desconectado");
             }
         }
+        int pend_expired = 0;
         if (g_pend.active && g_pend.decision == 0 &&
             (now - g_pend.last_req > PEND_QUIET_MS || now - g_pend.started > PEND_MAX_MS)) {
             RE5_INFO("steam_lan", "Pedido de '%s #%u' expirou sem resposta", g_pend.name, (uint32_t)g_pend.id);
             g_pend.active = 0;
+            pend_expired = 1;
         }
+        const int wait = re5_lan_wait_ms(g_has_active_lobby ? g_active_lobby.member_count : 0, g_join.active, g_have_bt);
         lan_unlock();
+        if (pend_expired) re5_lan_pending_ui(NULL);
 
-        re5_host_sleep_ms(5);
+        wait_sockets_ms(bg ? 200 : wait);
     }
 }
 
@@ -1795,13 +1946,14 @@ static int read_identity(const char *path, uint32_t *id, char *name, size_t cap,
 #define LAN_EDIT_WHERE "dentro do jogo: F12 ou toque com tres dedos"
 #endif
 
-static void write_identity(const char *path)
+/* 1 = gravado. */
+static int write_identity(const char *path)
 {
     mkdir_parents(path);
     FILE *f = fopen(path, "w");
     if (!f) {
-        RE5_WARN("steam_lan", "Nao foi possivel gravar a identidade LAN em %s: o ID muda a cada execucao", path);
-        return;
+        RE5_WARN("steam_lan", "Nao foi possivel gravar a identidade LAN em %s", path);
+        return 0;
     }
     char hosts[128];
     manual_hosts_text(hosts, sizeof hosts);
@@ -1823,6 +1975,7 @@ static void write_identity(const char *path)
                "maq=%08x\n",
             LAN_EDIT_WHERE, RE5_LAN_MAX_NAME_LEN, g_local_name, g_local_country, hosts, g_srv_file, g_bt_file, g_file_id, machine_key());
     fclose(f);
+    return 1;
 }
 
 /* País padrão: o da localidade do sistema (pt_BR -> BR), senão US. */
@@ -1859,14 +2012,27 @@ static void load_identity(uint16_t base_p2p)
     int have_path = identity_path(g_identity_path, sizeof g_identity_path) == 0;
     if (!have_path) g_identity_path[0] = 0;
     int read_ok = have_path && read_identity(g_identity_path, &id, name, sizeof name, country, hosts, sizeof hosts);
-    /* Arquivo sem "maq" (versao antiga): fica como esta; o aviso de ID repetido em
-     * tempo de execucao cobre o caso de ele ter sido copiado de outro PC. */
+    /* O ID que está no arquivo NUNCA é trocado sozinho: ele é o account id do SteamID, e o save do jogo
+     * (SteamCloud\21690\savedata.bin) fica preso à conta que o gravou. Antes, uma chave de máquina diferente
+     * (pasta copiada de outro PC, nome do PC trocado) gerava um ID novo em silêncio e o save "sumia" - o
+     * SteamID do porte mudou de ...1003470 para ...0778247 entre 26/11 e 17/12 (logs) e o save de 27/11 deixou
+     * de valer. Agora só avisa e adota esta máquina; ID repetido na LAN continua avisado em tempo de execução,
+     * e quem quiser outro apaga a linha id=. */
+    int adopt = 0;
     if (read_ok && id && g_file_maq && g_file_maq != machine_key()) {
-        RE5_INFO("steam_lan", "Arquivo de identidade veio de outra maquina: gerando ID novo");
-        id = 0;   /* o nome e o pais ficam, o ID muda */
+        RE5_WARN("steam_lan", "Arquivo de identidade gravado em outra maquina (chave %08x, esta %08x): o ID %u fica "
+                 "(o save do jogo e dessa conta). Se dois aparelhos aparecerem com o mesmo ID na LAN, apague a "
+                 "linha id= de um deles.", g_file_maq, machine_key(), id);
+        adopt = 1;
     }
-    int need_write = have_path && (!read_ok || !id || !name[0] || !country[0]);
-    if (!id) id = RE5_LAN_ID_MIN + lan_random() % RE5_LAN_ID_SPAN;
+    int need_write = have_path && (adopt || !read_ok || !id || !name[0] || !country[0]);
+    if (!id) {
+        /* Sem arquivo que dê para gravar, um ID sorteado mudaria a cada execução (e o save junto): aí ele vem
+         * da chave da máquina, o mesmo sempre. Com arquivo, sorteado (no Android o nome da máquina é
+         * "localhost" em todo aparelho, e IDs iguais na LAN atrapalham). */
+        id = have_path ? RE5_LAN_ID_MIN + lan_random() % RE5_LAN_ID_SPAN
+                       : RE5_LAN_ID_MIN + mix32(machine_key() ^ 0x5EED5EEDu) % RE5_LAN_ID_SPAN;
+    }
     if (!name[0]) snprintf(name, sizeof name, "%s", LAN_DEFAULT_NAME);
     if (!country[0]) default_country(country);
     g_file_id = id;
@@ -1874,8 +2040,14 @@ static void load_identity(uint16_t base_p2p)
     snprintf(g_local_country, sizeof g_local_country, "%s", country);
     parse_manual_hosts(hosts);
     if (need_write) {
-        write_identity(g_identity_path);
-        RE5_INFO("steam_lan", "Identidade LAN criada em %s (editavel %s)", g_identity_path, LAN_EDIT_WHERE);
+        if (!write_identity(g_identity_path) && !read_ok) {
+            /* O sorteado não vai ficar gravado: troca pelo da chave da máquina, estável entre execuções. */
+            g_file_id = id = RE5_LAN_ID_MIN + mix32(machine_key() ^ 0x5EED5EEDu) % RE5_LAN_ID_SPAN;
+            RE5_WARN("steam_lan", "Identidade LAN sem arquivo gravavel: ID %u tirado da maquina (o mesmo a cada execucao)",
+                     id);
+        }
+        RE5_INFO("steam_lan", "Identidade LAN %s em %s (editavel %s)", adopt ? "atualizada" : "criada", g_identity_path,
+                 LAN_EDIT_WHERE);
     } else if (have_path) {
         RE5_INFO("steam_lan", "Identidade LAN lida de %s", g_identity_path);
     }
@@ -2016,10 +2188,18 @@ int steam_lan_init(void)
     {
         const char *aa = getenv("RE5_LAN_AUTO_ACCEPT");
         g_auto_accept = aa && *aa && *aa != '0';
+        const char *pm = getenv("RE5_LAN_UNREL_PACE_MS");
+        if (pm && *pm) {
+            int v = atoi(pm);
+            g_unrel_pace_ms = (v >= 0 && v <= 50) ? (uint32_t)v : 12u;
+        }
     }
-    {   /* DSCP EF: o Wi-Fi (WMM) poe o jogo na fila de voz, menos espera no ponto de acesso */
+    {   /* DSCP EF + buffers de 256 KB: evita perda de pacotes em rajadas de estado/inventario */
         int tos = 0xB8;
+        int sockbuf = 262144;
         setsockopt(g_p2p_sock, IPPROTO_IP, IP_TOS, (const char *)&tos, sizeof tos);
+        setsockopt(g_p2p_sock, SOL_SOCKET, SO_RCVBUF, (const char *)&sockbuf, sizeof sockbuf);
+        setsockopt(g_p2p_sock, SOL_SOCKET, SO_SNDBUF, (const char *)&sockbuf, sizeof sockbuf);
     }
 
     load_identity(base_p2p);
@@ -2065,7 +2245,7 @@ void steam_lan_shutdown(void)
     lan_p2p_msg *msg = g_p2p_queue;
     while (msg) {
         lan_p2p_msg *next = msg->next;
-        free(msg);
+        p2p_msg_free(msg);
         msg = next;
     }
     g_p2p_queue = NULL;
@@ -2496,6 +2676,16 @@ int steam_lan_send_p2p(uint64_t remote_id, const void *data, uint32_t len, int s
         lan_unlock();
         return 0;
     }
+    /* Em FPS desbloqueado (120-240 FPS), evita inundar um par mais lento com pacotes
+     * nao-confiaveis redundantes no mesmo canal (padrao 12 ms ~= 83 Hz max por canal). */
+    if (!reliable && g_unrel_pace_ms > 0u && channel >= 0 && channel < UNREL_PACE_CH) {
+        uint32_t now = get_ticks_ms();
+        if (r->unrel_tx_ms[channel] != 0u && (now - r->unrel_tx_ms[channel]) < g_unrel_pace_ms) {
+            lan_unlock();
+            return 1;
+        }
+        r->unrel_tx_ms[channel] = now;
+    }
 
     uint8_t buf[RE5_LAN_MAX_PACKET_SIZE];
     lan_hdr *h = (lan_hdr *)buf;
@@ -2533,6 +2723,7 @@ int steam_lan_send_p2p(uint64_t remote_id, const void *data, uint32_t len, int s
 int steam_lan_is_p2p_available(uint32_t *msg_size, int channel)
 {
     lan_lock();
+    if (!g_p2p_queue) drain_p2p_locked();
     lan_p2p_msg *msg = g_p2p_queue;
     while (msg) {
         if (msg->channel == (uint16_t)channel) {
@@ -2552,6 +2743,7 @@ int steam_lan_read_p2p(void *dest, uint32_t dest_len, uint32_t *msg_size, uint64
     if (!dest || dest_len == 0) return 0;
 
     lan_lock();
+    if (!g_p2p_queue) drain_p2p_locked();
     lan_p2p_msg **prev = &g_p2p_queue;
     lan_p2p_msg *msg = g_p2p_queue;
     while (msg) {
@@ -2562,7 +2754,7 @@ int steam_lan_read_p2p(void *dest, uint32_t dest_len, uint32_t *msg_size, uint64
             if (remote_id) *remote_id = msg->remote_id;
 
             *prev = msg->next;
-            free(msg);
+            p2p_msg_free(msg);
             lan_unlock();
             return 1;
         }

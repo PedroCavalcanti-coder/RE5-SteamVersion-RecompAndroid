@@ -59,6 +59,7 @@ typedef struct {
     uint16_t  const_f;
     uint8_t   uses_i, uses_b;
     uint32_t  locs;             /* VS: locations que o shader escreve; PS: as que lê (vk2_dxso_location). A ligação VS->PS confere os dois */
+    uint16_t  n_pp, n_relaxed;  /* PS: instruções com _pp no bytecode; resultados que saíram com precisão reduzida (RE5VK2_FP16) */
     uint8_t   uses_rel;
     uint8_t   uses_kill;        /* PS descarta pixel (texkill ou alpha test) */         /* lê c[] por endereçamento relativo (skinning: c[a0.x + n]) */
 } vk2_shader;

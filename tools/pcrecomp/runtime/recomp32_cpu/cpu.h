@@ -123,6 +123,12 @@ typedef struct {
      * copies an overlapping buffer downwards with `std; rep movsd`. Modelling
      * it as always-forward made strrchr return NULL and memmove replicate. */
     uint32_t df;
+    /* Host pointers of the thread that owns this CPU, so the hot host paths
+     * (indirect dispatch, thunks) need no thread-local lookup: on Android each
+     * one is a call through a TLS descriptor. NULL = the host falls back to
+     * TLS (re5: re5_thread_attach fills them, RE5_CPU_LOCAL=0 does not). */
+    void *host_thread;
+    void *host_trail;
 } CPU;
 
 /* ESI/EDI step of one string element: +size, or -size with DF=1. */

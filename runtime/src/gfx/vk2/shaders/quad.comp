@@ -1,0 +1,103 @@
+#version 450
+// Quads de tela cheia do RE5 por compute (vk2_quad.h), na ordem de contas do bytecode do jogo:
+//   0 copia        PS 44BD752E, 5B351147, C9006E7B
+//   1 relevo       PS 14639B32: textura de efeito (effect\rtt) no formato de relevo (x no alfa, y no verde)
+//   2 media 16     PS C24F92C0 + VS 9570109D: luminancia media (LogScene), 64 -> 16 -> 4
+//   3 log 4        PS 2E7C75F4 + VS 3154D3B6: luminancia da cena em log, 1/4 da tela
+//   4 reducao RGBM PS B0A8DCA8: niveis do cubo de reflexo recem-capturado
+//   5 grava RGBM   PS 4BF1D23C
+// O destino e a vista RGBA8 de uma imagem BGRA8: por isso a troca de canais no fim.
+#ifdef REF_FRAG   // tools/gpu_passes: a mesma conta num passe, com a coordenada interpolada, para comparar imagem e tempo
+layout(location = 0) in vec2 uv[4];
+layout(location = 0) out vec4 col;
+#else
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D o;
+#endif
+layout(set = 0, binding = 0) uniform sampler2D s;
+layout(push_constant) uniform P {
+    vec4 t[4];      // por amostra: u0, du, v0, dv
+    vec2 texel;     // media 16: gXfScreen.zw
+    ivec2 size;
+    float k;        // gXfLHDRDecodeFactor
+    float lod;      // 0 = filtro de ampliacao, 1 = de reducao (a imagem de origem so tem um nivel)
+    int mode;
+} p;
+
+#ifdef REF_FRAG
+vec2 at(int n, ivec2 i) { return uv[n]; }
+vec4 tex(vec2 c) { return texture(s, c); }
+#else
+vec2 at(int n, ivec2 i) { return vec2(p.t[n].x + p.t[n].y * float(i.x), p.t[n].z + p.t[n].w * float(i.y)); }
+vec4 tex(vec2 c) { return textureLod(s, c, p.lod); }
+#endif
+
+// numero com sinal em 24 bits espalhado em RGBA8
+float unpack24(vec4 c)
+{
+    float a = c.w - 0.5;
+    float sg = (-a >= 0.0 ? 0.0 : 1.0) + (a >= 0.0 ? 0.0 : -1.0);
+    return dot(c.xyz, vec3(uintBitsToFloat(0x3B7F0001u), uintBitsToFloat(0x377F0001u), uintBitsToFloat(0x3F7F0001u))) * sg;
+}
+vec4 pack24(float sum, float mul)
+{
+    float sg = sum >= 0.0 ? 0.0 : -1.0;
+    float x = sum * mul;
+    sg = sg + (-x >= 0.0 ? 0.0 : 1.0) + 1.0;
+    x = abs(x) * 256.0;
+    float f = fract(x), a = x - f;
+    f *= 256.0;
+    float g = fract(f);
+    const float n = uintBitsToFloat(0x3B808081u);   // 1/255
+    return vec4((f - g) * n, g, a * n, sg * 0.5);
+}
+float loglum(vec4 c)
+{
+    float l = dot(vec3(0.299, 0.587, 0.114), c.xyz * p.k) + 1e-5;
+    return log2(abs(l)) * uintBitsToFloat(0x3F317218u);
+}
+vec3 rgbm(vec4 c) { return c.xyz * (c.w - uintBitsToFloat(0x3B808081u) >= 0.0 ? 1.0 / c.w : 255.0); }
+vec4 enc_rgbm(vec3 c)
+{
+    float i = 1.0 / max(max(c.x, c.z), max(c.y, 1.0));
+    return vec4(c * i, i);
+}
+
+void main()
+{
+#ifdef REF_FRAG
+    const ivec2 i = ivec2(0);
+#else
+    ivec2 i = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(i, p.size))) return;
+#endif
+    vec4 c;
+    if (p.mode == 2) {
+        vec2 b = at(0, i);
+        float r = unpack24(tex(b + p.texel * vec2(0.0, 0.25)));   // a mesma ordem de somas do jogo
+        r += unpack24(tex(b));
+        for (int n = 2; n < 16; n++) r += unpack24(tex(b + p.texel * (vec2(float(n >> 2), float(n & 3)) * 0.25)));
+        c = pack24(r, 0.0625);
+    } else if (p.mode == 3) {
+        float r = loglum(tex(at(1, i)));
+        r += loglum(tex(at(0, i)));
+        r += loglum(tex(at(2, i)));
+        r += loglum(tex(at(3, i)));
+        c = pack24(r, 0.0009765625);
+    } else if (p.mode == 4) {
+        vec3 r = rgbm(tex(at(1, i)));
+        r += rgbm(tex(at(0, i)));
+        r += rgbm(tex(at(2, i)));
+        r += rgbm(tex(at(3, i)));
+        c = enc_rgbm(r * 0.25);
+    } else {
+        c = tex(at(0, i));
+        if (p.mode == 1) c = vec4(1.0, (c.y * 2.0 - 1.0) * 0.5 + 0.5, 1.0, (c.x * 2.0 - 1.0) * 0.5 + 0.5);
+        else if (p.mode == 5) c = enc_rgbm(c.xyz * p.k);
+    }
+#ifdef REF_FRAG
+    col = c;
+#else
+    imageStore(o, i, c.bgra);
+#endif
+}

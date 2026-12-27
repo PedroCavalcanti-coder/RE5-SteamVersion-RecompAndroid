@@ -6,8 +6,15 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Android%20ARM64-blue.svg)](#how-to-install-android)
 [![Graphics](https://img.shields.io/badge/Graphics-Direct3D%209%20%E2%86%92%20Vulkan%20(vk2%20%2F%20DXVK)-orange.svg)](#graphics)
-[![Version](https://img.shields.io/badge/Version-0.2-green.svg)](https://github.com/PedroCavalcanti-coder/RE5-SteamVersion-RecompAndroid/releases)
+[![Version](https://img.shields.io/badge/Version-0.3-green.svg)](https://github.com/PedroCavalcanti-coder/RE5-SteamVersion-RecompAndroid/releases)
 [![License](https://img.shields.io/badge/License-MIT%20(tooling%20%26%20runtime)-lightgrey.svg)](#legal)
+
+> ### ⚠️ Before you download
+> **1. The game files alone are not enough.** You also need the **clean executable** from your own copy (`re5dx9.clean.exe`): the game is compiled
+> for your phone from it. Without it you can't play, and this project does not provide it.
+>
+> **2. Every new app version needs the game compiled again.** The fixes live inside the compiled code. Many people used the old version's code in
+> the new APK, and bugs that were already fixed kept happening. Since 0.3 the app refuses code from another version. Your saves and game files are not affected.
 
 A **static recompilation** of *Resident Evil 5: Gold Edition* (Steam, `re5dx9.exe`, x86 PE32) into portable C,
 running natively on **Android ARM64** with Vulkan — no Wine, no Box64, no dynamic emulation.
@@ -30,6 +37,8 @@ The picture and video above are from **version 0.1** (Dimensity 7030, DXVK, 1280
 game's own benchmark). **0.2 reaches up to ~2x that frame rate on some phones** (the author's measurements; they vary with
 device, driver and settings). On a Galaxy A54 (Mali-G68) the benchmark now shows **45 fps in area 1 and 32 fps in area 2**.
 The renderer that gives the most fps is the native **Vulkan 1.1 backend (vk2)**.
+
+See what changed in 0.3 in the [release notes](docs/RELEASE_NOTES_0.3.md) (Portuguese).
 
 ## What's new in 0.2
 
@@ -59,19 +68,19 @@ You need **your own legally purchased copy of *Resident Evil 5: Gold Edition* (S
 
 **Step by step**
 
-1. From the [**Releases**](https://github.com/PedroCavalcanti-coder/RE5-SteamVersion-RecompAndroid/releases) page, version 0.2, download **`re5_port_0.2.apk`** and **`RE5Builder_0.2_windows-x64.zip`**.
+1. From the [**Releases**](https://github.com/PedroCavalcanti-coder/RE5-SteamVersion-RecompAndroid/releases) page, version 0.3, download **`re5_port_0.3.apk`** and **`RE5Builder_0.3_windows-x64.zip`**.
 2. **On the PC:** extract the RE5Builder zip (keep the folder intact) and run **`RE5Builder.exe`**.
    - In "1", pick `re5dx9.clean.exe` (or the folder that has it).
    - In "2", pick where to save `RE5-jogo-decompilado.zip`.
    - Click **Decompilar o jogo** (decompile the game) and wait (~15–25 min). It never modifies your files and deletes its temporaries at the end.
    - Windows may show an "unknown publisher" warning (the program is unsigned): *More info → Run anyway*.
-3. **On the phone:** install `re5_port_0.2.apk` (allow unknown sources) and open the app.
+3. **On the phone:** install `re5_port_0.3.apk` (allow unknown sources) and open the app.
 4. Under **Instalar o jogo** (install the game), pick the `.zip` or `.rar` of the game folder (it must contain `nativePC_MT`). Wait for the extraction.
 5. Copy `RE5-jogo-decompilado.zip` to the phone. In the **Jogo decompilado** (decompiled game) card, tap **Escolher o zip do jogo decompilado…** and pick it.
    The card shows **Pronto** (ready) when the code matches your executable.
 6. Tap **JOGAR** (play).
 
-> Updated the app? If the card warns about "another app version (ABI)", generate `RE5-jogo-decompilado.zip` again with the current RE5Builder.
+> **Updated the app?** Compile the game again (on the phone or with the same version of RE5Builder). The app warns you and keeps PLAY locked while the code is from another version.
 
 **RecompLauncher (optional, Windows only):** RE5Builder ships with a `recomplauncher.json`. In [RecompLauncher](https://recomplauncher.com),
 install this project, pick your `re5dx9.clean.exe` and press Play: RE5Builder opens with it already chosen, and `RE5-jogo-decompilado.zip` lands in the
@@ -104,13 +113,13 @@ Devices must be on the **same Wi-Fi network**. One creates the room, the others 
 
 ## Status and limitations
 
-**Version 0.2 (alpha).** Playable from start to finish on several devices, with real limitations:
+**Version 0.3 (alpha).** Playable from start to finish on several devices, with real limitations:
 
 - Custom GPU driver: **Adreno only**. A Turnip driver on a **Mali** GPU does not work (the app refuses it).
 - **Mali** GPUs can be stuck at 60 fps (vertical sync); on **Snapdragon + DXVK** characters may appear in T-pose with the stock driver.
 - Returning from the background during gameplay can cause problems on some devices.
 - The APK is signed with the **debug** key.
-- **Native Windows** is not part of the 0.2 release: build from source (see [Building](#building)).
+- **Native Windows** is not part of the 0.3 release: build from source (see [Building](#building)).
 
 Details, numbers and evidence: [docs/STATUS.md](docs/STATUS.md) (in Portuguese).
 

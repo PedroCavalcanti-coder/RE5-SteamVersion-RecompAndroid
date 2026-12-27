@@ -16,6 +16,10 @@
 
 #include "check.h"
 #include "re5/runtime.h"
+#include "re5/log.h"
+#include "re5/stats.h"
+#include "re5/thread.h"
+#include "../../runtime/src/core/host_sync.h"
 
 const re5_func_entry re5_lifted_table[1];
 const uint32_t re5_lifted_count = 0;
@@ -261,7 +265,7 @@ static void test_threads(void)
     call("EnterCriticalSection", 1, cs);
     uint32_t waiter = re5_thunk_new("teste!cs_waiter", cs_waiter_fn, 4, NULL);
     h = call("CreateThread", 6, 0u, 0u, waiter, 0u, 0u, 0u);
-    call("SleepEx", 2, 30u, 0u);   /* a outra thread chega no Enter e entra na fila */
+    for (int i = 0; i < 2000 && !re5_k32_cs_contend_count(cs); i++) call("SleepEx", 2, 1u, 0u);   /* a outra entra na fila */
     CHECK_EQ_U32(g_cs_in, 0);
     call("LeaveCriticalSection", 1, cs);
     if (!re5_guest_lock_mode_hle()) {
@@ -468,6 +472,162 @@ static void test_herd(void)
     call("CloseHandle", 1, g_ev_pong);
 }
 
+/* RE5_PROFILE: durante um WaitFor* a thread anota o 1º handle, quantos são e quem deu o último
+ * sinal nele (re5_thread.wait_*), e zera o handle ao sair. O perfil só lê esses campos. */
+static volatile uint32_t g_wp_ev;
+static re5_thread *volatile g_wp_thr;
+static volatile uint32_t g_wp_after = 0xFFFFFFFFu;
+
+static void wait_probe_fn(CPU *c)
+{
+    g_wp_thr = re5_thread_current();
+    uint32_t a[2] = {g_wp_ev, 0xFFFFFFFFu};
+    c->eax = k32_call("WaitForSingleObject", 2, a);
+    g_wp_after = re5_thread_current()->wait_h;
+}
+
+static void test_wait_probe(void)
+{
+    g_wp_ev = call("CreateEventA", 4, 0u, 1u, 0u, 0u);   /* manual, não sinalizado */
+    CHECK_EQ_U32(call("SetEvent", 1, g_wp_ev), 1);       /* o último sinal é desta thread... */
+    CHECK_EQ_U32(call("ResetEvent", 1, g_wp_ev), 1);     /* ...e o evento volta a não sinalizado */
+    uint32_t probe = re5_thunk_new("teste!espera_anotada", wait_probe_fn, 4, NULL);
+    re5_thunk_set_flags(probe, RE5_THUNK_NOLOCK);
+    uint32_t h = call("CreateThread", 6, 0u, 0u, probe, 0u, 0u, 0u);
+    int seen = 0;
+    for (int i = 0; i < 2000 && !seen; i++) {
+        re5_thread *t = g_wp_thr;
+        if (t && t->wait_h == g_wp_ev) {
+            seen = 1;
+            CHECK_EQ_U32(t->wait_n, 1);
+            CHECK_EQ_U32(t->wait_sig, re5_thread_current()->tid);
+        } else {
+            call("Sleep", 1, 1u);
+        }
+    }
+    CHECK(seen);
+    CHECK_EQ_U32(call("SetEvent", 1, g_wp_ev), 1);
+    CHECK_EQ_U32(call("WaitForSingleObject", 2, h, 5000u), 0);
+    CHECK_EQ_U32(g_wp_after, 0);                          /* saiu da espera: handle zerado */
+    call("CloseHandle", 1, h);
+    call("CloseHandle", 1, g_wp_ev);
+}
+
+/* RE5_WAIT_SPIN_US: o giro antes de dormir não muda o que o WaitFor* devolve - timeout curto
+ * continua timeout (e não volta antes do giro acabar sem motivo), sinal dado durante o giro é
+ * pego, e o pingue-pongue do test_herd segue sem perder sinal. Roda com RE5_WAIT_SPIN_US=200
+ * (tests/CMakeLists.txt, teste kernel32_spin); sem a variável, o giro fica desligado. */
+static void test_wait_spin(void)
+{
+    const char *e = getenv("RE5_WAIT_SPIN_US");
+    if (!e || !*e) return;
+    uint32_t ev = call("CreateEventA", 4, 0u, 0u, 0u, 0u);   /* auto-reset */
+    CHECK_EQ_U32(call("WaitForSingleObject", 2, ev, 5u), 0x102);   /* WAIT_TIMEOUT */
+    CHECK_EQ_U32(call("WaitForSingleObject", 2, ev, 0u), 0x102);
+    CHECK_EQ_U32(call("SetEvent", 1, ev), 1);
+    CHECK_EQ_U32(call("WaitForSingleObject", 2, ev, 0xFFFFFFFFu), 0);   /* pronto: nem gira */
+    CHECK_EQ_U32(call("WaitForSingleObject", 2, ev, 5u), 0x102);        /* auto-reset consumiu */
+    call("CloseHandle", 1, ev);
+    test_herd();   /* 2000 trocas de bastão entre duas threads, agora girando */
+}
+
+/* O job system do RE5 (FUN_00427450, Ghidra): para cada worker, ResetEvent(terminei) + SetEvent(comece);
+ * a principal espera todos com WaitForMultipleObjects(WaitAll). Aqui 7 workers, eventos "comece"
+ * automáticos e "terminei" manuais, FJ_ROUNDS lotes: nenhum sinal perdido (cada lote conta 7 jobs e o
+ * WaitAll volta antes do prazo) e o custo por lote, em µs, sai no log para comparar implementações.
+ * Mais uma thread "ladra" que tira sem g_mu um evento automático disputado com um WaitAll (o caminho
+ * de devolução do WaitAll, unacquire). */
+#define FJ_WORKERS 7
+#define FJ_ROUNDS 3000
+static volatile uint32_t g_fj_go[FJ_WORKERS], g_fj_done[FJ_WORKERS], g_fj_stop;
+static volatile uint32_t g_fj_jobs;
+
+static void fj_worker_fn(CPU *c)
+{
+    uint32_t i = re5_arg(c, 0);
+    for (;;) {
+        uint32_t w[2] = {g_fj_go[i], 0xFFFFFFFFu}, s[1] = {g_fj_done[i]};
+        k32_call("WaitForSingleObject", 2, w);
+        if (g_fj_stop) break;
+        __atomic_add_fetch(&g_fj_jobs, 1u, __ATOMIC_SEQ_CST);
+        k32_call("SetEvent", 1, s);
+    }
+    c->eax = 0;
+}
+
+static volatile uint32_t g_st_ev, g_st_stop, g_st_taken;
+static void stealer_fn(CPU *c)
+{
+    while (!g_st_stop) {
+        uint32_t w[2] = {g_st_ev, 0u};
+        if (k32_call("WaitForSingleObject", 2, w) == 0) {
+            __atomic_add_fetch(&g_st_taken, 1u, __ATOMIC_SEQ_CST);
+            uint32_t s[1] = {g_st_ev};
+            k32_call("SetEvent", 1, s);   /* devolve: o WaitAll do outro lado ainda precisa dele */
+        }
+    }
+    c->eax = 0;
+}
+
+static void test_forkjoin(void)
+{
+    uint32_t thunk = re5_thunk_new("teste!fj_worker", fj_worker_fn, 4, NULL);
+    re5_thunk_set_flags(thunk, RE5_THUNK_NOLOCK);
+    uint32_t hs[FJ_WORKERS], done_arr = gbuf(4 * FJ_WORKERS);
+    g_fj_stop = 0;
+    g_fj_jobs = 0;
+    for (uint32_t i = 0; i < FJ_WORKERS; i++) {
+        g_fj_go[i] = call("CreateEventA", 4, 0u, 0u, 0u, 0u);     /* automático */
+        g_fj_done[i] = call("CreateEventA", 4, 0u, 1u, 0u, 0u);   /* manual */
+        wr32(done_arr + 4 * i, g_fj_done[i]);
+    }
+    for (uint32_t i = 0; i < FJ_WORKERS; i++) hs[i] = call("CreateThread", 6, 0u, 0u, thunk, i, 0u, 0u);
+    uint64_t t0 = re5_stat_now_ns();
+    int ok = 1;
+    for (uint32_t r = 0; r < FJ_ROUNDS && ok; r++) {
+        for (uint32_t i = 0; i < FJ_WORKERS; i++) {
+            call("ResetEvent", 1, g_fj_done[i]);
+            call("SetEvent", 1, g_fj_go[i]);
+        }
+        ok = call("WaitForMultipleObjects", 4, FJ_WORKERS, done_arr, 1u, 5000u) == 0;
+        ok = ok && __atomic_load_n(&g_fj_jobs, __ATOMIC_SEQ_CST) == (r + 1) * FJ_WORKERS;
+    }
+    uint64_t dt = re5_stat_now_ns() - t0;
+    CHECK(ok);
+    RE5_INFO("teste", "fork-join %u workers: %u lotes em %.1f ms = %.1f µs por lote (giro %s)", FJ_WORKERS, FJ_ROUNDS,
+             dt / 1e6, dt / 1e3 / FJ_ROUNDS, getenv("RE5_WAIT_SPIN_US") ? getenv("RE5_WAIT_SPIN_US") : "padrão");
+    g_fj_stop = 1;
+    for (uint32_t i = 0; i < FJ_WORKERS; i++) call("SetEvent", 1, g_fj_go[i]);
+    for (uint32_t i = 0; i < FJ_WORKERS; i++) {
+        CHECK_EQ_U32(call("WaitForSingleObject", 2, hs[i], 5000u), 0);
+        call("CloseHandle", 1, hs[i]);
+        call("CloseHandle", 1, g_fj_go[i]);
+        call("CloseHandle", 1, g_fj_done[i]);
+    }
+
+    /* WaitAll com um evento automático que outra thread tira e devolve sem parar. */
+    g_st_ev = call("CreateEventA", 4, 0u, 0u, 1u, 0u);        /* automático, sinalizado */
+    uint32_t man = call("CreateEventA", 4, 0u, 1u, 1u, 0u);   /* manual, sinalizado */
+    uint32_t pair = gbuf(8);
+    wr32(pair, g_st_ev);
+    wr32(pair + 4, man);
+    uint32_t st = re5_thunk_new("teste!ladra", stealer_fn, 4, NULL);
+    re5_thunk_set_flags(st, RE5_THUNK_NOLOCK);
+    g_st_stop = 0;
+    uint32_t hst = call("CreateThread", 6, 0u, 0u, st, 0u, 0u, 0u);
+    int all_ok = 1;
+    for (int r = 0; r < 2000 && all_ok; r++) {
+        all_ok = call("WaitForMultipleObjects", 4, 2u, pair, 1u, 5000u) == 0;
+        call("SetEvent", 1, g_st_ev);   /* devolve o automático que o WaitAll consumiu */
+    }
+    CHECK(all_ok);
+    g_st_stop = 1;
+    CHECK_EQ_U32(call("WaitForSingleObject", 2, hst, 5000u), 0);
+    call("CloseHandle", 1, hst);
+    call("CloseHandle", 1, g_st_ev);
+    call("CloseHandle", 1, man);
+}
+
 /* Sleep com a granularidade do Windows (k32_guest_sleep_us): fora do Windows, Sleep(n>0) dura
  * n ms + 1 tique (os laços de Sleep(1) do jogo rodam a ~500/s como no PC, não a ~1000/s). */
 uint64_t k32_guest_sleep_us(uint32_t ms);
@@ -510,7 +670,8 @@ static void test_clock_pause(void)
     re5_k32_clock_pause(1);
     call("QueryPerformanceCounter", 1, q + 8);
     uint32_t tk0 = call("GetTickCount", 0);
-    call("Sleep", 1, 60u);
+    CHECK(re5_k32_background());
+    re5_host_sleep_ms(60);   /* um Sleep do jogo aqui pararia até a volta: test_background_park */
     call("QueryPerformanceCounter", 1, q + 16);
     CHECK(call("GetTickCount", 0) == tk0);
     re5_k32_clock_pause(0);
@@ -522,6 +683,29 @@ static void test_clock_pause(void)
     CHECK(c == b);   /* congelado durante a pausa */
     CHECK(d > c);
     CHECK(d - c < 500000u);   /* 10 MHz: menos de 50 ms depois da volta (o Sleep de 60 ms não conta) */
+}
+
+/* Minimizado, a thread do jogo em laço de Sleep para de acordar (bateria) e segue quando a janela volta. */
+static void test_background_park(void)
+{
+    g_spin_stop = 0;
+    g_spin_count = 0;
+    uint32_t spin = re5_thunk_new("teste!spin_bg", spin_fn, 4, NULL);
+    uint32_t h = call("CreateThread", 6, 0u, 0u, spin, 0u, 0u, 0u);
+    for (int i = 0; i < 1000 && g_spin_count < 3; i++) call("SleepEx", 2, 1u, 0u);
+    CHECK(g_spin_count >= 3);
+    re5_k32_clock_pause(1);
+    re5_host_sleep_ms(30);   /* a volta em curso termina */
+    uint32_t n = g_spin_count;
+    re5_host_sleep_ms(80);
+    CHECK_EQ_U32(g_spin_count, n);
+    re5_k32_clock_pause(0);
+    CHECK(!re5_k32_background());
+    for (int i = 0; i < 1000 && g_spin_count < n + 3; i++) call("SleepEx", 2, 1u, 0u);
+    CHECK(g_spin_count >= n + 3);
+    g_spin_stop = 1;
+    CHECK_EQ_U32(call("WaitForSingleObject", 2, h, 0xFFFFFFFFu), 0);
+    CHECK_EQ_U32(call("CloseHandle", 1, h), 1);
 }
 
 static void test_nls(void)
@@ -813,11 +997,15 @@ int main(int argc, char **argv)
     test_threads();
     test_hle();
     test_herd();
+    test_wait_probe();
+    test_wait_spin();
+    test_forkjoin();
     test_cs_stress();
     test_nls();
     test_env();
     test_sleep();
     test_clock_pause();
+    test_background_park();
     if (argc > 1) test_files(argv[1]);
 
     /* winmm: timeGetTime anda com o GetTickCount; timeBeginPeriod valida 1..1000 ms. */

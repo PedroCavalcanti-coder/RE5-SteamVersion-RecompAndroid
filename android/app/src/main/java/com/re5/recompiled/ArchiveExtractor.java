@@ -93,7 +93,7 @@ public class ArchiveExtractor {
 
     // ------------------------------------------------------------------ o arquivo escolhido
 
-    private enum Kind { RAR, ZIP, UNKNOWN }
+    private enum Kind { RAR, ZIP, SEVENZ, UNKNOWN }
 
     /** Nome mostrado pelo seletor (o último trecho do Uri não é o nome). */
     private static String displayName(Context c, Uri uri) {
@@ -118,10 +118,11 @@ public class ArchiveExtractor {
             int n = 0, r;
             while (n < 4 && (r = in.read(h, n, 4 - n)) > 0) n += r;
             if (n == 4 && h[0] == 'R' && h[1] == 'a' && h[2] == 'r' && h[3] == '!') return Kind.RAR;
+            if (SevenZip.isSevenZip(h, n)) return Kind.SEVENZ;
             if (n >= 2 && h[0] == 'P' && h[1] == 'K') return Kind.ZIP;
         } catch (IOException ignored) {}
         String f = nameFallback == null ? "" : nameFallback.toLowerCase();
-        return f.endsWith(".rar") ? Kind.RAR : f.endsWith(".zip") ? Kind.ZIP : Kind.UNKNOWN;
+        return f.endsWith(".rar") ? Kind.RAR : f.endsWith(".zip") ? Kind.ZIP : f.endsWith(".7z") ? Kind.SEVENZ : Kind.UNKNOWN;
     }
 
     private static String need(long bytes) {
@@ -130,7 +131,6 @@ public class ArchiveExtractor {
 
     public void extractArchive(Context context, Uri archiveUri, String directFilePath, File targetDir, Callback callback) {
         new Thread(() -> {
-            File tempRar = null;
             try {
                 if (!targetDir.exists() && !targetDir.mkdirs()) {
                     callback.onError(L.t("Não foi possível criar a pasta: ") + targetDir.getAbsolutePath());
@@ -148,16 +148,21 @@ public class ArchiveExtractor {
                     kind = sniff(in, fileName);
                 }
                 if (kind == Kind.UNKNOWN) {
-                    callback.onError(L.t("Formato não reconhecido: ") + fileName + L.t(". Use um arquivo .rar ou .zip com a pasta do jogo."));
+                    callback.onError(L.t("Formato não reconhecido: ") + fileName + L.t(". Use um arquivo .rar, .zip ou .7z com a pasta do jogo."));
                     return;
                 }
 
+                if (kind == Kind.SEVENZ) {
+                    if (directFilePath == null) callback.onError(needDirect());
+                    else extract7z(new File(directFilePath), targetDir, callback);
+                    return;
+                }
                 if (kind == Kind.RAR) {
                     String rarPath = directFilePath;
                     if (rarPath == null) {
-                        tempRar = copyToCache(context, archiveUri, callback);
-                        if (tempRar == null) return;   // erro já avisado
-                        rarPath = tempRar.getAbsolutePath();
+                        // Nunca copiar o .rar antes: eram três vezes o tamanho do jogo ao mesmo tempo (rar, cópia e jogo).
+                        callback.onError(needDirect());
+                        return;
                     }
                     extractRarNative(context, rarPath, targetDir, callback);
                 } else {
@@ -173,56 +178,47 @@ public class ArchiveExtractor {
                 Log.e(TAG, "Falha na extração", e);
                 callback.onError(L.t("Erro na descompactação: ") + e);
             } finally {
-                if (tempRar != null && tempRar.exists()) tempRar.delete();
+                File old = new File(context.getCacheDir(), "import_temp.rar");   // sobra das versões que copiavam
+                if (old.exists() && !old.delete()) Log.w(TAG, "não apaguei " + old);
             }
         }).start();
     }
 
-    /** Copia o RAR escolhido no seletor para o cache (o unrar precisa de um caminho). null = erro avisado. */
-    private File copyToCache(Context context, Uri uri, Callback callback) throws IOException {
-        long size = uriSize(context, uri);
-        File dir = context.getCacheDir();
-        if (size > 0 && dir.getUsableSpace() < size + (64L << 20)) {
-            callback.onError(L.t("Sem espaço para copiar o arquivo: precisa de ") + need(size) + L.t(" livres e há ")
-                    + need(dir.getUsableSpace()) + ". " + L.t("Se o arquivo estiver em Download, use \"Extrair Download/game.rar\" (não copia)."));
-            return null;
-        }
-        File tempRar = new File(dir, "import_temp.rar");
-        callback.onPhase(L.t("Copiando o arquivo (1 de 2)…"));
-        try (InputStream in = context.getContentResolver().openInputStream(uri);
-             FileOutputStream out = new FileOutputStream(tempRar)) {
-            if (in == null) {
-                callback.onError(L.t("Não foi possível abrir o arquivo."));
-                return null;
-            }
-            byte[] buf = new byte[BUFFER_SIZE];
-            int r;
-            long copied = 0;
-            ExtractProgress.Throttle tick = new ExtractProgress.Throttle(300);
-            while ((r = in.read(buf)) != -1) {
-                if (isCancelled) {
-                    callback.onError(L.t("Cancelado."));
-                    return null;
+    private static String needDirect() {
+        return L.t("O app extrai direto do arquivo, sem copiar. Permita o acesso a todos os arquivos e escolha um que esteja no armazenamento do aparelho, não na nuvem.");
+    }
+
+    private void extract7z(File archive, File targetDir, Callback callback) throws IOException {
+        callback.onPhase(L.t("Extraindo arquivos do jogo…"));
+        ExtractProgress.Throttle tick = new ExtractProgress.Throttle(300);
+        SevenZip.Result r;
+        try {
+            r = SevenZip.extract(archive, targetDir, MARGIN, (name, files, done, total) -> {
+                if (name.isEmpty() || tick.ready(System.nanoTime() / 1_000_000)) {
+                    callback.onBytes(done, total);
+                    callback.onProgress(name, files, ExtractProgress.permille(done, total));
                 }
-                out.write(buf, 0, r);
-                copied += r;
-                if (tick.ready(System.nanoTime() / 1_000_000)) {
-                    callback.onBytes(copied, size);
-                    callback.onProgress(need(copied) + (size > 0 ? L.t(" de ") + need(size) : ""), 0,
-                            ExtractProgress.permille(copied, size));
-                }
-            }
-            callback.onBytes(copied, size);
+                return !isCancelled;
+            });
+        } catch (SevenZip.NoSpace e) {
+            callback.onError(L.t("Sem espaço para extrair: precisa de ") + need(e.need) + L.t(" livres e há ")
+                    + need(targetDir.getUsableSpace()) + L.t(". Libere espaço e tente de novo."));
+            return;
+        } catch (OutOfMemoryError | org.apache.commons.compress.MemoryLimitException e) {
+            callback.onError(L.t("Este .7z precisa de mais memória do que o aparelho dá ao app. Compacte de novo com um dicionário menor, ou use .zip ou .rar."));
+            return;
         } catch (IOException e) {
-            tempRar.delete();
-            throw e;
+            if (!SevenZip.needsPassword(e)) throw e;
+            callback.onError(L.t("O arquivo tem senha. Compacte de novo sem senha."));
+            return;
         }
-        if (size > 0 && tempRar.length() != size) {
-            callback.onError(L.t("A cópia veio incompleta (") + need(tempRar.length()) + L.t(" de ") + need(size)
-                    + L.t("). Escolha o arquivo de novo."));
-            return null;
+        if (r.cancelled) {
+            callback.onError(L.t("Extração cancelada pelo usuário."));
+            return;
         }
-        return tempRar;
+        if (!r.skipped.isEmpty()) Log.w(TAG, "não extraídos do .7z (o celular não usa): " + r.skipped);
+        organizeExtractedFolder(targetDir);
+        callback.onSuccess(r.files, r.bytes);
     }
 
     private void extractRarNative(Context context, String rarPath, File targetDir, Callback callback) throws Exception {

@@ -12,8 +12,8 @@ android {
         applicationId 'com.re5.recompiled'
         minSdk 29
         targetSdk 35
-        versionCode 3
-        versionName '0.2.1'
+        versionCode 100
+        versionName '0.3'
 
         ndk {
             abiFilters 'arm64-v8a'
@@ -47,6 +47,8 @@ dependencies {
     implementation 'com.google.android.material:material:1.12.0'
     implementation 'androidx.documentfile:documentfile:1.0.1'
     implementation 'com.github.junrar:junrar:7.5.5'
+    implementation 'org.apache.commons:commons-compress:1.27.1'   // .7z (SevenZip.java)
+    implementation 'org.tukaani:xz:1.10'                          // LZMA/LZMA2 do .7z
 
     // Testes de JVM (gradlew testDebugUnitTest): validação do pacote de driver de GPU. O org.json do android.jar é só
     // um esqueleto, então a implementação real vem como dependência de teste.

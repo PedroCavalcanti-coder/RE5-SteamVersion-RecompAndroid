@@ -1,0 +1,24 @@
+#version 450
+// Um nivel de mip do RE5 por compute (vk2_mipgen.c). modo 0 = PS AF2736C2 (copia com o filtro do jogo);
+// modo 1 = PS 8AA4F37A (relevo: x no alfa, y no verde; aplica a escala c1.x e renormaliza).
+// O destino e a vista RGBA8 de uma imagem BGRA8: por isso a troca de canais no fim.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D t;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D o;
+layout(push_constant) uniform P { vec4 uv; ivec2 size; float lod; float scale; int mode; } p;   // uv = u0, du, v0, dv
+void main()
+{
+    ivec2 i = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(i, p.size))) return;
+    vec4 c = textureLod(t, vec2(p.uv.x + p.uv.y * float(i.x), p.uv.z + p.uv.w * float(i.y)), p.lod);
+    if (p.mode == 1) {
+        vec3 a = c.xyw + vec3(-0.517647088, -0.509803951, -0.5);
+        a += a;
+        float x = a.z * a.x, y = a.y;
+        float z = sqrt(abs(1.0 - x * x - y * y));
+        vec3 n = vec3(x * p.scale, y * p.scale, z);
+        n *= inversesqrt(max(dot(n, n), 1.17549435e-38));
+        c = vec4(1.0, n.y * 0.5 + 0.5, 1.0, n.x * 0.5 + 0.5);
+    }
+    imageStore(o, i, c.bgra);
+}

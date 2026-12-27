@@ -25,6 +25,7 @@
 #include "vk2_core.h"
 #include "vk2_blit_spv.h"
 #include "vk2_fsr.h"
+#include "vk2_framegen.h"
 #include "vk2_present_mode.h"
 #include "re5/d3d9_bridge.h"
 #include "re5/vk_loader.h"
@@ -34,6 +35,7 @@
 #include "re5/guest_memory.h"
 #include "re5/stats.h"
 #include "re5/thread.h"
+#include "re5/display_rate.h"
 
 static void pcache_save(vk_device *d);
 static void pcache_save_ex(vk_device *d, int wait);
@@ -213,6 +215,12 @@ static void timing_tick(vk_device *d)
             n += snprintf(buf + n, sizeof buf - (size_t)n, " %s %u", d->tm.pw_name[i], d->tm.pw_n[i]);
         RE5_INFO("vk2", "%s", buf);
     }
+    if (d->tm.passes && d->tm.presents) {
+        const double q = d->tm.presents;
+        RE5_INFO("vk2", "economia de passes por quadro: barreiras adiantadas %.1f | Clears guardados %.1f, dobrados no loadOp %.1f, à parte %.1f, mortos %.1f | reabertos so com outra profundidade %.1f | trocados por compute %.1f | abertos sem a profundidade %.1f",
+                 d->tm.eager / q, d->tm.park_n / q, d->tm.park_load / q, d->tm.park_exec / q, d->tm.park_dead / q, d->tm.reopen_ds / q,
+                 d->tm.computes / q, d->tm.ds_drop / q);
+    }
     if (d->pt.pool && d->pt.passes) {
         /* os 6 tamanhos de alvo que mais gastaram GPU */
         char buf[900];
@@ -234,6 +242,7 @@ static void timing_tick(vk_device *d)
     d->pt.passes = d->pt.dropped = d->pt.nby = 0;
     memset(d->tm.pw_n, 0, sizeof d->tm.pw_n);
     memset(d->tm.pd_hist, 0, sizeof d->tm.pd_hist);
+    d->tm.eager = d->tm.park_n = d->tm.park_load = d->tm.park_exec = d->tm.park_dead = d->tm.reopen_ds = d->tm.computes = d->tm.ds_drop = 0;
     d->tm.pw_used = d->tm.reopen = d->tm.reopen_mrt = d->tm.lazy_kept = 0;
     d->tm.t0 = now;
     d->tm.acquire = d->tm.fence = d->tm.inflight = d->tm.submit = d->tm.qpresent = d->tm.pq_ns = d->tm.mutex = d->tm.gpu = 0;
@@ -277,13 +286,30 @@ static HRESULT STDMETHODCALLTYPE d_GetAdapterIdentifier(IDirect3D9 *self, UINT a
 {
     return INNER(self)->lpVtbl->GetAdapterIdentifier(INNER(self), a, f, id);
 }
+/* Android: a DXVK só anuncia 60 Hz; cada resolução é repetida para as taxas reais do aparelho, e o menu do jogo
+ * passa a oferecê-las. No PC (sem RE5_DISPLAY_RATES) nada muda. */
+static int display_rates(const int **out)
+{
+    static int r[RE5_MAX_RATES], n;
+    if (!n) {
+        const char *e = getenv("RE5_DISPLAY_RATES");
+        if (e && *e) n = re5_parse_rates(e, r);
+        else r[0] = 0, n = 1;
+    }
+    if (out) *out = r;
+    return n;
+}
 static UINT STDMETHODCALLTYPE d_GetAdapterModeCount(IDirect3D9 *self, UINT a, D3DFORMAT f)
 {
-    return INNER(self)->lpVtbl->GetAdapterModeCount(INNER(self), a, f);
+    return INNER(self)->lpVtbl->GetAdapterModeCount(INNER(self), a, f) * (UINT)display_rates(NULL);
 }
 static HRESULT STDMETHODCALLTYPE d_EnumAdapterModes(IDirect3D9 *self, UINT a, D3DFORMAT f, UINT m, D3DDISPLAYMODE *dm)
 {
-    return INNER(self)->lpVtbl->EnumAdapterModes(INNER(self), a, f, m, dm);
+    const int *r;
+    const UINT n = (UINT)display_rates(&r);
+    HRESULT hr = INNER(self)->lpVtbl->EnumAdapterModes(INNER(self), a, f, m / n, dm);
+    if (SUCCEEDED(hr) && dm && r[m % n]) dm->RefreshRate = (UINT)r[m % n];
+    return hr;
 }
 static HRESULT STDMETHODCALLTYPE d_GetAdapterDisplayMode(IDirect3D9 *self, UINT a, D3DDISPLAYMODE *dm)
 {
@@ -318,6 +344,12 @@ static HRESULT STDMETHODCALLTYPE d_CheckDeviceFormat(IDirect3D9 *self, UINT a, D
 static HRESULT STDMETHODCALLTYPE d_CheckDeviceMultiSampleType(IDirect3D9 *self, UINT a, D3DDEVTYPE t, D3DFORMAT f,
                                                               BOOL w, D3DMULTISAMPLE_TYPE m, DWORD *q)
 {
+    /* O vk2 não tem MSAA (vk2_res.c aborta ao criar a superfície). Repassar a pergunta à DXVK, que tem, fazia o menu do
+     * jogo oferecer 2x/4x/8x e o jogo fechar ao confirmar (A54, 2026-12-22). */
+    if (m > D3DMULTISAMPLE_NONMASKABLE) {
+        if (q) *q = 0;
+        return D3DERR_NOTAVAILABLE;
+    }
     return INNER(self)->lpVtbl->CheckDeviceMultiSampleType(INNER(self), a, t, f, w, m, q);
 }
 static HRESULT STDMETHODCALLTYPE d_CheckDepthStencilMatch(IDirect3D9 *self, UINT a, D3DDEVTYPE t, D3DFORMAT af,
@@ -638,7 +670,10 @@ static void submit(vk_device *d, VkSemaphore wait, VkSemaphore signal)
         s->ucmd_open = 0;
     }
     cbs[ncb++] = s->cmd;
-    VkPipelineStageFlags ws = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    const VkPipelineStageFlags ws1 = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, ws[2] = {ws1, ws1};
+    const VkSemaphore waits[2] = {wait, d->fg_wait}, signals[2] = {signal, d->fg_signal};
+    const uint32_t nw = wait ? d->fg_wait ? 2u : 1u : 0u, nsg = signal ? d->fg_signal ? 2u : 1u : 0u;
+    d->fg_wait = d->fg_signal = VK_NULL_HANDLE;
     VkSubmitInfo si[2];
     memset(si, 0, sizeof si);
     uint32_t nsi = 0;
@@ -648,19 +683,19 @@ static void submit(vk_device *d, VkSemaphore wait, VkSemaphore signal)
         VK_CHECK(vkEndCommandBuffer(s->pcmd));
         s->pcmd_open = 0;
         si[nsi++] = (VkSubmitInfo){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = ncb, .pCommandBuffers = cbs};
-        si[nsi++] = (VkSubmitInfo){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1, .pWaitSemaphores = &wait,
-                                   .pWaitDstStageMask = &ws, .commandBufferCount = 1, .pCommandBuffers = &s->pcmd,
-                                   .signalSemaphoreCount = signal ? 1u : 0u, .pSignalSemaphores = &signal};
+        si[nsi++] = (VkSubmitInfo){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = nw, .pWaitSemaphores = waits,
+                                   .pWaitDstStageMask = ws, .commandBufferCount = 1, .pCommandBuffers = &s->pcmd,
+                                   .signalSemaphoreCount = nsg, .pSignalSemaphores = signals};
     } else {
         if (s->pcmd_open) {   /* RE5VK2_SPLIT_PRESENT=0: o blit volta ao fim do mesmo lote */
             VK_CHECK(vkEndCommandBuffer(s->pcmd));
             s->pcmd_open = 0;
             cbs[ncb++] = s->pcmd;
         }
-        si[nsi++] = (VkSubmitInfo){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = wait ? 1u : 0u,
-                                   .pWaitSemaphores = &wait, .pWaitDstStageMask = &ws, .commandBufferCount = ncb,
-                                   .pCommandBuffers = cbs, .signalSemaphoreCount = signal ? 1u : 0u,
-                                   .pSignalSemaphores = &signal};
+        si[nsi++] = (VkSubmitInfo){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = nw,
+                                   .pWaitSemaphores = waits, .pWaitDstStageMask = ws, .commandBufferCount = ncb,
+                                   .pCommandBuffers = cbs, .signalSemaphoreCount = nsg,
+                                   .pSignalSemaphores = signals};
     }
     uint64_t t0 = tm_now(d);
     re5_mutex_lock(&d->qmu);
@@ -975,6 +1010,7 @@ static vk2_swap_req swap_req(const vk_device *d)
 {
     vk2_swap_req r = {{VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_FIFO_KHR}, 3,
                           d->pp.BackBufferWidth, d->pp.BackBufferHeight};
+    if (vk2_framegen_requested()) r.min_images = VK2_FRAMEGEN_IMAGES;   /* dois quadros por Present, com folga */
     /* Ordem e motivos em vk2_present_mode.h. Android, como o jogo pedir: IMMEDIATE se o driver expõe, senão FIFO
      * (o carregador faz MAILBOX trocando o intervalo da BufferQueue e o vkQueuePresentKHR ficava preso até a GPU
      * acabar o quadro, 5 imagens; RE5VK2_PRESENT=off usa o MAILBOX assim mesmo, com o present na thread própria).
@@ -996,6 +1032,13 @@ static vk2_swap_req swap_req(const vk_device *d)
  * TRANSFER_DST nas imagens (Adreno), o Present desenha em vez de copiar (present_pipe_create). */
 static void swapchain_adopt(vk_device *d, const vk2_swapchain *sc)
 {
+    /* O contexto entrega até VK2_MAX_SWAP_IMAGES. Aqui cabiam 8: com 10 imagens (issue #15) done[8] caía em acquired[0]. */
+#define SWAP_FITS(v) _Static_assert(sizeof d->v / sizeof d->v[0] >= sizeof sc->images / sizeof sc->images[0], #v " menor que a swapchain")
+    SWAP_FITS(images);
+    SWAP_FITS(image_views);
+    SWAP_FITS(swap_layouts);
+    SWAP_FITS(done);
+#undef SWAP_FITS
     d->swap = sc->swapchain;
     d->swap_format = sc->format;
     d->swap_extent = sc->extent;
@@ -1013,6 +1056,7 @@ static void swapchain_adopt(vk_device *d, const vk2_swapchain *sc)
     vkGetPhysicalDeviceFormatProperties(d->phys, d->swap_format, &fp);
     d->can_blit_to_swap = d->swap_has_transfer_dst && ((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0);
     present_pipe_create(d);
+    vk2_framegen_on_swapchain(d);   /* RE5VK2_FRAMEGEN=1 (senão não faz nada) */
     vk2_fsr_on_swapchain(d);   /* RE5VK2_FSR=1: pipelines do FSR para este formato (senão não faz nada) */
     RE5_INFO("vk2", "swapchain %ux%u, formato %d, %u imagens, %s (apresentação: %s)", d->swap_extent.width,
              d->swap_extent.height, (int)d->swap_format, d->nimages,
@@ -1253,7 +1297,9 @@ static void present_worker(void *arg)
         VkResult r = vkQueuePresentKHR(d->queue, &pi);
         re5_mutex_unlock(&d->qmu);
         uint64_t dt = re5_stat_now_ns() - t0;
-        if (r < 0 && r != VK_ERROR_OUT_OF_DATE_KHR) re5_fatal("vk2", "vkQueuePresentKHR -> %s", vk2_result(r));
+        /* superfície perdida: o Android fechou a janela com este quadro a caminho; o portão (d3d9_host.c) cuida do resto */
+        if (r < 0 && r != VK_ERROR_OUT_OF_DATE_KHR && r != VK_ERROR_SURFACE_LOST_KHR)
+            re5_fatal("vk2", "vkQueuePresentKHR -> %s", vk2_result(r));
         re5_mutex_lock(&d->pq.mu);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) d->pq.stale = 1;
         if (r == VK_SUBOPTIMAL_KHR) d->pq.subopt++;
@@ -1299,6 +1345,7 @@ static int present_drain(vk_device *d)
 static void device_idle(vk_device *d)
 {
     present_drain(d);
+    vk2_framegen_drain(d);
     re5_mutex_lock(&d->qmu);
     vkDeviceWaitIdle(d->dev);
     re5_mutex_unlock(&d->qmu);
@@ -1417,7 +1464,7 @@ static void surface_follow(vk_device *d)
 /* HUD de co-op (ping, pedido de entrada, avisos): o runtime monta retangulos opacos (re5_lan_hud_rects), aqui
  * viram pixels na CPU, num staging do envio atual, e sao copiados por cima da imagem da swapchain depois do blit
  * do quadro. Sem shader nem pipeline: nao depende do pipeline fixo que o vk2 nao tem. */
-#define HUD_MAX_RECTS 192
+#define HUD_MAX_RECTS 4096
 #define HUD_PANELS    4
 static void vk2_hud_record(vk_device *d, VkCommandBuffer pcb, VkImage img)
 {
@@ -1449,7 +1496,7 @@ static void vk2_hud_record(vk_device *d, VkCommandBuffer pcb, VkImage img)
         if (bx1 > W) bx1 = W;
         if (by1 > H) by1 = H;
         const int pw = bx1 - bx0, ph = by1 - by0;
-        if (pw <= 0 || ph <= 0 || (long)pw * ph > 1600 * 260) continue;
+        if (pw <= 0 || ph <= 0 || (long)pw * ph > 4096 * 640) continue;
 
         VkBuffer buf = VK_NULL_HANDLE;
         VkDeviceSize off = 0;
@@ -1512,10 +1559,51 @@ static int vk2_hud_pending(vk_device *d)
     return re5_lan_hud_rects((float)d->swap_extent.width, (float)d->swap_extent.height, rects, HUD_MAX_RECTS) != 0;
 }
 
+/* O quadro gerado -> a imagem da swapchain idx, pelo mesmo caminho do real (FSR, blit ou desenho) e com o HUD de co-op. */
+static void present_generated(vk_device *d, VkCommandBuffer pcb, uint32_t idx)
+{
+    const VkImage img = d->images[idx];
+    const vk2_framegen_src g = vk2_framegen_output(d);
+    const vk2_fsr_src fs = {NULL, g.view, g.w, g.h};
+    VkImageLayout last = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkPipelineStageFlags st = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    VkAccessFlags acc = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    if (vk2_fsr_requested() && vk2_fsr_record_view(d, pcb, &fs, img, d->image_views[idx])) {
+        /* pronto */
+    } else if (d->can_blit_to_swap) {
+        image_barrier(pcb, img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                      VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkImageBlit blit = {
+            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .srcOffsets = {{0, 0, 0}, {(int32_t)g.w, (int32_t)g.h, 1}},
+            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .dstOffsets = {{0, 0, 0}, {(int32_t)d->swap_extent.width, (int32_t)d->swap_extent.height, 1}},
+        };
+        vkCmdBlitImage(pcb, g.image, VK_IMAGE_LAYOUT_GENERAL, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+        last = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        st = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        acc = VK_ACCESS_TRANSFER_WRITE_BIT;
+    } else {
+        image_barrier(pcb, img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, st, st, 0, acc);
+        vk2_framegen_draw(d, pcb, d->image_views[idx]);
+    }
+    if (vk2_hud_pending(d)) {
+        if (last != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+            image_barrier(pcb, img, last, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, st, VK_PIPELINE_STAGE_TRANSFER_BIT, acc, VK_ACCESS_TRANSFER_WRITE_BIT);
+        vk2_hud_record(d, pcb, img);
+        last = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        st = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        acc = VK_ACCESS_TRANSFER_WRITE_BIT;
+    }
+    image_barrier(pcb, img, last, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, st, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, acc, 0);
+    d->swap_layouts[idx] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+}
+
 static HRESULT STDMETHODCALLTYPE v_Present(IDirect3DDevice9 *self, const RECT *src, const RECT *dst, HWND over,
                                            const RGNDATA *dirty)
 {
     vk_device *d = (vk_device *)self;
+    frame_rate_hint(d->anw);   /* a taxa pode ter mudado no menu do jogo */
     if (!d->presents) vk2_warm_wait_first_present(d);   /* RE5VK2_PRECOMPILE=wait: compila tudo antes do 1º quadro */
     const uint64_t t_enter = tm_now(d);   /* só a thread do jogo chama o Present: last_exit é dela */
     vk2_lock(d);
@@ -1547,11 +1635,12 @@ static HRESULT STDMETHODCALLTYPE v_Present(IDirect3DDevice9 *self, const RECT *s
         }
     }
 #endif
+    const int fg_stale = vk2_framegen_begin(d, bb);   /* geração de quadros: espera a fila dela ter lugar; 1 = swapchain velha */
     VkCommandBuffer cb = vk2_cmd(d);
     gpu_pad(d, cb);
     VkSemaphore acq = d->acquired[d->cur];
     uint32_t idx = 0;
-    if (present_drain(d)) {   /* a thread de present viu OUT_OF_DATE */
+    if (present_drain(d) || fg_stale) {   /* a thread de present viu OUT_OF_DATE */
         vk2_flush(d, 1);
         device_idle(d);
         swapchain_create(d);
@@ -1560,7 +1649,7 @@ static HRESULT STDMETHODCALLTYPE v_Present(IDirect3DDevice9 *self, const RECT *s
         return D3D_OK;
     }
     uint64_t ta = tm_now(d);
-    VkResult r = vkAcquireNextImageKHR(d->dev, d->swap, UINT64_MAX, acq, VK_NULL_HANDLE, &idx);
+    VkResult r = vk2_framegen_acquire(d, acq, &idx);
     if (d->tm.on) d->tm.acquire += re5_stat_now_ns() - ta;
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         vk2_flush(d, 1);
@@ -1570,11 +1659,22 @@ static HRESULT STDMETHODCALLTYPE v_Present(IDirect3DDevice9 *self, const RECT *s
         vk2_unlock(d);
         return D3D_OK;
     }
+#if defined(__ANDROID__)
+    if (r == VK_ERROR_SURFACE_LOST_KHR) {   /* janela destruída no meio do quadro: surface_follow recria quando ela voltar */
+        static int told;
+        if (!told++) RE5_WARN("vk2", "superfície perdida no meio do quadro: quadro descartado");
+        vk2_flush(d, 1);
+        vk2_tbdr_end_frame(&d->tbdr);
+        vk2_unlock(d);
+        return D3D_OK;
+    }
+#endif
     if (r < 0 && r != VK_SUBOPTIMAL_KHR) re5_fatal("vk2", "vkAcquireNextImageKHR -> %s", vk2_result(r));
     if (r == VK_SUBOPTIMAL_KHR && d->tm.on) d->tm.subopt_acq++;
     /* O blit para a imagem da swapchain vai num command buffer À PARTE, enviado junto (mesmo vkQueueSubmit) mas com a
      * espera do semáforo de aquisição só nele. Antes o quadro inteiro esperava a imagem do compositor (FIFO: vsync) já
      * no primeiro passe de cena: a GPU ficava parada, a CPU esperava a fence e o clock da GPU caía. A DXVK também separa. */
+    const int fg_gen = vk2_framegen_record(d, vk2_cmd(d), bb);   /* no lote do quadro: não espera a imagem da swapchain */
     VkCommandBuffer pcb = vk2_present_cmd(d);
     VkImage img = d->images[idx];
     int gen = vk2_layout_general();
@@ -1663,6 +1763,9 @@ static HRESULT STDMETHODCALLTYPE v_Present(IDirect3DDevice9 *self, const RECT *s
                       VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0);
     }
     d->swap_layouts[idx] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    uint32_t gidx = 0;
+    const int fg_two = fg_gen && vk2_framegen_acquire_second(d, &gidx);
+    if (fg_two) present_generated(d, pcb, gidx);
     bb->last_use = d->serial;
     vk2_tbdr_end_frame(&d->tbdr);
     static uint32_t s_tbdr_frame = 0;
@@ -1702,7 +1805,11 @@ static HRESULT STDMETHODCALLTYPE v_Present(IDirect3DDevice9 *self, const RECT *s
     };
     /* vkQueuePresentKHR com o mutex: a fila do Vulkan exige acesso exclusivo, e outra thread pode
      * estar num vk2_flush (Lock de buffer, GetRenderTargetData). */
-    if (d->pq.on) {
+    if (d->fg) {
+        vk2_framegen_push(d, idx, fg_two ? (int)gidx : -1);
+        r = VK_SUCCESS;
+        if (d->tm.on) d->tm.presents++;
+    } else if (d->pq.on) {
         present_push(d, idx, d->done[idx], pid);
         r = VK_SUCCESS;
         if (d->tm.on) d->tm.presents++;
@@ -1938,6 +2045,35 @@ static VkSurfaceKHR create_surface(VkInstance inst, void *win)
     return s;
 }
 
+/* Pergunta à GPU o que o perfil usa (vk2_profile.c escolhe e registra). */
+static int sampled_ok(vk_device *d, VkFormat f)
+{
+    const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    VkFormatProperties p;
+    vkGetPhysicalDeviceFormatProperties(d->phys, f, &p);
+    return (p.optimalTilingFeatures & need) == need;
+}
+
+static void gpu_profile(vk_device *d)
+{
+    VkPhysicalDeviceDriverProperties drv = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &drv};
+    PFN_vkGetPhysicalDeviceProperties2 props2 =
+        (PFN_vkGetPhysicalDeviceProperties2)vkGetInstanceProcAddr(d->inst, "vkGetPhysicalDeviceProperties2");
+    if (props2) props2(d->phys, &p2);   /* driver sem a estrutura a ignora: driverID fica 0 */
+    VkFormatProperties st;
+    vkGetPhysicalDeviceFormatProperties(d->phys, VK_FORMAT_R8G8B8A8_UNORM, &st);
+    const vk2_gpu_caps c = {
+        .vendor = d->props.vendorID, .driver_id = (uint32_t)drv.driverID, .name = d->props.deviceName,
+        .bc = sampled_ok(d, VK_FORMAT_BC1_RGBA_UNORM_BLOCK) && sampled_ok(d, VK_FORMAT_BC2_UNORM_BLOCK) &&
+              sampled_ok(d, VK_FORMAT_BC3_UNORM_BLOCK),
+        .etc2 = sampled_ok(d, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK),
+        .storage_rgba8 = (st.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0,
+    };
+    vk2_profile_init(&c);
+    if (drv.driverID) RE5_INFO("vk2", "driver Vulkan: %s %s (driverID %u)", drv.driverName, drv.driverInfo, (unsigned)drv.driverID);
+}
+
 HRESULT vk2_device_create(vk_d3d9 *d3d, UINT adapter, D3DDEVTYPE type, HWND focus, DWORD flags,
                             D3DPRESENT_PARAMETERS *pp, IDirect3DDevice9 **out)
 {
@@ -2036,6 +2172,7 @@ HRESULT vk2_device_create(vk_d3d9 *d3d, UINT adapter, D3DDEVTYPE type, HWND focu
              vd.features.textureCompressionASTC_LDR ? "sim" : "não",
              vd.features.samplerAnisotropy ? "sim" : "não");
 
+    gpu_profile(d);
     vk2_draw_init();
     vk2_cache_init();
     {

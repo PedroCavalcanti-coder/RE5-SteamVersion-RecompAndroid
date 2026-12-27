@@ -32,9 +32,15 @@ static int env_on(const char *name)
     return e && *e && *e != '0';
 }
 
+static int g_fast;   /* RE5_THUNK_FAST vale nesta execução */
+
 int re5_thunks_init(void)
 {
     if (g_thunks) return 0;
+    const char *ff = getenv("RE5_THUNK_FAST");
+    g_fast = ff && *ff && *ff != '0' && !env_on("RE5_PROFILE") && !env_on("RE5_API_PROF") && !env_on("RE5_WATCHDOG") &&
+             !env_on("RE5_D3D9_CENSUS") && !re5_log_enabled(RE5_LOG_TRACE);
+    RE5_INFO("thunk", "atalho das funções curtas do Windows: %s (RE5_THUNK_FAST)", g_fast ? "em uso" : "desligado");
     const char *hn = getenv("RE5_HEAP_NOLOCK");   /* padrão ligado desde o A/B de 28/10; =0 desliga */
     if (!hn || !*hn || env_on("RE5_HEAP_NOLOCK")) g_nolock_mask |= RE5_THUNK_NOLOCK_HEAP;
     re5_mutex_init(&g_mu);
@@ -161,14 +167,29 @@ const re5_thunk *re5_thunk_current(void)
     return th ? (const re5_thunk *)th->cur_thunk : t_current_get();
 }
 
-void re5_thunk_invoke(CPU *c, uint32_t va)
+static RE5_NOINLINE void invoke_full(CPU *c, uint32_t va);
+
+/* As funções curtas (RE5_THUNK_FAST) saem daqui; o resto passa pela contabilidade completa. */
+RE5_HOT_TEXT void re5_thunk_invoke(CPU *c, uint32_t va)
+{
+    const re5_thunk *t = re5_thunk_get(va);
+    if (__builtin_expect(!t || !(t->flags & RE5_THUNK_FAST) || !g_fast || re5_stats_on, 0)) {
+        invoke_full(c, va);
+        return;
+    }
+    uint32_t n = 4u + t->arg_bytes;
+    t->fn(c);
+    c->esp += n;
+}
+
+static RE5_NOINLINE void invoke_full(CPU *c, uint32_t va)
 {
     const re5_thunk *t = re5_thunk_get(va);
     if (!t) re5_fatal("thunk", "dispatch para 0x%08X na faixa de thunks, mas nenhum thunk mora aí", va);
     /* O thunk corrente mora na re5_thread (o TLS só nas threads do host sem ela): uma leitura
      * de TLS por chamada em vez de cinco (RE5_PROFILE, 2026-11-04: re5_thread_current 1,4% da
      * thread de render). */
-    re5_thread *th = re5_thread_current();
+    re5_thread *th = re5_thread_of(c);
     const re5_thunk *prev;
     if (th) {
         prev = th->cur_thunk;

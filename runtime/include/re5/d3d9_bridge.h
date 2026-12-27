@@ -33,6 +33,13 @@ typedef enum {
 int re5_parse_gfx_mode(const char *env, re5_gfx_backend *out);
 re5_gfx_backend re5_gfx_mode(void);
 
+/* Windows: declara o processo ciente do DPI por monitor (o que o original ganha pela marca
+ * HIGHDPIAWARE de compatibilidade). Sem isso, com escala de tela != 100%, o Windows desenha a
+ * janela numa resolução lógica e estica a imagem: borrada e com uma passada extra no compositor.
+ * Chamar antes de criar qualquer janela. Devolve 1 se o processo ficou ciente do DPI, 0 se não;
+ * fora do Windows não faz nada e devolve 1. */
+int re5_host_dpi_aware(void);
+
 typedef struct {
     const char *name;
     /* Direct3DCreate9 do host: devolve um IDirect3D9* do host, ou NULL. */
@@ -44,6 +51,10 @@ typedef struct {
 
 /* Backend do host (runtime/src/gfx/d3d9_host.c). */
 const re5_d3d9_backend *re5_d3d9_host_backend(void);
+
+/* Renderizador que de fato carregou neste processo ("Vulkan 1.1", "DXVK 3.1.1", "DirectX 9.0c"...), o que o
+ * benchmark do jogo mostra (d3d9_host.c troca o texto "DirectX 9.0c" do RE5 por ele no Direct3DCreate9). */
+const char *re5_d3d9_render_name(void);
 
 /* Android: ANativeWindow_setFrameRate(janela, RE5_FRAME_RATE, FIXED_SOURCE) uma vez por janela
  * (padrão 60; 0 desliga). Painéis de taxa variável (LTPO) não derrubam a cadência quando um quadro
@@ -81,6 +92,14 @@ uint32_t re5_d3d9_present_count(void);
  * partir de `now`, do prazo anterior e do período. Atrasado mais de um período = recomeça de now
  * (sem rajada de quadros para "recuperar"). */
 uint64_t re5_frame_cap_next(uint64_t now_ns, uint64_t prev_deadline_ns, uint64_t period_ns);
+/* Período em ns de um limite em fps (1..1000); fora disso 0 = sem limite. */
+int64_t re5_fps_cap_period_ns(long fps);
+/* Troca o limite com o jogo rodando (menu do jogo, re5_port.ini); vale no quadro seguinte e vence o
+ * RE5_FPS_CAP da partida. fps <= 0 = sem limite. */
+void re5_fps_cap_set(long fps);
 uint32_t re5_d3d9_live_objects(void);
+
+/* Android: a taxa que o jogo leu ou gravou em DISPLAY.RefreshRate (kernel32_file.c). 0 = não mexe. */
+void re5_android_game_refresh(int hz);
 
 #endif /* RE5_D3D9_BRIDGE_H */

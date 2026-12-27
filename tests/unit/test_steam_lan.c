@@ -30,6 +30,7 @@
 
 #include "check.h"
 #include "re5/runtime.h"
+#include "re5/lan_menu.h"
 #include "re5/steam_lan.h"
 
 const re5_func_entry re5_lifted_table[1];
@@ -170,6 +171,45 @@ static void register_all(void)
     register_cb("P2PFail", cb_fail_run, 1203);
 }
 
+/* Botão verde "Aceitar" do HUD (desenhado dentro do quadro do jogo): quantos retângulos dessa cor. */
+static int hud_accept_buttons(float *cx, float *cy)
+{
+    static re5_lan_rect r[20000];
+    uint32_t n = re5_lan_hud_rects(1280.0f, 720.0f, r, 20000);
+    int k = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (r[i].color != 0xFF2E7D32u) continue;
+        k++;
+        *cx = (r[i].x0 + r[i].x1) / 2 / 1280.0f;
+        *cy = (r[i].y0 + r[i].y1) / 2 / 720.0f;
+    }
+    return k;
+}
+
+/* RE5_TEST_PROMPT=1: o host decide. Com o banner do Android, nada do pedido dentro do quadro nem área de toque;
+ * sem banner (PC, ou banner que falhou), o botão aparece e o toque nele aceita. */
+static void check_prompt(void)
+{
+    float x = 0, y = 0;
+    SDL_Event e;
+    memset(&e, 0, sizeof e);
+    re5_lan_set_native_prompt(0);
+    CHECK_EQ_U32(hud_accept_buttons(&x, &y), 1);
+    e.type = SDL_FINGERDOWN;
+    e.tfinger.x = x;
+    e.tfinger.y = y;
+    re5_lan_set_native_prompt(1);
+    float ix, iy;
+    CHECK_EQ_U32(hud_accept_buttons(&ix, &iy), 0);
+    CHECK(!re5_lan_menu_pending_event(&e));
+    CHECK(steam_lan_get_pending(NULL, 0, NULL));       /* continua esperando a resposta */
+    re5_lan_set_native_prompt(0);
+    CHECK_EQ_U32(hud_accept_buttons(&x, &y), 1);
+    CHECK(re5_lan_menu_pending_event(&e));
+    CHECK(!steam_lan_get_pending(NULL, 0, NULL));
+    CHECK_EQ_U32(hud_accept_buttons(&x, &y), 0);
+}
+
 static int run_host_mode(void)
 {
     CHECK_EQ_U32(flat("SteamAPI_Init", 0, NULL) & 0xFF, 1);
@@ -201,11 +241,18 @@ static int run_host_mode(void)
     const uint32_t set_mem_args[4] = {(uint32_t)lobby_id, (uint32_t)(lobby_id >> 32), kc, vc};
     vcall(match, 25, 4, set_mem_args);
 
+    int prompts = 0;
     /* O aviso de entrada: LobbyChatUpdate_t com o ID de Sheva e "entrou". */
     for (int t = 0; t < 500 && !g_chat_calls; t++) {
         SDL_Delay(10);
         flat("SteamAPI_RunCallbacks", 0, NULL);
+        if (getenv("RE5_TEST_PROMPT") && !prompts && steam_lan_get_pending(NULL, 0, NULL)) {
+            prompts = 1;
+            CHECK_EQ_U32(g_chat_calls, 0);   /* ninguém entra antes do aceite */
+            check_prompt();
+        }
     }
+    CHECK_EQ_U32(prompts, getenv("RE5_TEST_PROMPT") ? 1 : 0);
     CHECK_EQ_U32(g_chat_calls, 1);
     CHECK_EQ_U32(g_last_chat_state, 0x01); /* k_EChatMemberStateChangeEntered */
     uint64_t client_id = g_last_chat_user;
@@ -563,6 +610,12 @@ int main(int argc, char **argv)
         steam_lan_get_local_country(cc0);
         steam_lan_answer_pending(1);
     }
+
+    CHECK_EQ_U32(re5_lan_wait_ms(0, 0, 0), 20);   /* sozinho: não acorda 500 vezes por segundo */
+    CHECK_EQ_U32(re5_lan_wait_ms(1, 0, 0), 20);
+    CHECK_EQ_U32(re5_lan_wait_ms(2, 0, 0), 2);
+    CHECK_EQ_U32(re5_lan_wait_ms(0, 1, 0), 2);
+    CHECK_EQ_U32(re5_lan_wait_ms(0, 0, 1), 2);
 
     if (argc > 1 && strcmp(argv[1], "--host") == 0) return run_host_mode();
     if (argc > 1 && strcmp(argv[1], "--client") == 0) return run_client_mode();

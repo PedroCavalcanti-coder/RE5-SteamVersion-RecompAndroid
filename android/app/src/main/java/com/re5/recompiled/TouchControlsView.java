@@ -48,6 +48,9 @@ import java.util.List;
  *   tocar no ícone de novo.
  * - Menus: toque direto (padrão) ou botões (OK/Voltar com setas e analógico), escolha do usuário.
  *
+ * Estilo Xbox 360 ({@link PadStyle}, pref "touch_style"): os botões do controle nos lugares do controle, sem alternar
+ * nem encadear nada, com o analógico direito de verdade (o arrasto livre continua valendo).
+ *
  * Cada controle tem posição (fração da tela) e tamanho próprios, salvos em "re5_layout". O
  * editor (setEditMode) é desenhado aqui mesmo: barra com voltar, Opções, Restaurar e Salvar;
  * arrastar move, pinça com dois dedos muda o tamanho. O launcher e o painel do jogo usam o mesmo.
@@ -78,7 +81,8 @@ public class TouchControlsView extends View {
 
     /** O que o controle faz. */
     private static final int ACT_HOLD = 0, ACT_RUN = 1, ACT_AIM = 2, ACT_KNIFE = 3, ACT_FIRE = 4, ACT_RELOAD = 5,
-            ACT_INVENTORY = 6, ACT_DPAD = 7, ACT_STICK = 8, ACT_QTURN = 9;
+            ACT_INVENTORY = 6, ACT_DPAD = 7, ACT_STICK = 8, ACT_QTURN = 9,
+            ACT_LT = 10, ACT_RT = 11, ACT_RSTICK = 12;   // estilo Xbox: gatilhos e analógico direito
     /** Onde aparece. */
     private static final int SHOW_ALWAYS = 0, SHOW_GAMEPLAY = 1, SHOW_MENU = 2, SHOW_MENU_BUTTONS = 3;
 
@@ -106,6 +110,7 @@ public class TouchControlsView extends View {
         int pointerId = -1;
         boolean latched;
         int dpadBits;                       // D-pad: direção do dedo agora
+        int color = 0xFFFFFF;               // cor do texto (A verde, B vermelho...)
         boolean userHidden;                 // escondido no painel ("Botões visíveis")
 
         Ctl(String id, String label, int icon, int act, int bits, int show, float defX, float defY, float defSize) {
@@ -128,6 +133,9 @@ public class TouchControlsView extends View {
     private final List<Ctl> ctls = new ArrayList<>();
     private Ctl cDpad, cStick, cFire, cRun, cAim, cKnife, cReload, cAction, cPartner, cInventory, cMap;
     private Ctl cSwitch, cPause, cOk, cBackMenu, cQTurn;
+    private Ctl cLt, cRt, cRStick;         // só no estilo Xbox (null no estilo do RE5)
+    private boolean xbox;                  // estilo Xbox 360 (PadStyle)
+    private float rsx, rsy, rsKnobX, rsKnobY;
 
     // Analógico esquerdo flutuante
     private int stickPointer = -1;
@@ -340,6 +348,7 @@ public class TouchControlsView extends View {
             case "vibration": setVibration(v != 0f); break;
             case "menu_buttons": setMenuButtons(v != 0f); break;
             case "hide_with_pad": setHideWithPad(v != 0f); break;
+            case "style": setXboxStyle(v != 0f); break;
             case "stick_mode": setStickOptions(v != 0f, stickDead, stickCurve, stickSize); break;
             case "stick_dead": setStickOptions(stickFixed, v, stickCurve, stickSize); break;
             case "stick_curve": setStickOptions(stickFixed, stickDead, v, stickSize); break;
@@ -400,6 +409,27 @@ public class TouchControlsView extends View {
         textPaint.setColor(Color.WHITE);
         textPaint.setFakeBoldText(true);
 
+        buildControls();
+    }
+
+    /** Estilo Xbox 360 (true) ou ícones do RE5. Cada estilo tem ids, posições e tamanhos próprios. */
+    public void setXboxStyle(boolean on) {
+        if (on == xbox) return;   // o editor chama de novo ao fechar as opções: não perder o que foi arrastado
+        releaseAll();
+        xbox = on;
+        editCtl = null;
+        editPointer = editPointer2 = -1;
+        buildControls();
+        invalidate();
+    }
+
+    /** Fixo por escolha, ou sempre no estilo Xbox (o analógico do controle não anda pela tela). */
+    private boolean fixedStick() { return stickFixed || xbox; }
+
+    private void buildControls() {
+        ctls.clear();
+        cLt = cRt = cRStick = null;
+        rsx = rsy = 0;
         // Posições padrão: a tela de referência do usuário (04/11), com a arma do lado esquerdo,
         // junto do analógico e das setas.
         cDpad = add("dpad", "", R.drawable.ic_ctl_dpad, ACT_DPAD, 0, SHOW_ALWAYS, 0.085f, 0.33f, 104);
@@ -421,6 +451,22 @@ public class TouchControlsView extends View {
         cQTurn = add("qturn", L.t("VIRAR"), 0, ACT_QTURN, 0, SHOW_ALWAYS, 0.665f, 0.36f, 52);
         for (Ctl c : ctls) {
             if (c.icon != 0) c.bmp = BitmapFactory.decodeResource(getResources(), c.icon);
+        }
+        if (xbox) {
+            // Os do RE5 continuam existindo (nunca apertados nem ligados), mas fora da lista: não desenham nem recebem toque.
+            Bitmap dpadBmp = cDpad.bmp, stickBmp = cStick.bmp;
+            ctls.clear();
+            for (PadStyle.Def d : PadStyle.XBOX_360) {
+                int act = d.kind == PadStyle.LT ? ACT_LT : d.kind == PadStyle.RT ? ACT_RT : d.kind == PadStyle.DPAD ? ACT_DPAD
+                        : d.kind == PadStyle.LSTICK ? ACT_STICK : d.kind == PadStyle.RSTICK ? ACT_RSTICK : ACT_HOLD;
+                Ctl c = add(d.id, d.label, 0, act, d.bits, SHOW_ALWAYS, d.x, d.y, d.size);
+                c.color = d.color;
+                if (act == ACT_LT) cLt = c;
+                else if (act == ACT_RT) cRt = c;
+                else if (act == ACT_DPAD) { cDpad = c; c.bmp = dpadBmp; }
+                else if (act == ACT_STICK) { cStick = c; c.bmp = stickBmp; }
+                else if (act == ACT_RSTICK) { cRStick = c; c.bmp = stickBmp; }
+            }
         }
         loadLayout();
     }
@@ -460,6 +506,12 @@ public class TouchControlsView extends View {
         handler.post(stateCheck);
     }
 
+    /** App visível? Fora da tela a vigia de estado (120 ms) para. */
+    public void setActive(boolean on) {
+        handler.removeCallbacks(stateCheck);
+        if (on && isAttachedToWindow()) handler.post(stateCheck);
+    }
+
     @Override
     protected void onDetachedFromWindow() {
         handler.removeCallbacks(stateCheck);
@@ -476,7 +528,7 @@ public class TouchControlsView extends View {
         layoutControls();
     }
 
-    private float sizeOf(Ctl c) { return dp(c.defSize) * c.scale * controlsScale * (c == cStick ? stickSize : 1f); }
+    private float sizeOf(Ctl c) { return dp(c.defSize) * c.scale * controlsScale * (c == cStick || c == cRStick ? stickSize : 1f); }
 
     private void placeCtl(Ctl c) {
         float w = getWidth(), h = getHeight();
@@ -543,6 +595,12 @@ public class TouchControlsView extends View {
     private int alpha(float a) { return Math.max(0, Math.min(255, (int) (a * 255))); }
 
     private void drawCtl(Canvas canvas, Ctl c, boolean selected) {
+        if (c == cRStick && !editMode) {
+            boolean on = c.isDown();
+            drawStickAt(canvas, inGameplay ? 1f : 0.85f, on, c.bounds.centerX(), c.bounds.centerY(), c.bounds.width() / 2f,
+                    on ? rsKnobX : c.bounds.centerX(), on ? rsKnobY : c.bounds.centerY());
+            return;
+        }
         float m = controlsOpacity * (inGameplay || editMode ? 1f : 0.85f);
         boolean active = c.isDown() || c.latched || (c == cInventory && inventoryMode)
                 || (c == cFire && (fireStart != 0)) || (c == cReload && reloadStart != 0)
@@ -560,8 +618,8 @@ public class TouchControlsView extends View {
             paint.setStrokeWidth(dp(2.2f));
             paint.setColor(alpha(0.9f * m) << 24 | 0xFFFFFF);
             canvas.drawCircle(cx, cy, r - dp(2), paint);
-            textPaint.setTextSize(r > dp(32) ? dp(15) : dp(12));
-            textPaint.setColor(alpha(Math.min(1f, m + 0.15f)) << 24 | 0xFFFFFF);
+            textPaint.setTextSize(c.label.length() == 1 ? r * 0.95f : c.label.length() > 3 ? r * 0.5f : r > dp(32) ? dp(15) : dp(12));
+            textPaint.setColor(alpha(Math.min(1f, m + 0.15f)) << 24 | c.color);
             canvas.drawText(c.label, cx, cy - (textPaint.descent() + textPaint.ascent()) / 2, textPaint);
         }
         if (c.latched) {   // ligado (alterna): anel extra
@@ -593,23 +651,26 @@ public class TouchControlsView extends View {
     }
 
     private void drawStick(Canvas canvas, float mod) {
-        float m = controlsOpacity * mod;
-        boolean on = stickPointer != -1;
+        drawStickAt(canvas, mod, stickPointer != -1, stickBaseX, stickBaseY, stickRadius, stickKnobX, stickKnobY);
+    }
+
+    private void drawStickAt(Canvas canvas, float mod, boolean on, float bx, float by, float radius, float kx, float ky) {
+        float m = controlsOpacity * mod, knob = radius * 0.42f;
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(alpha(0.22f * m) << 24 | 0x0B0F19);
-        canvas.drawCircle(stickBaseX, stickBaseY, stickRadius, paint);
+        canvas.drawCircle(bx, by, radius, paint);
         if (cStick.bmp != null) {
             iconPaint.setAlpha(alpha(0.75f * m));
-            tmpRect.set(stickBaseX - stickRadius, stickBaseY - stickRadius, stickBaseX + stickRadius, stickBaseY + stickRadius);
+            tmpRect.set(bx - radius, by - radius, bx + radius, by + radius);
             canvas.drawBitmap(cStick.bmp, null, tmpRect, iconPaint);
         }
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(alpha((on ? 0.85f : 0.45f) * m) << 24 | (on ? 0xB91C1C : 0x1E293B));
-        canvas.drawCircle(stickKnobX, stickKnobY, stickKnobRadius, paint);
+        canvas.drawCircle(kx, ky, knob, paint);
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(dp(2));
         paint.setColor(alpha(0.9f * m) << 24 | 0xFFFFFF);
-        canvas.drawCircle(stickKnobX, stickKnobY, stickKnobRadius, paint);
+        canvas.drawCircle(kx, ky, knob, paint);
     }
 
     private void drawHint(Canvas canvas, String t) {
@@ -736,14 +797,14 @@ public class TouchControlsView extends View {
             press(c, id, x, y);
             return;
         }
-        boolean inStick = stickFixed ? inStickZone(x, y) : x < getWidth() * 0.45f;
+        boolean inStick = fixedStick() ? inStickZone(x, y) : x < getWidth() * 0.45f;
         if (directTouch()) {
             startPending(id, x, y, inStick);
             return;
         }
         if (inStick) {
             if (stickPointer == -1) startStick(id, x, y);
-        } else if (inGameplay && lookPointer == -1 && (!stickFixed || x >= getWidth() * 0.45f)) {
+        } else if (inGameplay && lookPointer == -1 && (!fixedStick() || x >= getWidth() * 0.45f)) {
             startLook(id, x, y);
         }
     }
@@ -785,6 +846,15 @@ public class TouchControlsView extends View {
                 c.pointerId = id;   // aperta Y; o modo de toque alterna
                 inventoryMode = !inventoryMode;
                 if (inventoryMode) releaseGameplayLatches();
+                return;
+            case ACT_LT:
+            case ACT_RT:   // o mesmo dedo arrastado a partir do gatilho também mexe a câmera/mira
+                c.pointerId = id;
+                if (inGameplay && lookPointer == -1) startLook(id, x, y);
+                return;
+            case ACT_RSTICK:
+                c.pointerId = id;
+                updateRightStick(x, y);
                 return;
             case ACT_DPAD:
                 c.pointerId = id;
@@ -841,7 +911,7 @@ public class TouchControlsView extends View {
 
     private void startStick(int id, float x, float y) {
         stickPointer = id;
-        if (stickFixed) {
+        if (fixedStick()) {
             stickBaseX = cStick.bounds.centerX();
             stickBaseY = cStick.bounds.centerY();
         } else {
@@ -871,6 +941,7 @@ public class TouchControlsView extends View {
             lookLastY = y;
         }
         if (cDpad.pointerId == id) cDpad.dpadBits = dpadDir(cDpad, x, y);
+        if (cRStick != null && cRStick.pointerId == id) updateRightStick(x, y);
         if (id == pendingPointer) {
             float dx = x - pendingX, dy = y - pendingY;
             if (dx * dx + dy * dy > dp(14) * dp(14)) {
@@ -925,7 +996,7 @@ public class TouchControlsView extends View {
         float dist = (float) Math.sqrt(dx * dx + dy * dy);
         if (dist > stickRadius) {
             float over = dist - stickRadius;
-            if (!stickFixed) {   // flutuante: passou da borda, a base acompanha o dedo
+            if (!fixedStick()) {   // flutuante: passou da borda, a base acompanha o dedo
                 stickBaseX += dx / dist * over;
                 stickBaseY += dy / dist * over;
                 dx = x - stickBaseX;
@@ -947,6 +1018,17 @@ public class TouchControlsView extends View {
         if (stickCurve != 1f) out = (float) Math.pow(out, stickCurve);
         lx = dx / dist * out;
         ly = -dy / dist * out;   // XInput: Y para cima positivo
+    }
+
+    /** Analógico direito do estilo Xbox: deflexão direta, como no controle. */
+    private void updateRightStick(float x, float y) {
+        float cx = cRStick.bounds.centerX(), cy = cRStick.bounds.centerY(), r = cRStick.bounds.width() / 2f;
+        float dx = x - cx, dy = y - cy, dist = (float) Math.sqrt(dx * dx + dy * dy), k = dist > r ? r / dist : 1f;
+        rsKnobX = cx + dx * k;
+        rsKnobY = cy + dy * k;
+        float[] v = PadStyle.stick(dx, dy, r, stickDead, stickCurve);
+        rsx = v[0];
+        rsy = invertY ? -v[1] : v[1];
     }
 
     /** Arrasto -> analógico direito proporcional à velocidade do dedo. */
@@ -1089,6 +1171,10 @@ public class TouchControlsView extends View {
         if (editMode) return;
         int bits = 0;
         float lt = 0, rt = 0, sx = lx, sy = ly;
+        boolean rs = cRStick != null && cRStick.isDown();   // o analógico direito vence o arrasto livre
+        float vx = rs ? rsx : rx, vy = rs ? rsy : ry;
+        if (cLt != null && cLt.isDown()) lt = 1f;
+        if (cRt != null && cRt.isDown()) rt = 1f;
         for (Ctl c : ctls) {
             if (c.act == ACT_HOLD && c.isDown()) bits |= c.bits;
             if (c.act == ACT_INVENTORY && c.isDown()) bits |= Y;
@@ -1123,17 +1209,17 @@ public class TouchControlsView extends View {
                 reloadStart = 0;
             }
         }
-        if (bits == sentButtons && sx == sentLx && sy == sentLy && rx == sentRx && ry == sentRy
+        if (bits == sentButtons && sx == sentLx && sy == sentLy && vx == sentRx && vy == sentRy
                 && lt == sentLt && rt == sentRt) return;
         sentButtons = bits;
         sentLx = sx;
         sentLy = sy;
-        sentRx = rx;
-        sentRy = ry;
+        sentRx = vx;
+        sentRy = vy;
         sentLt = lt;
         sentRt = rt;
         try {
-            SDLActivity.nativeTouchPad(bits, sx, sy, rx, ry, lt, rt);
+            SDLActivity.nativeTouchPad(bits, sx, sy, vx, vy, lt, rt);
         } catch (Throwable ignored) {}
     }
 
@@ -1146,7 +1232,8 @@ public class TouchControlsView extends View {
     private void pointer(int action, float x, float y) {
         float w = Math.max(1, getWidth()), h = Math.max(1, getHeight());
         try {
-            SDLActivity.nativeTouchPointer(action, x / w, y / h);
+            float[] p = GameActivity.toGame(x, y, w, h);   // com bordas, a imagem do jogo é menor que a tela
+            SDLActivity.nativeTouchPointer(action, p[0], p[1]);
         } catch (Throwable ignored) {}
     }
 

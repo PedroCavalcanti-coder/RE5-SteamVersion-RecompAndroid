@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "re5/perf_hint.h"
 #include "re5/d3d9_bridge.h"
 #include "re5/fast_tls.h"
 #include "re5/guest_memory.h"
@@ -173,6 +174,16 @@ re5_thread *re5_thread_attach(uint32_t stack_bytes)
     t->cpu.fpu_cw = 0x027F;          /* o do Windows numa thread nova: RC = mais próximo, 53 bits */
     cpu_ldmxcsr(&t->cpu, re5_guest_mxcsr_default());   /* exceções mascaradas, FTZ/DAZ */
     re5_dispatch_trail_ref(&t->trail_pos, &t->trail);
+    static int cpu_local = -1;
+    if (cpu_local < 0) {
+        const char *e = getenv("RE5_CPU_LOCAL");
+        cpu_local = e && *e && *e != '0';
+        RE5_INFO("thread", "thread e trilha %s (RE5_CPU_LOCAL=%d)", cpu_local ? "lidas da CPU do jogo" : "lidas do TLS", cpu_local);
+    }
+    if (cpu_local) {
+        t->cpu.host_thread = t;
+        t->cpu.host_trail = re5_dispatch_trail_block();
+    }
 #if defined(RE5_HOST_WINDOWS)
     HANDLE h = NULL;
     if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h,
@@ -311,6 +322,11 @@ int re5_guest_lock_mode_hle(void)
         int hle = e && strcmp(e, "hle") == 0;
 #endif
         if (e && !hle && strcmp(e, "global") != 0) re5_fatal("thread", "RE5_GUEST_LOCK=%s: use global ou hle", e);
+#ifdef RE5_CALL_NO_SAFEPOINT
+        /* Sem o ponto de preempção nas chamadas diretas, o modo global ficaria sem revezar as
+         * threads num trecho só de chamadas diretas: falha alto em vez de travar (D8). */
+        if (!hle) re5_fatal("thread", "build com RE5_CALL_SAFEPOINT=OFF só roda com RE5_GUEST_LOCK=hle");
+#endif
         g_mode = hle;
         RE5_INFO("thread", "lock do guest: %s", hle ? "hle (código do guest em paralelo)" : "global (serializado)");
     }
@@ -854,7 +870,10 @@ void re5_watchdog_start(void)
 /* ---- perfil por amostragem (RE5_PROFILE=<segundos>) ---- */
 
 #if defined(RE5_HOST_WINDOWS)
-typedef struct { uintptr_t host; uint32_t va; } prof_fn;
+/* host..end: corpo da função no re5.exe. `end` vem da .pdata (RtlLookupFunctionEntry): sem ela, uma
+ * amostra em código que fica depois da última função gerada de uma seção (overrides.c, SDL2, FFmpeg,
+ * CRT entre .text e .text$h*) caía na função de endereço logo abaixo (o "balde" 0x00F492A0). */
+typedef struct { uintptr_t host, end; uint32_t va; } prof_fn;
 static prof_fn *g_pf;          /* funções geradas por endereço do host */
 static uint32_t g_npf, *g_pf_hits;
 #define PROF_THUNKS 512
@@ -879,6 +898,106 @@ typedef struct {
 } prof_cs_slot;
 static prof_cs_slot g_pcs[PROF_CS];
 static uint64_t g_pcs_total;
+
+/* Por thread (índice em g_threads), em ticks: rodando no código gerado / num handler / no
+ * runtime e outros, parada sem o lock, esperando o lock. Com o TID para o relatório saber de
+ * quem era a vaga (a thread pode ter saído e a vaga voltado a ser usada). */
+enum { PT_GEN, PT_HOST, PT_OTHER, PT_STOPPED, PT_LOCKW, PT_N };
+typedef struct { uint32_t tid, start_va; int is_main; uint32_t n[PT_N]; } prof_thr;
+static prof_thr g_pthr[MAX_THREADS];
+
+/* Esperas em WaitFor* amostradas: quem espera, qual handle (o 1º, e quantos) e quem deu o último
+ * sinal nele (re5_thread.wait_*, gravados pela própria thread em kernel32_sync.c). */
+#define PROF_WAIT 128
+typedef struct { uint32_t waiter, h, n, sig, hits; } prof_wait;
+static prof_wait g_pwt[PROF_WAIT];
+
+static void wait_hit(uint32_t waiter, uint32_t h, uint32_t n, uint32_t sig)
+{
+    uint32_t k = (waiter * 31u + (h >> 2)) % PROF_WAIT;
+    for (uint32_t i = 0; i < PROF_WAIT; i++, k = (k + 1) % PROF_WAIT) {
+        if ((g_pwt[k].waiter == waiter && g_pwt[k].h == h) || !g_pwt[k].hits) {
+            g_pwt[k].waiter = waiter;
+            g_pwt[k].h = h;
+            g_pwt[k].n = n;
+            if (sig) g_pwt[k].sig = sig;
+            g_pwt[k].hits++;
+            return;
+        }
+    }
+}
+
+/* Sob g_tid_mu (o laço do perfil): mais uma amostra da categoria `k` para a thread da vaga `i`. */
+static void prof_thr_hit(int i, const re5_thread *t, int k)
+{
+    prof_thr *p = &g_pthr[i];
+    if (p->tid != t->tid) {
+        memset(p, 0, sizeof *p);
+        p->tid = t->tid;
+        p->start_va = t->start_va;
+        p->is_main = t->is_main;
+    }
+    p->n[k]++;
+}
+
+/* "re5-main", "g<função inicial>" (como o thread_cpu.py e o RE5_PROFILE_THREAD) ou o TID.
+ * Procura nas threads vivas (pega g_tid_mu) e, se a thread já saiu, nas vagas amostradas. */
+static void thr_label(uint32_t tid, char *buf, size_t n)
+{
+    if (!tid) { snprintf(buf, n, "ninguém ainda"); return; }
+    uint32_t va = 0;
+    int main_ = 0, found = 0;
+    re5_mutex_lock(&g_tid_mu);
+    for (int i = 0; i < MAX_THREADS && !found; i++)
+        if (g_threads[i] && g_threads[i]->tid == tid) va = g_threads[i]->start_va, main_ = g_threads[i]->is_main, found = 1;
+    re5_mutex_unlock(&g_tid_mu);
+    for (int i = 0; i < MAX_THREADS && !found; i++)
+        if (g_pthr[i].tid == tid) va = g_pthr[i].start_va, main_ = g_pthr[i].is_main, found = 1;
+    if (found && main_) snprintf(buf, n, "re5-main");
+    else if (found && va) snprintf(buf, n, "g%08X", va);
+    else snprintf(buf, n, "tid 0x%X", tid);
+}
+
+static void thr_report(uint64_t ticks)
+{
+    if (!ticks) return;
+    double d = (double)ticks / 100.0;
+    RE5_INFO("profile", "  por thread (%% do tempo de parede de cada uma):");
+    int done[MAX_THREADS] = {0};
+    for (int k = 0; k < MAX_THREADS; k++) {
+        int bi = -1;
+        uint32_t best = 0;
+        for (int i = 0; i < MAX_THREADS; i++) {
+            const prof_thr *p = &g_pthr[i];
+            uint32_t s = p->n[PT_GEN] + p->n[PT_HOST] + p->n[PT_OTHER] + p->n[PT_STOPPED] + p->n[PT_LOCKW];
+            if (p->tid && !done[i] && s > best) best = s, bi = i;
+        }
+        if (bi < 0) break;
+        done[bi] = 1;
+        const prof_thr *p = &g_pthr[bi];
+        char nm[32];
+        thr_label(p->tid, nm, sizeof nm);
+        RE5_INFO("profile", "    thread %-10s rodando %5.1f%% (gerado %5.1f%%, host %5.1f%%, outros %5.1f%%), parada %5.1f%%, "
+                 "esperando o lock %4.1f%%", nm, (p->n[PT_GEN] + p->n[PT_HOST] + p->n[PT_OTHER]) / d, p->n[PT_GEN] / d,
+                 p->n[PT_HOST] / d, p->n[PT_OTHER] / d, p->n[PT_STOPPED] / d, p->n[PT_LOCKW] / d);
+    }
+    RE5_INFO("profile", "  esperas em WaitFor* (%% do tempo de parede de quem espera):");
+    for (int k = 0; k < 16; k++) {
+        uint32_t best = 0, bi = 0;
+        for (uint32_t i = 0; i < PROF_WAIT; i++)
+            if (g_pwt[i].hits > best) best = g_pwt[i].hits, bi = i;
+        if (!best) break;
+        prof_wait *w = &g_pwt[bi];
+        char a[32], b[32];
+        thr_label(w->waiter, a, sizeof a);
+        thr_label(w->sig, b, sizeof b);
+        RE5_INFO("profile", "    %5.1f%%  %s espera handle 0x%X%s, último sinal por %s", 100.0 * best / (double)ticks, a,
+                 w->h, w->n > 1 ? " (e mais, WaitForMultipleObjects)" : "", b);
+        w->hits = 0;
+    }
+    memset(g_pwt, 0, sizeof g_pwt);
+    memset(g_pthr, 0, sizeof g_pthr);
+}
 
 static void cs_hit(uint32_t cs, uint32_t owner)
 {
@@ -982,16 +1101,27 @@ static int pf_cmp(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
-/* Função gerada que contém `rip` (a de endereço logo abaixo), ou -1. */
+/* Função gerada cujo corpo [host, end) contém `rip`, ou -1. */
 static int pf_find(uintptr_t rip)
 {
-    if (!g_npf || rip < g_pf[0].host || rip > g_pf[g_npf - 1].host + 0x100000u) return -1;
+    if (!g_npf || rip < g_pf[0].host) return -1;
     uint32_t lo = 0, hi = g_npf;
     while (hi - lo > 1) {
         uint32_t mid = lo + (hi - lo) / 2;
         if (g_pf[mid].host <= rip) lo = mid; else hi = mid;
     }
-    return (int)lo;
+    return rip < g_pf[lo].end ? (int)lo : -1;
+}
+
+/* Fim do corpo da função que começa em `host`, pela .pdata; sem entrada (folha sem unwind), o início da
+ * próxima função da tabela (`next`, 0 se não há), limitado a 64 KiB. */
+static uintptr_t pf_end(uintptr_t host, uintptr_t next)
+{
+    DWORD64 base = 0;
+    PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry((DWORD64)host, &base, NULL);
+    if (rf && base + rf->BeginAddress == host) return (uintptr_t)(base + rf->EndAddress);
+    uintptr_t lim = host + 0x10000u;
+    return next && next < lim ? next : lim;
 }
 
 static void tab_hit(const char **names, uint32_t *hits, const char *name)
@@ -1168,6 +1298,7 @@ static void profile_main(void *arg)
             if (t->lock_wait) {   /* parada na fila do lock: custo da serialização */
                 total++;
                 lockw++;
+                prof_thr_hit(i, t, PT_LOCKW);
                 const char *want = t->thunk;
                 re5_thread *h = g_holder;
                 const char *has = h ? h->thunk : NULL;
@@ -1179,10 +1310,13 @@ static void profile_main(void *arg)
             /* Sem o lock dentro de um handler: bloqueada numa espera (ou um handler
              * NOLOCK curto), não conta. No modo global, sem o lock = parada. */
             if (t->lock_depth <= 0 && (th || g_mode != 1)) {
+                prof_thr_hit(i, t, PT_STOPPED);
                 if (th) {
                     g_pi_total++;
                     tab_hit(g_pi_name, g_pi_hits, th);
                     if (t->cs_waiting) cs_hit(t->cs_waiting, t->cs_owner);
+                    uint32_t wh = t->wait_h;
+                    if (wh) wait_hit(t->tid, wh, t->wait_n, t->wait_sig);
                 }
                 continue;
             }
@@ -1199,9 +1333,12 @@ static void profile_main(void *arg)
             int idle = t->lock_depth <= 0 && th && g_mode == 1;
             ResumeThread((HANDLE)t->host);
             if (idle) {
+                prof_thr_hit(i, t, PT_STOPPED);
                 g_pi_total++;
                 tab_hit(g_pi_name, g_pi_hits, th);
                 if (t->cs_waiting) cs_hit(t->cs_waiting, t->cs_owner);
+                uint32_t wh = t->wait_h;
+                if (wh) wait_hit(t->tid, wh, t->wait_n, t->wait_sig);
             }
             if (!ok || idle) continue;
             total++;
@@ -1210,13 +1347,16 @@ static void profile_main(void *arg)
                 host++;
                 pt_hit(th);
                 hr_hit((uintptr_t)ctx.Rip);
+                prof_thr_hit(i, t, PT_HOST);
             } else if (f >= 0) {
                 gen++;
                 g_pf_hits[f]++;
                 pr_hit((uintptr_t)ctx.Rip);
+                prof_thr_hit(i, t, PT_GEN);
             } else {
                 other++;
                 po_hit((uintptr_t)ctx.Rip);
+                prof_thr_hit(i, t, PT_OTHER);
             }
         }
         re5_mutex_unlock(&g_tid_mu);
@@ -1228,6 +1368,7 @@ static void profile_main(void *arg)
             if (ticks) RE5_INFO("profile", "  threads rodando (código do guest ou handler) por tick: %.2f; %.1f Present/s",
                                 (double)running / (double)ticks, (double)(pc - last_pc) * 1000.0 / (double)(GetTickCount() - last));
             last_pc = pc;
+            thr_report(ticks);
             {   /* chamadas diretas entre funções geradas (RE5_CALL/TAILCALL) por segundo, somadas nas threads */
                 static uint64_t last_calls;
                 uint64_t calls = 0;
@@ -1256,8 +1397,9 @@ void re5_profile_start(void)
     g_pf = calloc(g_npf ? g_npf : 1, sizeof *g_pf);
     g_pf_hits = calloc(g_npf ? g_npf : 1, sizeof *g_pf_hits);
     if (!g_pf || !g_pf_hits) re5_fatal("profile", "sem memória");
-    for (uint32_t i = 0; i < g_npf; i++) g_pf[i] = (prof_fn){(uintptr_t)re5_lifted_table[i].fn, re5_lifted_table[i].va};
+    for (uint32_t i = 0; i < g_npf; i++) g_pf[i] = (prof_fn){(uintptr_t)re5_lifted_table[i].fn, 0, re5_lifted_table[i].va};
     qsort(g_pf, g_npf, sizeof *g_pf, pf_cmp);
+    for (uint32_t i = 0; i < g_npf; i++) g_pf[i].end = pf_end(g_pf[i].host, i + 1 < g_npf ? g_pf[i + 1].host : 0);
     const char *only = getenv("RE5_PROFILE_THREAD");
     if (only && *only) {
         if (!strcmp(only, "main")) g_pf_main_only = 1;
@@ -1350,6 +1492,7 @@ static void *host_entry_detached(void *p)
 {
     trampoline tr = *(trampoline *)p;
     free(p);
+    re5_perf_thread_start();   /* não herda a afinidade de quem criou (a principal fica presa nos núcleos grandes) */
     tr.fn(tr.arg);
     return NULL;
 }

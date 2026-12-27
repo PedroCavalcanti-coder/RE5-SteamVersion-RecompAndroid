@@ -876,6 +876,37 @@ static uint32_t vtable_of(int buffer)
     return g_vt[buffer] = va;
 }
 
+/* Android em segundo plano (d3d9_host.c, portão da superfície): o Present do jogo para e o som
+ * seguia tocando (a thread de som do jogo continua enchendo os buffers), saindo de sincronia.
+ * Pausar a saída para também o cursor de reprodução, e a thread de som espera junto. */
+#if defined(__ANDROID__)
+/* Só SDL_PauseAudioDevice deixa a saída tocando silêncio: minimizado, o áudio do Android gastava ~49% de um núcleo por
+ * nossa causa (A54, 2026-12-23) e esquentava o aparelho antes da partida seguinte. Estas param a saída de verdade; o SDL
+ * só as chama ao processar eventos, e a principal está parada no portão. */
+void openslES_PauseDevices(void);
+void openslES_ResumeDevices(void);
+void aaudio_PauseDevices(void);
+void aaudio_ResumeDevices(void);
+
+static void host_stream_pause(int on)
+{
+    const char *d = SDL_GetCurrentAudioDriver();
+    if (d && !strcmp(d, "openslES")) (on ? openslES_PauseDevices : openslES_ResumeDevices)();
+    else if (d && !strcmp(d, "AAudio")) (on ? aaudio_PauseDevices : aaudio_ResumeDevices)();
+}
+#else
+static void host_stream_pause(int on) { (void)on; }
+#endif
+
+void re5_dsound_pause(int on)
+{
+    if (!g_audio) return;
+    if (!on) host_stream_pause(0);
+    SDL_PauseAudioDevice(g_audio, on ? 1 : 0);
+    if (on) host_stream_pause(1);
+    RE5_INFO("dsound", "saída de áudio %s", on ? "pausada (segundo plano)" : "retomada");
+}
+
 /* ---- DirectSoundCreate8 ---- */
 
 static int open_output(void)

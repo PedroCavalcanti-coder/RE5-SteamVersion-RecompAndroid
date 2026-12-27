@@ -259,9 +259,19 @@ def main():
     notices = os.path.join(rc.REPO, "THIRD_PARTY_NOTICES.txt")
     if os.path.isfile(notices):
         shutil.copy2(notices, os.path.join(a.out, "THIRD_PARTY_NOTICES.txt"))
+    if android and not os.path.isfile(a.seeds):   # sem ela o jogador compila sem funções que o jogo chama (capítulo 2-1)
+        sys.exit(f"[!] {a.seeds} não existe: passe --seeds com o catalog_seeds.txt.")
     if os.path.isfile(a.seeds):
         shutil.copy2(a.seeds, os.path.join(a.out, "catalog_seeds.txt"))
         meta["catalog_seeds"] = "catalog_seeds.txt"
+    # andam juntas: o catálogo enxuto conta com as tabelas de desvio exatas (scripts/conferir_codigo.py prova)
+    for key, name in (("catalog_dead", "catalog_dead.txt"), ("catalog_switches", "catalog_switches.json")):
+        p = os.path.join(os.path.dirname(a.seeds), name)
+        if os.path.isfile(p):
+            shutil.copy2(p, os.path.join(a.out, name))
+            meta[key] = name
+        elif android:
+            sys.exit(f"[!] {p} não existe: sem ele o código do jogador não é o que foi testado.")
     if os.path.isfile(a.exe):
         import code_identity
         with open(os.path.join(a.out, "code_pages.json"), "w", encoding="utf-8") as f:

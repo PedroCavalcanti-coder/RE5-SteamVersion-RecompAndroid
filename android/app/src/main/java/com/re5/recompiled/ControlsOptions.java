@@ -45,6 +45,7 @@ public final class ControlsOptions {
 
     public static void apply(Context ctx, TouchControlsView v) {
         SharedPreferences p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        v.setXboxStyle(PadStyle.isXbox(p.getString(PadStyle.PREF, "")));   // antes de esconder botões: recria a lista
         v.setControlsEnabled(p.getBoolean("touch_enabled", true));
         v.setControlsOpacity(p.getFloat("touch_opacity", 0.85f));
         v.setControlsScale(p.getFloat("touch_scale", 1.0f));
@@ -56,6 +57,7 @@ public final class ControlsOptions {
         v.setStickOptions(p.getBoolean("touch_stick_fixed", false), p.getFloat("touch_stick_dead", 0.10f),
                 p.getFloat("touch_stick_curve", 1.0f), p.getFloat("touch_stick_size", 1.0f));
         for (String[] b : BUTTONS) v.setButtonHidden(b[0], p.getBoolean("touch_hide_" + b[0], false));
+        for (PadStyle.Def d : PadStyle.XBOX_360) v.setButtonHidden(d.id, p.getBoolean("touch_hide_" + d.id, false));
     }
 
     /** Diálogo com as opções (editor de layout): cada mudança vale na hora; onSaved roda ao fechar. */
@@ -79,6 +81,27 @@ public final class ControlsOptions {
         col.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(c, compact ? 14 : 20);
         col.setPadding(pad, dp(c, 8), pad, dp(c, 12));
+
+        col.addView(heading(c, L.t("Estilo dos controles")));
+        final LinearLayout visible = new LinearLayout(c);
+        visible.setOrientation(LinearLayout.VERTICAL);
+        RadioGroup style = new RadioGroup(c);
+        RadioButton re5 = radio(c, L.t("Ícones do RE5 (padrão)"));
+        RadioButton xbox = radio(c, L.t("Controle do Xbox 360"));
+        style.addView(re5);
+        style.addView(xbox);
+        (PadStyle.isXbox(p.getString(PadStyle.PREF, "")) ? xbox : re5).setChecked(true);
+        style.setOnCheckedChangeListener((g, id) -> {
+            boolean x = id == xbox.getId();
+            p.edit().putString(PadStyle.PREF, x ? PadStyle.XBOX : "").apply();
+            if (l != null) {
+                l.onChange("style", x ? 1f : 0f);
+                // a lista de controles foi recriada: repassa os escondidos do estilo novo
+                for (String[] b : buttons(x)) l.onChange("hide_" + b[0], p.getBoolean("touch_hide_" + b[0], false) ? 1f : 0f);
+            }
+            fillVisible(c, visible, p, l, x);
+        });
+        col.addView(style);
 
         check(c, col, p, l, L.t("Mostrar os controles na tela"), "touch_enabled", "enabled", true);
         // Transparência: 1% quase invisível ... 100% o máximo (os botões têm fundo translúcido de propósito)
@@ -122,7 +145,25 @@ public final class ControlsOptions {
         col.addView(menu);
 
         col.addView(heading(c, L.t("Botões visíveis")));
-        for (String[] b : BUTTONS) {
+        fillVisible(c, visible, p, l, PadStyle.isXbox(p.getString(PadStyle.PREF, "")));
+        col.addView(visible);
+
+        col.addView(heading(c, L.t("Controle físico")));
+        check(c, col, p, l, L.t("Esconder quando usar um controle físico"), "touch_autohide_pad", "hide_with_pad", false);
+        return col;
+    }
+
+    /** Botões que dá para esconder em cada estilo (o analógico esquerdo não esconde). */
+    static String[][] buttons(boolean xbox) {
+        if (!xbox) return BUTTONS;
+        java.util.List<String[]> r = new java.util.ArrayList<>();
+        for (PadStyle.Def d : PadStyle.XBOX_360) if (d.kind != PadStyle.LSTICK) r.add(new String[]{d.id, d.name});
+        return r.toArray(new String[0][]);
+    }
+
+    private static void fillVisible(Context c, LinearLayout col, SharedPreferences p, Listener l, boolean xbox) {
+        col.removeAllViews();
+        for (String[] b : buttons(xbox)) {
             // a pref guarda "escondido": a caixa marcada = botão visível
             CheckBox cb = new CheckBox(c);
             cb.setText(L.t(b[1]));
@@ -135,10 +176,6 @@ public final class ControlsOptions {
             });
             col.addView(cb);
         }
-
-        col.addView(heading(c, L.t("Controle físico")));
-        check(c, col, p, l, L.t("Esconder quando usar um controle físico"), "touch_autohide_pad", "hide_with_pad", false);
-        return col;
     }
 
     // ------------------------------------------------------------------ peças de interface

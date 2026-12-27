@@ -39,6 +39,14 @@ static inline trail_t *trail(void)
     return __builtin_expect(t != NULL, 1) ? t : trail_new();
 }
 
+/* A trilha da thread dona de `c` (re5_thread_attach), sem TLS. */
+static inline trail_t *trail_of(const CPU *c)
+{
+    return __builtin_expect(c->host_trail != NULL, 1) ? (trail_t *)c->host_trail : trail();
+}
+
+void *re5_dispatch_trail_block(void) { return trail(); }
+
 void re5_dispatch_trail_ref(const volatile uint32_t **pos, const uint32_t **trail_va)
 {
     trail_t *t = trail();
@@ -124,7 +132,7 @@ static RE5_NORETURN void unresolved(CPU *c, uint32_t va, const char *how)
 
 static inline void go(CPU *c, uint32_t va, const char *how)
 {
-    trail_t *tr = trail();
+    trail_t *tr = trail_of(c);
     uint32_t n = ++tr->pos;
     tr->va[(n - 1) % TRAIL] = va;
     if ((n & 1023u) == 0) re5_guest_preempt();
@@ -137,27 +145,54 @@ static inline void go(CPU *c, uint32_t va, const char *how)
     fn(c);
 }
 
-void dispatch(CPU *c, uint32_t va) { go(c, va, "call/jmp"); }
+RE5_HOT_TEXT RE5_LIFTED void dispatch(CPU *c, uint32_t va) { go(c, va, "call/jmp"); }
 
 /* O cache guarda um ponteiro para o slot (uma palavra, lida e escrita atômica): a tabela não
  * muda depois de montada, então o slot é sempre um par (va, fn) coerente. Dois statics
  * separados (va, fn) deixariam outra thread ver o va novo com o fn velho. */
-void dispatch_ic(CPU *c, uint32_t va, const void **site)
+/* O caso comum não monta quadro de pilha: os raros (sem trilha na CPU, vez do re5_guest_preempt, alvo novo) saem
+ * em posição de cauda. São até 6,3 milhões de passagens por segundo no A54. */
+static RE5_NOINLINE RE5_LIFTED void ic_miss(CPU *c, uint32_t va, const void **site)
+{
+    if (re5_is_thunk(va)) {
+        re5_thunk_invoke(c, va);
+        return;
+    }
+    const slot_t *s = lookup_slot(va);
+    if (!s) unresolved(c, va, "call/jmp");
+    __atomic_store_n((const slot_t **)site, s, __ATOMIC_RELAXED);
+    s->fn(c);
+}
+
+static RE5_NOINLINE RE5_LIFTED void ic_preempt(CPU *c, uint32_t va, const void **site)
+{
+    re5_guest_preempt();
+    ic_miss(c, va, site);
+}
+
+static RE5_NOINLINE RE5_LIFTED void ic_no_trail(CPU *c, uint32_t va, const void **site)
 {
     trail_t *tr = trail();
     uint32_t n = ++tr->pos;
     tr->va[(n - 1) % TRAIL] = va;
     if ((n & 1023u) == 0) re5_guest_preempt();
+    ic_miss(c, va, site);
+}
+
+RE5_HOT_TEXT RE5_LIFTED void dispatch_ic(CPU *c, uint32_t va, const void **site)
+{
+    trail_t *tr = c->host_trail;
+    if (__builtin_expect(!tr, 0)) { ic_no_trail(c, va, site); return; }
+    uint32_t n = ++tr->pos;
+    tr->va[(n - 1) % TRAIL] = va;
+    if (__builtin_expect((n & 1023u) == 0, 0)) { ic_preempt(c, va, site); return; }
     if (re5_is_thunk(va)) {
         re5_thunk_invoke(c, va);
         return;
     }
     const slot_t *s = __atomic_load_n((const slot_t **)site, __ATOMIC_RELAXED);
-    if (__builtin_expect(!s || s->va != va, 0)) {
-        s = lookup_slot(va);
-        if (!s) unresolved(c, va, "call/jmp");
-        __atomic_store_n((const slot_t **)site, s, __ATOMIC_RELAXED);
-    }
+    if (__builtin_expect(!s || s->va != va, 0)) { ic_miss(c, va, site); return; }
     s->fn(c);
 }
-void dispatch_jmp(CPU *c, uint32_t va) { go(c, va, "jmp indireto"); }
+RE5_LIFTED void dispatch_jmp(CPU *c, uint32_t va) { go(c, va, "jmp indireto"); }
+void re5_dispatch_host(CPU *c, uint32_t va) { dispatch(c, va); }

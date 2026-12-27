@@ -138,6 +138,11 @@ int         steam_lan_coop_active(void);
 /* Host: pedido de entrada esperando resposta (preenche "Nome #ID"); answer: 1 aceita, 0 recusa. */
 int         steam_lan_get_pending(char *name, size_t cap, uint64_t *id);
 void        steam_lan_answer_pending(int accept);
+void        steam_lan_set_auto_accept(int on);
+int         steam_lan_get_auto_accept(void);
+/* Espera da thread da rede em ms (2 com gente na sala; 20 sozinho). Exposta para o teste. */
+int         re5_lan_wait_ms(int members, int joining, int bt);
+int         re5_lan_session_live(void);   /* 1 com outro jogador na sala ou entrada em curso */
 
 /* Aviso atual para mostrar na tela (quem quer entrar, quem entrou, falhas), vivo por
  * alguns segundos. 1 = ha aviso; kind: 1 pedido, 2 entrou, 3 problema. */

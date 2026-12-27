@@ -3,8 +3,9 @@
  * tests/unit/test_vk2_present_mode.c).
  *
  * RE5VK2_PRESENT:
- *   ""/NULL    como o jogo pedir: "sem vsync" (D3DPRESENT_INTERVAL_IMMEDIATE) -> IMMEDIATE, e de reserva FIFO no
- *              Android ou MAILBOX no PC; com vsync, FIFO.
+ *   ""/NULL    como o jogo pedir (config.ini, VSYNC): sem vsync (D3DPRESENT_INTERVAL_IMMEDIATE) -> IMMEDIATE, senão
+ *              MAILBOX, senão FIFO; com vsync, FIFO. Até 2026-12-22 a reserva no Android era o FIFO, e o jogo "sem
+ *              vsync" ficava preso na taxa da tela.
  *   off        vsync desligado de verdade em qualquer plataforma: IMMEDIATE, senão MAILBOX, senão FIFO.
  *              No Android a swapchain da plataforma não tem IMMEDIATE: o "sem vsync" é o MAILBOX (BufferQueue
  *              com intervalo 0, o quadro mais novo substitui o que esperava). O bloqueio do vkQueuePresentKHR que
@@ -33,7 +34,8 @@ static inline void vk2_present_modes(const char *want, int game_no_vsync, int an
         out[0] = VK_PRESENT_MODE_IMMEDIATE_KHR;
     } else if (!(want && !strcmp(want, "fifo")) && game_no_vsync) {
         out[0] = VK_PRESENT_MODE_IMMEDIATE_KHR;
-        out[1] = android ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_MAILBOX_KHR;
+        out[1] = VK_PRESENT_MODE_MAILBOX_KHR;
+        (void)android;
     }
 }
 

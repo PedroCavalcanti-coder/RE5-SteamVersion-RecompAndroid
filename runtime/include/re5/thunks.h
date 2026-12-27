@@ -31,6 +31,14 @@
 
 typedef void (*re5_host_fn)(CPU *c);
 
+/* Rotinas do runtime que rodam milhões de vezes por segundo: na mesma faixa do código quente do jogo (seções
+ * .text$hNNNNN de config/hot_functions.txt), na frente. No Android quem junta é o config/android_hot.ld. */
+#if defined(__GNUC__)
+#define RE5_HOT_TEXT __attribute__((section(".text$h")))
+#else
+#define RE5_HOT_TEXT
+#endif
+
 typedef struct {
     re5_host_fn fn;
     const char *name;      /* "kernel32.dll!CreateFileA", "IDirect3DDevice9::Present"... */
@@ -51,6 +59,10 @@ typedef struct {
  * a ponte tem estado compartilhado (hash de objetos, travas, sombras) e um mutex dela
  * poderia travar contra o lock do HLE quando um callback do guest chama o D3D9. */
 #define RE5_THUNK_NOLOCK_HEAP 0x2u
+/* Handler curto que só mexe na CPU, no TEB ou em atômicos: chamado sem a contabilidade do thunk (thunk corrente,
+ * nome, trava, estatística). Sempre junto de RE5_THUNK_NOLOCK. Não vale com o diagnóstico ligado (RE5_FPS_LOG,
+ * RE5_PROFILE, RE5_API_PROF, RE5_WATCHDOG, RE5_D3D9_CENSUS, log em trace), que precisa dela. RE5_THUNK_FAST=0 desliga. */
+#define RE5_THUNK_FAST 0x4u
 /* RE5_D3D9_CENSUS: o handler já foi chamado uma vez (a primeira chamada vai para o log). */
 #define RE5_THUNK_SEEN 0x80000000u
 

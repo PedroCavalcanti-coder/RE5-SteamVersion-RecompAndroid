@@ -19,6 +19,7 @@ Saída para o app, uma por linha:  "@@ <etapa> <fração>"  (progresso), "@@ok <
 "@@erro <mensagem>" (falha esperada). O resto é log.
 """
 import argparse
+import glob
 import hashlib
 import json
 import os
@@ -65,6 +66,7 @@ def write_pack(game, exe, info, so_file, sdk):
     manifest = {
         "format": pb.PACK_FORMAT,
         "abi": pb.PACK_ABI,
+        "release": pb.PACK_RELEASE,
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "origin": "celular",
         "target": sdk["target"],
@@ -83,8 +85,8 @@ def write_pack(game, exe, info, so_file, sdk):
 
 
 def work_key(exe_sha):
-    """A pasta de trabalho só é retomada para o mesmo executável."""
-    return hashlib.sha256(exe_sha.encode()).hexdigest()[:12]
+    """A pasta de trabalho só é retomada para o mesmo executável e a mesma versão do port."""
+    return hashlib.sha256(f"{pb.PACK_RELEASE}:{exe_sha}".encode()).hexdigest()[:12]
 
 
 def main():
@@ -120,6 +122,9 @@ def main():
         w = os.path.join(a.work, "re5-builder-" + work_key(info["sha256"]))
         if not a.resume and os.path.isdir(w):
             pb.remove_work_dir(w, a.game)
+        for old in glob.glob(os.path.join(glob.escape(a.work), "re5-builder-*")):   # de outra versão ou executável: não se retoma
+            if os.path.abspath(old) != os.path.abspath(w):
+                pb.remove_work_dir(old, a.game)
         w = pb.make_work_dir(w, a.game)
         if shutil.disk_usage(w).free < NEED_WORK and not a.resume:
             raise pb.BuilderError(f"falta espaço: a geração precisa de uns {NEED_WORK / 2**30:.0f} GB livres "

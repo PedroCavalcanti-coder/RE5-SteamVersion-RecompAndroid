@@ -37,6 +37,7 @@
 #include "vk2_tbdr.h"
 #include "vk2_layout.h"
 #include "vk2_ctx.h"
+#include "vk2_profile.h"
 
 #ifndef FOURCC
 #define FOURCC(a, b, c, d) ((D3DFORMAT)((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24))
@@ -64,7 +65,7 @@
     X(vkGetPipelineCacheData) X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkResetDescriptorPool)        \
     X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdExecuteCommands)              \
     X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer)             \
-    X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdClearAttachments)               \
+    X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdPushConstants) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdClearAttachments)               \
     X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) X(vkCmdSetStencilReference)                          \
     X(vkCmdSetDepthBias) X(vkCmdSetBlendConstants)                                                                 \
     X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp)                       \
@@ -96,6 +97,8 @@ typedef struct {
     uint32_t guest_va;         /* endereço do own_block no guest */
 } vk_alloc;
 
+
+#include "vk2_passopt.h"
 
 /* ---- envios (um command buffer por envio; anel de VK_SLOTS) ---- */
 
@@ -138,6 +141,7 @@ typedef struct {
 
 typedef struct vk_device vk_device;
 typedef struct vk2_fsr vk2_fsr;   /* FSR 1.0 do Present (vk2_fsr.c) */
+typedef struct vk2_framegen vk2_framegen;   /* geração de quadros (vk2_framegen.c) */
 
 enum { VKO_SURFACE = 1, VKO_TEXTURE, VKO_CUBE, VKO_VOLUME, VKO_VB, VKO_IB, VKO_DECL, VKO_VS, VKO_PS, VKO_QUERY };
 
@@ -162,6 +166,8 @@ struct vk_image {             /* imagem de textura, alvo de render, profundidade
     vk_alloc mem;
     VkImageView view;          /* para amostrar (todos os níveis e faces) */
     VkImageView *rt_views;     /* por (camada, nível): para render target / anexo */
+    VkImageView *stor_views;   /* por nível: vista RGBA8 de gravação do vk2_mipgen.c; NULL = imagem sem STORAGE */
+    uint8_t vs_read;           /* já foi lida por um vertex shader (animação facial): as barreiras incluem o VS */
     uint8_t attach;            /* criada como alvo de render ou profundidade (não usa o cb de upload) */
     const vk_format *fmt;
     VkFormat vkf;              /* o formato escolhido (fmt->vk ou o substituto que a GPU aceita) */
@@ -241,7 +247,6 @@ typedef struct {
 
 /* ---- device ---- */
 
-#define VK_MAX_IMAGES 8
 #define VK_MAX_SAMPLERS 20      /* 0-15 PS, 16-19 VS (D3DVERTEXTEXTURESAMPLER0 = 257) */
 
 typedef struct { uint64_t key[6]; VkPipeline pipe; } vk_pipe_entry;
@@ -283,9 +288,9 @@ struct vk_device {
     VkFormat swap_format;
     VkExtent2D swap_extent;
     uint32_t nimages;
-    VkImage images[VK_MAX_IMAGES];
-    VkImageView image_views[VK_MAX_IMAGES];
-    VkImageLayout swap_layouts[VK_MAX_IMAGES];
+    VkImage images[VK2_MAX_SWAP_IMAGES];
+    VkImageView image_views[VK2_MAX_SWAP_IMAGES];
+    VkImageLayout swap_layouts[VK2_MAX_SWAP_IMAGES];
     int swap_has_transfer_dst;
     int can_blit_to_swap;
     VkSampler present_sampler;
@@ -297,7 +302,9 @@ struct vk_device {
     VkImageLayout present_img_layout;
     VkPipeline present_pipe;
     vk2_fsr *fsr;              /* RE5VK2_FSR=1: pipelines e imagem do FSR (NULL = desligado) */
-    VkSemaphore done[VK_MAX_IMAGES];
+    vk2_framegen *fg;          /* RE5VK2_FRAMEGEN=1 (NULL = desligado) */
+    VkSemaphore fg_wait, fg_signal;   /* 2ª imagem da swapchain neste envio (o quadro gerado); submit() consome */
+    VkSemaphore done[VK2_MAX_SWAP_IMAGES];
     VkSemaphore acquired[VK_SLOTS];
 
     VkCommandPool pool;
@@ -412,6 +419,14 @@ struct vk_device {
     uint32_t pipe_hash_cap;
     struct { int on; float color[4][4]; float z; uint32_t stencil; DWORD flags; } pending_clear;
 
+    vk2_late_tab late;         /* RE5VK2_EAGER_BARRIER: texturas que já dividiram um passe com estes alvos */
+    vk2_park_tab park;         /* RE5VK2_CLEAR_PARK: Clears que ainda não foram para a GPU */
+    /* RE5VK2_DS_DROP: drop_ds = o passe que este draw abre não precisa da profundidade; pass_nods = o passe aberto está sem ela;
+     * ds_used = alvos em que um draw precisou dela no meio do passe (não tentar de novo); last_drop = estado do last_pipe. */
+    int drop_ds, pass_nods, last_drop;
+    vk2_late_tab ds_used;
+    uint32_t map_ps, map_vs;   /* RE5VK2_FRAME_MAP: shaders do último draw do passe */
+
     uint64_t next_img_id;
     vk2_tbdr tbdr;
     const char *split_why;    /* motivo da divisão no prepare (vai para tm.pw_*) */
@@ -446,6 +461,7 @@ struct vk_device {
     int in_flush, flush_pending;
     int split_present;
     uint32_t pass_draws;      /* draws no passe aberto */
+    uint8_t full_cover;       /* o draw em preparo regrava o RT0 inteiro (RE5VK2_MIP_DONTCARE): o passe abre sem carregar o alvo */
     const void *last_pass_rt0, *last_pass_ds;   /* alvos do último passe fechado (contagem de reabertos) */
     uint32_t last_pass_mrt, last_pass_sub0;   /* sub0: camada<<16 | nível do RT0 do último passe */   /* bits 1..3: RT1..3 presentes no último passe */
     uint8_t pass_was_split;   /* 1 se vk2_end_rendering foi chamado por need_split */
@@ -470,6 +486,11 @@ struct vk_device {
         const char *pw_name[RE5VK2_PW_MAX];
         uint32_t pw_n[RE5VK2_PW_MAX], pw_used;
         uint32_t pd_hist[5], reopen, reopen_mrt, lazy_kept;   /* lazy_kept: trocas de alvo desfeitas antes de um draw (passe mantido) */   /* reopen_mrt: mesmo RT0+DS, só RT1..3 mudou */
+        /* Economia de passes (vk2_passopt.h): barreiras adiantadas; Clears guardados, dobrados num loadOp, executados à
+         * parte porque alguém leu o alvo, e mortos (outro Clear ou uma cópia por cima); passes que só diferem do anterior
+         * na profundidade (medida: teto de um próximo passo). */
+        uint32_t eager, park_n, park_load, park_exec, park_dead, reopen_ds;
+        uint32_t computes, ds_drop;           /* passes trocados por compute; passes abertos sem a profundidade (RE5VK2_DS_DROP) */
         VkQueryPool pool;                     /* 2 timestamps por slot: começo e fim do envio */
         uint32_t valid_bits;
         float period;                         /* ns por tique do timestamp */
@@ -554,6 +575,9 @@ int vk2_img_needs_barrier(const vk_image *im, uint32_t base_level, uint32_t leve
 void vk2_img_transition(vk_device *d, VkCommandBuffer cb, vk_image *im, uint32_t base_level, uint32_t level_count,
                           uint32_t base_layer, uint32_t layer_count, VkImageLayout new_layout,
                           VkPipelineStageFlags shader_stages);
+/* Guarda um Clear do sub-recurso inteiro (RE5VK2_CLEAR_PARK); vk2_img_transition o executa se alguém usar a imagem antes. */
+int vk2_park_on(const vk_device *d);
+void vk2_park_clear(vk_device *d, const vk2_parked *c);
 void vk2_img_mark_written(vk_image *im, uint32_t base_level, uint32_t level_count,
                             uint32_t base_layer, uint32_t layer_count);
 const vk_format *vk2_format(D3DFORMAT f);
@@ -623,5 +647,14 @@ void vk2_draw_destroy(vk_device *d);
 /* Referências como no D3D9: a superfície de uma textura conta na textura. NULL é aceito. */
 void vk2_addref(vk_obj *o);    /* vk_res.c */
 void vk2_release(vk_obj *o);   /* vk_res.c: Release genérico (destrói na última) */
+
+/* ---- mips por compute (vk2_mipgen.c) ---- */
+#include "vk2_mipgen.h"
+#include "vk2_quad.h"
+int vk2_mipgen_on(vk_device *d);
+int vk2_quad_on(vk_device *d);
+/* src[1] só na mistura de cubos (senão NULL); layer = face do destino; kind: 0 = vk2_mip_push, 1 = vk2_cube_push, 2 = vk2_quad_push. */
+int vk2_mipgen_run(vk_device *d, vk_image *const src[2], const VkSampler smp[2], vk_image *dst, uint32_t layer, uint32_t level, float lod,
+                   int kind, const void *push, const int32_t size[2]);
 
 #endif /* RE5VK2_CORE_H */

@@ -153,6 +153,10 @@ HARNESS = r"""#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
+/* overrides.c escreve no log (RE5_MEMCPY_PROF); aqui não há o runtime. */
+#include "re5/log.h"
+void re5_log(re5_log_level level, const char *ch, const char *fmt, ...) { (void)level; (void)ch; (void)fmt; }
+int re5_log_enabled(re5_log_level level) { (void)level; return 0; }
 #include "%(overrides)s"
 uint32_t g_image_delta;
 #if !RE5_GUEST_BASE_FIXED

@@ -129,15 +129,29 @@ public class ExtractService extends Service {
 
             @Override
             public void onSuccess(int totalFiles, long totalBytes) {
+                keepSave(target);
                 finish(null);
             }
 
             @Override
             public void onError(String error) {
+                keepSave(target);
                 finish(error);
             }
         });
         return START_NOT_STICKY;
+    }
+
+    /** O arquivo do jogo pode trazer um save (a pasta do PC inteira). Com um save na pasta do jogador, vale o dela; o do arquivo
+     *  fica em save_backup/. Antes de o serviço se dar por terminado: até lá o launcher não copia nada para a pasta. */
+    private void keepSave(File game) {
+        File ext = SaveSync.externalDir(this);
+        if (ext == null || !SaveSync.hasAccess() || !GameFolders.conflict(game, ext)) return;
+        try {
+            GameFolders.use(game, ext, true);
+        } catch (java.io.IOException e) {
+            android.util.Log.e("RE5Extract", "save da pasta não voltou ao jogo", e);
+        }
     }
 
     /** Notificação no máximo 1x/s (cada notify() é uma chamada ao sistema), com a mesma linha da tela. */

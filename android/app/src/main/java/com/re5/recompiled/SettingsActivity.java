@@ -85,6 +85,7 @@ public final class SettingsActivity extends Activity {
         if ("vk2".equals(prefs.getString("gfx_renderer", ""))) prefs.edit().putString("gfx_renderer", "").apply();
         String pm = prefs.getString("gfx_present", "");
         if ("mailbox".equals(pm) || "immediate".equals(pm)) prefs.edit().putString("gfx_present", "off").apply();
+        LanIdentity.ensureConfig(this, GameStorage.gameDir(this));
         ini = new GameConfigIni(GameStorage.gameDir(this));
         tab = getIntent().getIntExtra(EXTRA_TAB, TAB_MENU);
         fromMenu = tab == TAB_MENU;   // veio da engrenagem: na vertical, voltar leva ao menu
@@ -264,18 +265,21 @@ public final class SettingsActivity extends Activity {
             resVals = java.util.Arrays.copyOf(resVals, resVals.length + 1);
             resVals[resVals.length - 1] = res;
         }
-        choiceIni(L.t("Resolução interna"), L.t("Resolução em que o jogo desenha; a tela estica para caber. Menor = mais FPS."),
+        choiceIni(L.t("Resolução interna"), L.t("Resolução em que o jogo desenha. Menor = mais FPS. Fica aqui porque o menu do jogo não oferece as menores que 800x600."),
                 resVals, resVals, "DISPLAY", "Resolution", res);
-        choicePref(L.t("Limite de FPS"), L.t("Segura o jogo num ritmo fixo: menos calor e bateria, quadro mais estável."),
-                new String[]{L.t("Sem limite"), L.t("30 FPS"), L.t("45 FPS"), L.t("60 FPS")}, new String[]{"", "30", "45", "60"}, "gfx_fps_cap");
-        choicePref(L.t("Taxa da tela"),
-                L.t("Máxima (120 Hz onde houver): o quadro aparece assim que fica pronto, em vez de esperar o próximo 1/60 s, e o FPS pode passar de 60. Gasta um pouco mais de bateria. 60 Hz = como antes."),
-                new String[]{L.t("Máxima do aparelho"), "60 Hz", L.t("O sistema escolhe")}, new String[]{"", "60", "0"}, "gfx_refresh");
-        choicePref(L.t("Sincronia vertical (Vulkan 1.1)"),
-                L.t("Desligada: o quadro vai para a tela assim que fica pronto e o FPS pode passar da taxa da tela. No Android isso usa o modo Mailbox (o Android não tem o modo imediato); ")
-                        + L.t("se o quadro travar no seu aparelho, volte para 'Como o jogo pedir'. Ligada: o FPS prende na taxa da tela. Só vale no Vulkan 1.1."),
-                new String[]{L.t("Como o jogo pedir"), L.t("Ligada (FIFO)"), L.t("Desligada")},
-                new String[]{"", "fifo", "off"}, "gfx_present");
+        choicePref(L.t("Formato da tela"), L.t("Tela inteira: a imagem ocupa a tela do celular. 16:9: a proporção do jogo, com bordas pretas nos lados."),
+                new String[]{L.t("Tela inteira"), L.t("16:9 com bordas")}, new String[]{"", "16:9"}, "screen_shape");
+        action(L.t("Restaurar configurações do jogo"), L.t("Volta gráficos, IA e Ajustes do Port ao padrão. O save não muda. Feche o jogo antes."),
+                () -> new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                        .setTitle(L.t("Restaurar configurações do jogo"))
+                        .setMessage(L.t("Volta gráficos, IA e Ajustes do Port ao padrão. O save não muda. Feche o jogo antes."))
+                        .setNegativeButton(L.t("Cancelar"), null)
+                        .setPositiveButton(L.t("Restaurar"), (d, w) -> {
+                            ConfigOrigin.reset(GameStorage.gameDir(this));
+                            ini = new GameConfigIni(GameStorage.gameDir(this));
+                            showTab(tab);
+                        }).show());
+        note(L.t("FPS, sincronia vertical, taxa da tela, sombras, texturas e qualidade ficam no menu do jogo: Opções, Configurações do sistema."));
         choicePref(L.t("Quadros em voo (Vulkan 1.1)"), L.t("Mais quadros = mais FPS e mais atraso de entrada. Só vale no Vulkan 1.1."),
                 new String[]{L.t("Padrão (2)"), "1", "2", "3"}, new String[]{"", "1", "2", "3"}, "gfx_latency");
         choicePref(L.t("Renderizador"), L.t("Vulkan 1.1 é o padrão e o que mais dá FPS. DXVK fica como alternativa se algo desenhar errado no seu aparelho."),
@@ -290,16 +294,6 @@ public final class SettingsActivity extends Activity {
 
         buildFsr();
 
-        section(L.t("Qualidade do jogo (config.ini)"));
-        if (!ini.exists()) note(L.t("O config.ini aparece depois que o jogo abrir uma vez; até lá vale o padrão do jogo."));
-        String[] q3 = {L.t("Baixa"), L.t("Média"), L.t("Alta")};
-        String[] q3v = {"LOW", "MIDDLE", "HIGH"};
-        choiceIni(L.t("Sombras"), L.t("Mais caras na GPU."), q3, q3v, "GRAPHICS", "ShadowQuality", ini.get("GRAPHICS", "ShadowQuality", "LOW"));
-        choiceIni(L.t("Texturas"), L.t("Mais memória."), q3, q3v, "GRAPHICS", "TextureDetail", ini.get("GRAPHICS", "TextureDetail", "LOW"));
-        choiceIni(L.t("Efeitos"), L.t("Fumaça, fogo e partículas."), q3, q3v, "GRAPHICS", "EffectQuality", ini.get("GRAPHICS", "EffectQuality", "LOW"));
-        choiceIni(L.t("Iluminação"), "", q3, q3v, "GRAPHICS", "Lighting", ini.get("GRAPHICS", "Lighting", "LOW"));
-        choiceIni(L.t("Desfoque de movimento"), "", new String[]{L.t("Desligado"), L.t("Baixo"), L.t("Alto")}, new String[]{"NONE", "LOW", "HIGH"},
-                "GRAPHICS", "MotionBlurQuality", ini.get("GRAPHICS", "MotionBlurQuality", "NONE"));
     }
 
     /** FSR 1.0 (vk2): liga, escala da resolução interna, nitidez e proporção. Vai para o GameActivity (RE5VK2_FSR*). */
@@ -339,9 +333,6 @@ public final class SettingsActivity extends Activity {
         choicePref(L.t("Nitidez (RCAS)"), L.t("Realça os detalhes depois do reescalamento. Desligada economiza um passe de GPU."),
                 new String[]{L.t("Média (padrão)"), L.t("Desligada"), L.t("Suave"), L.t("Forte")},
                 new String[]{"", "0", "0.3", "0.85"}, "fsr_sharp");
-        switchPref(L.t("Esticar para preencher a tela"), L.t("Ligado (padrão): a imagem ocupa a tela toda, como sem o FSR. Desligado: mantém a proporção, com barras pretas ")
-                        + L.t("(o toque direto nos menus e os botões na tela podem ficar deslocados)."),
-                "fsr_fill", true);
     }
 
     /** Resolução do jogo para a escala do FSR (ver GameConfigIni.fsrResolution). */
@@ -362,6 +353,8 @@ public final class SettingsActivity extends Activity {
             note(L.t("Controles na tela desligados. O controle físico e o teclado continuam funcionando."));
             return;
         }
+        choicePref(L.t("Estilo dos controles"), L.t("Ícones do RE5: um botão por ação do jogo. Xbox 360: os botões do controle nos lugares do controle (LT mira, RT atira)."),
+                new String[]{L.t("Ícones do RE5 (padrão)"), L.t("Controle do Xbox 360")}, new String[]{"", PadStyle.XBOX}, PadStyle.PREF);
         action(L.t("Editar layout"), L.t("Arraste os botões e pince para mudar o tamanho de cada um."),
                 () -> startActivity(new Intent(this, ControlsEditorActivity.class)));
         switchPref(L.t("Mostrar os controles na tela"), "", "touch_enabled", true);
@@ -444,16 +437,13 @@ public final class SettingsActivity extends Activity {
 
     private void buildPerf() {
         section(L.t("Processador"));
-        switchPref(L.t("Modo paralelo"), L.t("As threads do jogo rodam ao mesmo tempo (bem mais FPS). Experimental no ARM: o jogo ")
-                + L.t("foi feito para a memória do x86; se aparecer travamento ou defeito raro, desligue para comparar. ")
-                + L.t("Desligado, o jogo roda uma thread por vez e vê só 2 núcleos."), "parallel_mode", true);
         int nCores = Runtime.getRuntime().availableProcessors();
         String defJt = String.valueOf(nCores >= 8 ? 4 : (nCores >= 4 ? 4 : 2));
         String jt = ini.get("CPU", "JobThread", defJt);
         String[] jobVals = {"1", "2", "3", "4", "5", "6", "7", "8"};
         String[] jobNames = {"1", "2", "3", "4", "5", "6", "7", "8 (" + L.t("todos") + ")"};
         choiceIni(L.t("Threads de trabalho do jogo"), L.t("Workers do motor (física, animação, efeitos), lidos ao abrir o jogo. ")
-                        + L.t("Ganho pequeno: o limite é a thread principal. Sem o modo paralelo o jogo usa no máximo 2."),
+                        + L.t("Ganho pequeno: o limite é a thread principal."),
                 jobNames, jobVals, "CPU", "JobThread", jt);
     }
 
@@ -1016,14 +1006,7 @@ public final class SettingsActivity extends Activity {
                 Toast.makeText(this, L.t("Não consegui usar essa pasta."), Toast.LENGTH_LONG).show();
                 return;
             }
-            SaveSync.setExternalDir(this, dir);
-            new Thread(() -> {   // junta os dois lados: o que for mais novo vence em cada arquivo
-                int a = SaveSync.pull(this), b = SaveSync.push(this);
-                runOnUiThread(() -> {
-                    Toast.makeText(this, a < 0 || b < 0 ? L.t("Não consegui copiar os saves") : L.t("Pasta escolhida: ") + dir.getAbsolutePath(), Toast.LENGTH_LONG).show();
-                    if (!isFinishing() && !isDestroyed()) showTab(tab);
-                });
-            }, "re5-save-sync").start();
+            SaveSync.choose(this, dir, () -> showTab(tab));
             return;
         }
         if (requestCode == REQ_ADD_MOD && resultCode == RESULT_OK && data != null && data.getData() != null) {

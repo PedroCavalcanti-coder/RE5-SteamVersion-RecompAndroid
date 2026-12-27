@@ -1,4 +1,4 @@
-RE5Builder 0.2 - gera o código do Resident Evil 5 para o celular
+RE5Builder 0.3 - gera o código do Resident Evil 5 para o celular
 =================================================================
 
 O que ele faz
@@ -11,6 +11,10 @@ O que você precisa
   - O re5dx9.clean.exe de uma cópia sua do Resident Evil 5 Gold Edition (Steam, build de 13/02/2023).
     Este projeto não fornece esse arquivo nem ensina a obtê-lo. Outras versões funcionam com um aviso, sem garantia.
 
+IMPORTANTE: compile de novo a cada versão
+  O app só aceita código gerado pelo RE5Builder da MESMA versão. As correções de erros ficam no código compilado: usar o
+  código antigo no app novo mantinha os erros já corrigidos. Seus saves e os arquivos do jogo não são afetados.
+
 Como usar
   1. Mantenha esta pasta inteira (RE5Builder.exe, re5-pipeline.exe, _internal e sdk).
   2. Abra RE5Builder.exe. Se o Windows mostrar "editor desconhecido" (o programa não é assinado):
@@ -18,7 +22,7 @@ Como usar
   3. Em "1", escolha o re5dx9.clean.exe (ou a pasta que o tem).
   4. Em "2", escolha onde salvar o RE5-jogo-decompilado.zip.
   5. Clique em "Decompilar o jogo" e espere. O log mostra cada etapa.
-  6. Copie o RE5-jogo-decompilado.zip para o celular. No app (re5_port_0.2.apk), card "Jogo decompilado" > "Escolher o zip do jogo decompilado...".
+  6. Copie o RE5-jogo-decompilado.zip para o celular. No app (re5_port_0.3.apk), card "Jogo decompilado" > "Escolher o zip do jogo decompilado...".
   O jogo (pasta nativePC_MT) e os mods entram pelo próprio app: veja o README do projeto.
 
 Pelo RecompLauncher (opcional, Windows)

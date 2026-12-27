@@ -63,7 +63,7 @@ def main():
     datas.append((os.path.join(rc.REPO, "THIRD_PARTY_NOTICES.txt"), "."))
     cfg_dir = os.path.join(rc.REPO, "config")
     for name in sorted(os.listdir(cfg_dir)):
-        if name.endswith(CONFIG_GLOBS) and name != "catalog_seeds.txt" and os.path.isfile(os.path.join(cfg_dir, name)):
+        if name.endswith(CONFIG_GLOBS) and name not in ("catalog_seeds.txt", "catalog_dead.txt", "catalog_switches.json") and os.path.isfile(os.path.join(cfg_dir, name)):
             datas.append((os.path.join(cfg_dir, name), "config"))
     for lic in LICENSE_FILES:
         p = os.path.join(pc, lic)

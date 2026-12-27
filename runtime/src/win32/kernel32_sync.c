@@ -24,6 +24,8 @@
 
 #include "kernel32_internal.h"
 #include "../core/host_sync.h"
+#include "re5/stats.h"
+#include "re5/fast_tls.h"
 
 #define K32_WAIT_OBJECT_0  0x00000000u
 #define K32_WAIT_ABANDONED 0x00000080u
@@ -39,6 +41,13 @@
 static uint32_t cur_tid(void)
 {
     re5_thread *t = re5_thread_current();
+    return t ? t->tid : 0;
+}
+
+/* O mesmo, para o caminho quente: sem TLS (re5_thread_of). */
+static inline uint32_t tid_of(const CPU *c)
+{
+    re5_thread *t = re5_thread_of(c);
     return t ? t->tid : 0;
 }
 
@@ -404,7 +413,7 @@ static int cs_hle_try(uint32_t cs, uint32_t tid)
 
 static void cs_enter_hle(CPU *c)
 {
-    uint32_t cs = re5_arg(c, 0), tid = cur_tid();
+    uint32_t cs = re5_arg(c, 0), tid = tid_of(c);
     if (cs_hle_try(cs, tid)) return;
     volatile uint32_t *own = (volatile uint32_t *)re5_g2h(cs + CS_OWNER);
     cs_record_contention(cs, tid, *own, k32_r32(c->esp));
@@ -419,8 +428,10 @@ static void cs_enter_hle(CPU *c)
     cs_stripe *s = stripe_of(cs);
     cs_waiter me;
     re5_cond_init(&me.cv);
-    re5_thread *t = re5_thread_current();
+    re5_thread *t = re5_thread_of(c);
+    const char *prev_name = t ? t->thunk : NULL;   /* o atalho (RE5_THUNK_FAST) não grava o nome; quem dorme grava */
     if (t) {
+        t->thunk = "kernel32.dll!EnterCriticalSection";
         t->cs_waiting = cs;
         t->cs_owner = *own;
     }
@@ -452,6 +463,7 @@ static void cs_enter_hle(CPU *c)
     re5_mutex_unlock(&s->mu);
     re5_cond_destroy(&me.cv);
     if (t) {
+        t->thunk = prev_name;
         t->cs_waiting = 0;
         t->cs_owner = 0;
     }
@@ -460,7 +472,7 @@ static void cs_enter_hle(CPU *c)
 
 static void cs_leave_hle(CPU *c)
 {
-    uint32_t cs = re5_arg(c, 0), tid = cur_tid();
+    uint32_t cs = re5_arg(c, 0), tid = tid_of(c);
     volatile uint32_t *own = (volatile uint32_t *)re5_g2h(cs + CS_OWNER);
     uint32_t owner = __atomic_load_n(own, __ATOMIC_RELAXED), rec = k32_r32(cs + CS_RECURSION);
     if (owner != tid || !rec)
@@ -486,7 +498,7 @@ static void k_EnterCriticalSection(CPU *c)
 
 static void k_TryEnterCriticalSection(CPU *c)
 {
-    if (re5_guest_lock_mode_hle()) c->eax = (uint32_t)cs_hle_try(re5_arg(c, 0), cur_tid());
+    if (re5_guest_lock_mode_hle()) c->eax = (uint32_t)cs_hle_try(re5_arg(c, 0), tid_of(c));
     else cs_tryenter_global(c);
 }
 
@@ -527,16 +539,16 @@ static void k_TlsFree(CPU *c)
 static void k_TlsGetValue(CPU *c)
 {
     uint32_t i = re5_arg(c, 0);
-    re5_thread *t = re5_thread_current();
+    re5_thread *t = re5_thread_of(c);
     if (!tls_ok(i) || !t) { re5_set_last_error(K32_ERROR_INVALID_PARAMETER); c->eax = 0; return; }
     c->eax = k32_r32(t->teb + RE5_TEB_TLS_SLOTS + 4 * i);
-    re5_set_last_error(K32_ERROR_SUCCESS);   /* o Windows faz isso: 0 vira valor válido */
+    k32_w32(t->teb + RE5_TEB_LAST_ERROR, K32_ERROR_SUCCESS);   /* o Windows faz isso: 0 vira valor válido */
 }
 
 static void k_TlsSetValue(CPU *c)
 {
     uint32_t i = re5_arg(c, 0);
-    re5_thread *t = re5_thread_current();
+    re5_thread *t = re5_thread_of(c);
     if (!tls_ok(i) || !t) { re5_set_last_error(K32_ERROR_INVALID_PARAMETER); c->eax = 0; return; }
     k32_w32(t->teb + RE5_TEB_TLS_SLOTS + 4 * i, re5_arg(c, 1));
     c->eax = 1;
@@ -557,17 +569,79 @@ static void k_InterlockedExchangeAdd(CPU *c)
 
 /* ---- objetos de espera ---- */
 
-/* Uma thread parada em wait_objects (na pilha dela) e a inscrição dela num objeto. */
-typedef struct k32_waiter { re5_cond cv; } k32_waiter;
+/* ---- como uma thread dorme e é acordada (2026-12-19) ----
+ *
+ * Antes: cada espera tinha uma variável de condição na pilha, e quem sinalizava a acordava ainda
+ * segurando g_mu (o mutex único de todos os objetos): a thread acordada tentava pegar g_mu, achava
+ * ocupado e dormia de novo - dois acordares por passagem de bastão. No job system do RE5 (a thread
+ * principal acorda 7 workers e espera todos, a cada lote; RE5_PROFILE de todas as threads) metade da
+ * espera da principal era isso, com nenhum worker rodando.
+ *
+ * Agora cada thread tem um "estacionamento" (k32_waiter): uma palavra de estado onde ela dorme com
+ * re5_addr_wait (WaitOnAddress / futex). Ele é alocado uma vez por thread do host e NUNCA liberado,
+ * então quem sinaliza junta os estacionamentos sob g_mu, solta g_mu e só então acorda - sem lock na
+ * mão. Acordar um estacionamento cuja espera já acabou (prazo, outro objeto) só dá um despertar à
+ * toa na próxima espera daquela thread, que confere o estado de novo.
+ * Protocolo: sob g_mu, quem vai dormir se inscreve e põe state = 0; solta g_mu; dorme enquanto
+ * state == 0. Quem sinaliza muda o objeto, junta os inscritos sob g_mu e, fora dele, põe state = 1
+ * e acorda. Como a inscrição e a coleta são sob g_mu, nenhum sinal se perde. */
+typedef struct k32_waiter {
+    volatile uint32_t  state;
+    /* Acordar em árvore (job_wake, RE5_JOB_FAN): estacionamentos que esta thread acorda assim que ela acordar.
+     * Gravado sob g_mu, só em quem está inscrito e com a vaga livre; tirado por troca atômica. */
+    struct k32_waiter *kid[2];
+} k32_waiter;
 typedef struct k32_wnode {
     k32_waiter       *who;
     struct k32_wnode *next;
+    struct wait_set  *all;   /* WaitAll: o conjunto inteiro (na pilha de quem espera); NULL = basta um */
 } k32_wnode;
 
+RE5_TLS_PTR(k32_waiter *, t_parker)
+
+static k32_waiter *my_parker(void)
+{
+    k32_waiter *p = t_parker_get();
+    if (__builtin_expect(!p, 0)) {
+        p = calloc(1, sizeof *p);   /* uma por thread do host, nunca liberada (ver acima) */
+        if (!p) re5_fatal("kernel32", "sem memória para a espera da thread");
+        t_parker_set(p);
+    }
+    return p;
+}
+
+/* Inscritos a acordar depois de soltar g_mu. */
+#define WAKE_MAX 64u
+typedef struct { k32_waiter *w[WAKE_MAX]; uint32_t n; } wake_list;
+
+static void wake_one(k32_waiter *p)
+{
+    __atomic_store_n(&p->state, 1u, __ATOMIC_RELEASE);
+    re5_addr_wake_one(&p->state);
+}
+
+/* Esta thread acordou: passa o despertar adiante (job_wake). Sem lock. */
+static void wake_kids(k32_waiter *me)
+{
+    for (int i = 0; i < 2; i++) {
+        if (!__atomic_load_n(&me->kid[i], __ATOMIC_ACQUIRE)) continue;
+        k32_waiter *k = __atomic_exchange_n(&me->kid[i], NULL, __ATOMIC_ACQ_REL);
+        if (k) wake_one(k);
+    }
+}
+
+/* Fora de g_mu: acorda quem foi juntado. */
+static void wake_fire(wake_list *wl)
+{
+    for (uint32_t i = 0; i < wl->n; i++) wake_one(wl->w[i]);
+    wl->n = 0;
+}
+
 typedef struct waitable {
-    k32_wnode *waiters;            /* sob g_mu: quem espera este objeto agora */
+    k32_wnode *waiters;            /* sob g_mu (escrita); lido atômico pelo SetEvent sem lock */
     re5_handle_type type;
-    int      manual, signaled;     /* evento; thread: terminou */
+    int      manual;               /* evento */
+    int      signaled;             /* evento (atômico: SetEvent/ResetEvent/espera sem g_mu); thread: terminou */
     uint32_t owner, recursion;     /* mutex */
     int32_t  count, max;           /* semáforo */
     uint32_t tid, exit_code;       /* thread */
@@ -577,6 +651,7 @@ typedef struct waitable {
     char    *name;
     uint32_t handle;
     struct waitable *next_named;
+    uint32_t signal_tid;           /* sob g_mu: TID do guest do último sinal (RE5_PROFILE) */
 } waitable;
 
 static re5_mutex g_mu;
@@ -584,15 +659,52 @@ static re5_cond g_cv;              /* só criação/retomada de thread (tid, sus
 static int g_ready;
 static waitable *g_named;
 static uint64_t g_idle_wakeups;    /* sob g_mu: acordou numa espera e nada estava pronto */
+static uint64_t g_all_skipped;     /* sob g_mu: sinais que não acordaram um WaitAll ainda incompleto */
+
+/* Os objetos de um WaitAll que dorme. Vive na pilha de quem espera, que só sai depois de se desinscrever
+ * sob g_mu; quem sinaliza o lê sob g_mu. */
+typedef struct wait_set { waitable **w; uint32_t n, tid; } wait_set;
+static int ready(const waitable *w, uint32_t tid);
 
 uint64_t re5_k32_idle_wakeups(void) { return __atomic_load_n(&g_idle_wakeups, __ATOMIC_RELAXED); }
 
-/* Sob g_mu: o estado de `w` mudou; quem o espera reavalia. Acorda todos os inscritos
- * (não só um): um acordado pode estar num WaitAll que ainda não fecha, ou pegar outro
- * objeto do WaitAny, e o sinal não pode se perder. */
-static void wake_waiters(waitable *w)
+/* RE5_WAITALL_LAZY=1: só o sinal que completa o conjunto acorda quem está num WaitAll. Padrão (0): todo sinal
+ * acorda. A principal do jogo espera até 7 workers assim, e é acordada a cada um que termina só para ver que
+ * faltam outros e dormir de novo. Desligado porque, medido no PC (test_job_system, 24/12/2026, 4 rodadas), poupa
+ * esses despertares mas o lote de modo fixo demora 15-30% mais: acordada cedo, a principal já está de pé quando o
+ * último termina. Pode valer pela bateria; só com medida no aparelho.
+ * Nenhum sinal se perde: quem sinaliza grava o estado do objeto ANTES de entrar em g_mu e confere o conjunto
+ * dentro dele. Dos sinais que completam o conjunto, o último a entrar em g_mu vê o estado de todos os outros. */
+static int waitall_lazy(void)
 {
-    for (k32_wnode *n = w->waiters; n; n = n->next) re5_cond_signal(&n->who->cv);
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RE5_WAITALL_LAZY");
+        on = e && *e == '1';
+        if (on) RE5_INFO("kernel32", "RE5_WAITALL_LAZY=1: só o sinal que completa o WaitAll acorda quem espera");
+    }
+    return on;
+}
+
+static int set_ready(const wait_set *s)
+{
+    for (uint32_t i = 0; i < s->n; i++)
+        if (!ready(s->w[i], s->tid)) return 0;
+    return 1;
+}
+
+/* Sob g_mu: o estado de `w` mudou; quem o espera reavalia. Junta todos os inscritos em `wl` (não só
+ * um: um acordado pode estar num WaitAll que ainda não fecha, ou pegar outro objeto do WaitAny, e o
+ * sinal não pode se perder); quem chamou os acorda com wake_fire depois de soltar g_mu. Lista cheia:
+ * o excedente é acordado aqui mesmo, sob g_mu (correto, só mais lento). */
+static void wake_waiters(waitable *w, wake_list *wl)
+{
+    w->signal_tid = cur_tid();   /* SetEvent, ReleaseMutex/Semaphore, fim de thread: quem sinalizou */
+    for (k32_wnode *n = w->waiters; n; n = n->next) {
+        if (n->all && !set_ready(n->all)) { g_all_skipped++; continue; }
+        if (wl->n < WAKE_MAX) wl->w[wl->n++] = n->who;
+        else wake_one(n->who);
+    }
 }
 
 static void ensure_init(void)
@@ -670,27 +782,52 @@ static void k_CreateEventA(CPU *c)
     re5_set_last_error(existed ? K32_ERROR_ALREADY_EXISTS : K32_ERROR_SUCCESS);
 }
 
+/* No Windows, SetEvent/ResetEvent/WaitFor* são barreiras completas para a memória do jogo, e o código dele
+ * conta com isso: ResetEvent(e); if (fila vazia) WaitFor(e). No ARM uma escrita seq_cst (stlr) NÃO impede que
+ * uma leitura comum posterior passe à frente dela: a thread lia "fila vazia", a outra enfileirava e sinalizava,
+ * e só então o zero ficava visível, apagando o sinal - espera sem fim (0.2.2 no A54, 2026-12-22). No x86 a
+ * mesma escrita é um xchg, barreira completa, e o erro não aparece. Com g_mu (antes) a ordem vinha do lock. */
+static inline void guest_barrier(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+
+/* Endereços de retorno do despachante de jobs do jogo (0x00427450); ver job_signal. */
+#define JOB_SITE_SETEVENT 0x004274FEu
+#define JOB_SITE_WAITALL  0x0042755Bu
+
+/* SetEvent: o estado é atômico; g_mu só entra se alguém está inscrito esperando. Sem sinal perdido:
+ * quem espera se inscreve (waiters, seq_cst, sob g_mu) e só então confere o estado de novo antes de
+ * dormir; aqui o estado é gravado (seq_cst) antes de ler waiters. Um dos dois vê o outro. */
 int k32_event_signal(uint32_t h)
 {
     waitable *w = get_waitable(h, RE5_H_EVENT);
     if (!w) return 0;
+    __atomic_store_n(&w->signal_tid, cur_tid(), __ATOMIC_RELAXED);
+    __atomic_store_n(&w->signaled, 1, __ATOMIC_SEQ_CST);
+    guest_barrier();
+    if (!__atomic_load_n(&w->waiters, __ATOMIC_SEQ_CST)) return 1;
+    wake_list wl;
+    wl.n = 0;
     re5_mutex_lock(&g_mu);
-    w->signaled = 1;
-    wake_waiters(w);
+    wake_waiters(w, &wl);
     re5_mutex_unlock(&g_mu);
+    wake_fire(&wl);
     return 1;
 }
 
-static void k_SetEvent(CPU *c) { c->eax = (uint32_t)k32_event_signal(re5_arg(c, 0)); }
+static int job_signal(CPU *c);
+
+static void k_SetEvent(CPU *c)
+{
+    if (k32_r32(c->esp) == JOB_SITE_SETEVENT && job_signal(c)) { c->eax = 1; return; }
+    c->eax = (uint32_t)k32_event_signal(re5_arg(c, 0));
+}
 
 static void k_ResetEvent(CPU *c)
 {
     waitable *w = get_waitable(re5_arg(c, 0), RE5_H_EVENT);
     c->eax = 0;
     if (!w) return;
-    re5_mutex_lock(&g_mu);
-    w->signaled = 0;
-    re5_mutex_unlock(&g_mu);
+    __atomic_store_n(&w->signaled, 0, __ATOMIC_SEQ_CST);   /* sem g_mu: ninguém precisa ser acordado */
+    guest_barrier();                                       /* antes de o jogo olhar a fila dele */
     c->eax = 1;
 }
 
@@ -718,11 +855,14 @@ static void k_ReleaseMutex(CPU *c)
         re5_set_last_error(K32_ERROR_NOT_OWNER);
         return;
     }
+    wake_list wl;
+    wl.n = 0;
     if (--w->recursion == 0) {
         w->owner = 0;
-        wake_waiters(w);
+        wake_waiters(w, &wl);
     }
     re5_mutex_unlock(&g_mu);
+    wake_fire(&wl);
     c->eax = 1;
 }
 
@@ -760,16 +900,20 @@ static void k_ReleaseSemaphore(CPU *c)
     }
     if (prev_va) k32_w32(prev_va, (uint32_t)w->count);
     w->count += n;
-    wake_waiters(w);
+    wake_list wl;
+    wl.n = 0;
+    wake_waiters(w, &wl);
     re5_mutex_unlock(&g_mu);
+    wake_fire(&wl);
     c->eax = 1;
 }
 
-/* Sob g_mu. 1 se o objeto pode ser adquirido agora pela thread `tid`. */
+/* Sob g_mu. 1 se o objeto pode ser adquirido agora pela thread `tid`. O estado do evento é atômico
+ * (SetEvent/ResetEvent e a espera só de eventos não pegam g_mu). */
 static int ready(const waitable *w, uint32_t tid)
 {
     switch (w->type) {
-    case RE5_H_EVENT: return w->signaled;
+    case RE5_H_EVENT: return __atomic_load_n(&w->signaled, __ATOMIC_SEQ_CST) != 0;
     case RE5_H_THREAD: return w->signaled;
     case RE5_H_MUTEX: return !w->owner || w->owner == tid;
     case RE5_H_SEMAPHORE: return w->count > 0;
@@ -777,14 +921,42 @@ static int ready(const waitable *w, uint32_t tid)
     }
 }
 
-static void acquire(waitable *w, uint32_t tid)
+/* Pega o objeto. Só o evento automático pode falhar: outra thread (espera sem g_mu) o consumiu
+ * entre o ready() e aqui; troca atômica, então um só leva. 1 = pegou. */
+static int acquire(waitable *w, uint32_t tid)
 {
     switch (w->type) {
-    case RE5_H_EVENT: if (!w->manual) w->signaled = 0; break;
-    case RE5_H_MUTEX: w->owner = tid; w->recursion++; break;
-    case RE5_H_SEMAPHORE: w->count--; break;
-    default: break;
+    case RE5_H_EVENT:
+        if (w->manual) return __atomic_load_n(&w->signaled, __ATOMIC_SEQ_CST) != 0;
+        return __atomic_exchange_n(&w->signaled, 0, __ATOMIC_SEQ_CST) != 0;
+    case RE5_H_MUTEX: w->owner = tid; w->recursion++; return 1;
+    case RE5_H_SEMAPHORE: w->count--; return 1;
+    default: return 1;
     }
+}
+
+/* Sob g_mu: desfaz um acquire (WaitAll em que um objeto escapou depois de outros pegos). */
+static void unacquire(waitable *w, wake_list *wl)
+{
+    switch (w->type) {
+    case RE5_H_EVENT:
+        if (!w->manual) __atomic_store_n(&w->signaled, 1, __ATOMIC_SEQ_CST);
+        break;
+    case RE5_H_MUTEX:
+        if (--w->recursion == 0) w->owner = 0;
+        break;
+    case RE5_H_SEMAPHORE: w->count++; break;
+    default: return;
+    }
+    wake_waiters(w, wl);
+}
+
+/* Sem g_mu: tenta pegar um evento (o caminho rápido da espera só de eventos). */
+static int event_try(waitable *w)
+{
+    if (w->manual) return __atomic_load_n(&w->signaled, __ATOMIC_SEQ_CST) != 0;
+    int one = 1;
+    return __atomic_compare_exchange_n(&w->signaled, &one, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
 }
 
 static uint64_t now_ms(void)
@@ -800,6 +972,62 @@ static uint64_t now_ms(void)
 
 #define MAX_WAIT 64u
 
+/* RE5_WAIT_SPIN_US=<µs> (0 = desligado; teto 1000; padrão 200 no Windows x64 e 0 nos outros, onde girar
+ * custa bateria e não foi medido): antes de dormir num WaitFor*, gira esse
+ * tempo olhando os objetos. Motivo (RE5_PROFILE de todas as threads, 2026-12-19): a thread principal
+ * passa ~32% do tempo esperando os 7 workers do job system (g004278D0), que rodam só 3-16% cada; em
+ * pelo menos metade da espera nenhum worker está rodando - o tempo é de acordar threads (SetEvent ->
+ * worker acorda -> trabalha -> SetEvent -> principal acorda), não de trabalho. Girando, quem espera
+ * um job curto não dorme, e o acordar sai do caminho. Custa CPU de um núcleo durante o giro.
+ * A/B do usuário (2026-12-19, pc-zb, RTX): fixo 168,5 -> 176,7 (50 µs) -> 178,4 (200 µs); variável
+ * 800x600 274/218 -> 270/230 -> 275/232,9. */
+#if defined(RE5_HOST_WINDOWS) && (defined(__x86_64__) || defined(_M_X64))
+#define WAIT_SPIN_DEFAULT_US 200
+#else
+#define WAIT_SPIN_DEFAULT_US 0
+#endif
+static uint32_t wait_spin_us(void)
+{
+    static int64_t v = -1;
+    if (v < 0) {
+        const char *e = getenv("RE5_WAIT_SPIN_US");
+        int64_t x = e && *e ? (int64_t)strtoul(e, NULL, 10) : WAIT_SPIN_DEFAULT_US;
+        if (x > 1000) x = 1000;
+        if (x) RE5_INFO("kernel32", "RE5_WAIT_SPIN_US=%lld: WaitFor* gira antes de dormir", (long long)x);
+        v = x;
+    }
+    return (uint32_t)v;
+}
+
+/* Sem g_mu: olhada otimista (leitura atômica). Só decide quando parar de girar; quem adquire de
+ * verdade é o caminho de sempre, sob g_mu, que confere ready() de novo. */
+static int peek_ready(waitable *w, uint32_t tid)
+{
+    switch (w->type) {
+    case RE5_H_EVENT:
+    case RE5_H_THREAD: return __atomic_load_n(&w->signaled, __ATOMIC_RELAXED) != 0;
+    case RE5_H_MUTEX: {
+        uint32_t o = __atomic_load_n(&w->owner, __ATOMIC_RELAXED);
+        return !o || o == tid;
+    }
+    case RE5_H_SEMAPHORE: return __atomic_load_n(&w->count, __ATOMIC_RELAXED) > 0;
+    default: return 0;
+    }
+}
+
+/* Gira até `us` µs ou até os objetos parecerem prontos (todos, com `all`; algum, sem). */
+static void spin_before_wait(waitable **w, uint32_t n, int all, uint32_t tid, uint32_t us)
+{
+    uint64_t end = re5_stat_now_ns() + (uint64_t)us * 1000u;
+    for (;;) {
+        uint32_t ok = 0;
+        for (uint32_t i = 0; i < n; i++) ok += (uint32_t)peek_ready(w[i], tid);
+        if (all ? ok == n : ok > 0) return;
+        for (int k = 0; k < 32; k++) cs_pause();
+        if (re5_stat_now_ns() >= end) return;
+    }
+}
+
 static uint32_t wait_objects(uint32_t n, const uint32_t *handles, int all, uint32_t ms)
 {
     ensure_init();
@@ -814,27 +1042,54 @@ static uint32_t wait_objects(uint32_t n, const uint32_t *handles, int all, uint3
         }
     }
     uint32_t tid = cur_tid(), result = K32_WAIT_TIMEOUT;
+    /* Caminho rápido sem g_mu: só eventos e basta um (WaitForSingleObject num evento, WaitAny). É o
+     * caso do job system já sinalizado; o WaitAll precisa pegar todos de uma vez e fica no g_mu. */
+    int only_events = 1;
+    for (uint32_t i = 0; i < n && only_events; i++) only_events = w[i]->type == RE5_H_EVENT;
+    if (only_events && (!all || n == 1)) {
+        guest_barrier();
+        for (uint32_t i = 0; i < n; i++)
+            if (event_try(w[i])) { guest_barrier(); return K32_WAIT_OBJECT_0 + i; }
+        if (!ms) { guest_barrier(); return K32_WAIT_TIMEOUT; }
+    }
     uint64_t deadline = ms == K32_INFINITE_MS ? 0 : now_ms() + ms;
     int pump = re5_thread_has_pump();
-    k32_waiter me;
+    k32_waiter *me = my_parker();
     k32_wnode nodes[MAX_WAIT];
+    wake_list wl;
+    wl.n = 0;
+    wait_set set = {w, n, tid};
+    wait_set *setp = all && n > 1 && waitall_lazy() ? &set : NULL;
     int enrolled = 0, woke = 0;
+    re5_thread *self = re5_thread_current();
+    uint32_t spin = ms ? wait_spin_us() : 0;
     RE5_BLOCKING_BEGIN();
+    if (ms && ms != K32_INFINITE_MS && re5_k32_background()) {   /* espera com prazo em laço: para até a janela voltar */
+        k32_background_park();
+        deadline = now_ms() + ms;
+    }
+    if (spin) spin_before_wait(w, n, all, tid, spin);   /* sem o lock do guest (BLOCKING) e sem g_mu */
     re5_mutex_lock(&g_mu);
     for (;;) {
         if (all) {
             uint32_t ok = 0;
             for (uint32_t i = 0; i < n; i++) ok += (uint32_t)ready(w[i], tid);
             if (ok == n) {
-                for (uint32_t i = 0; i < n; i++) acquire(w[i], tid);
-                result = K32_WAIT_OBJECT_0;
-                break;
+                uint32_t got = 0;
+                while (got < n && acquire(w[got], tid)) got++;
+                if (got == n) {
+                    result = K32_WAIT_OBJECT_0;
+                    break;
+                }
+                /* Um evento automático escapou (pego sem g_mu por outra thread): devolve os já pegos e
+                 * tenta de novo. Raro; quem foi acordado pela devolução confere de novo também. */
+                for (uint32_t j = 0; j < got; j++) unacquire(w[j], &wl);
+                continue;
             }
         } else {
             uint32_t i = 0;
-            while (i < n && !ready(w[i], tid)) i++;
+            while (i < n && !(ready(w[i], tid) && acquire(w[i], tid))) i++;
             if (i < n) {
-                acquire(w[i], tid);
                 result = K32_WAIT_OBJECT_0 + i;
                 break;
             }
@@ -847,33 +1102,247 @@ static uint32_t wait_objects(uint32_t n, const uint32_t *handles, int all, uint3
             left = (uint32_t)(deadline - now);
         }
         if (!enrolled) {   /* só quem vai dormir se inscreve; o caminho rápido não paga */
-            re5_cond_init(&me.cv);
             for (uint32_t i = 0; i < n; i++) {
-                nodes[i].who = &me;
+                nodes[i].who = me;
+                nodes[i].all = setp;
                 nodes[i].next = w[i]->waiters;
-                w[i]->waiters = &nodes[i];
+                __atomic_store_n(&w[i]->waiters, &nodes[i], __ATOMIC_SEQ_CST);
             }
             enrolled = 1;
+            continue;   /* inscrito: confere o estado de novo antes de dormir (SetEvent sem g_mu) */
+        }
+        if (self) {   /* RE5_PROFILE: o que esta thread espera e quem costuma sinalizá-lo */
+            self->wait_n = n;
+            self->wait_sig = w[0]->signal_tid;
+            self->wait_h = handles[0];
         }
         if (pump && left > PUMP_SLICE_MS) left = PUMP_SLICE_MS;
-        woke = !re5_cond_wait_ms(&me.cv, &g_mu, left);
-        if (pump) {   /* a thread da janela trata as mensagens do Windows durante a espera */
-            re5_mutex_unlock(&g_mu);
-            re5_thread_pump();
-            re5_mutex_lock(&g_mu);
+        /* Um despertar a repassar pode ter chegado desde o último wake_kids: não dorme com ele na mão. */
+        for (int i = 0; i < 2; i++) {
+            k32_waiter *k = __atomic_exchange_n(&me->kid[i], NULL, __ATOMIC_ACQ_REL);
+            if (k) wake_one(k);
         }
+        /* state = 0 sob g_mu: um sinal dado daqui em diante passa pela coleta (sob g_mu) e põe 1. */
+        __atomic_store_n(&me->state, 0u, __ATOMIC_SEQ_CST);
+        re5_mutex_unlock(&g_mu);
+        wake_fire(&wl);   /* devoluções do WaitAll, fora do g_mu */
+        re5_addr_wait(&me->state, 0u, left);
+        woke = __atomic_load_n(&me->state, __ATOMIC_ACQUIRE) != 0;
+        wake_kids(me);
+        if (pump) re5_thread_pump();   /* a thread da janela trata as mensagens do Windows durante a espera */
+        re5_mutex_lock(&g_mu);
     }
     if (enrolled) {
         for (uint32_t i = 0; i < n; i++) {
             for (k32_wnode **pp = &w[i]->waiters; *pp; pp = &(*pp)->next) {
-                if (*pp == &nodes[i]) { *pp = nodes[i].next; break; }
+                if (*pp == &nodes[i]) { __atomic_store_n(pp, nodes[i].next, __ATOMIC_SEQ_CST); break; }
             }
         }
-        re5_cond_destroy(&me.cv);
     }
+    if (self) self->wait_h = 0;
     re5_mutex_unlock(&g_mu);
+    wake_fire(&wl);
+    if (enrolled) wake_kids(me);   /* desinscrita sob g_mu: ninguém mais lhe dá despertar a repassar */
     RE5_BLOCKING_END();
     return result;
+}
+
+/* ---- job system do jogo ----
+ *
+ * 0x00427450 divide um lote de jobs entre a thread principal e até 7 workers (0x00427870). Para cada worker
+ * ligado faz ResetEvent(terminei) + SetEvent(comece); roda a parte dela (0x004275C0) e espera todos com
+ * WaitForMultipleObjects(terminei, WaitAll, INFINITE). No A54 a cena pesada gastava 13,5% da CPU ativa da
+ * principal nesses SetEvent (uma chamada ao sistema por worker) e ~29% do tempo dela na espera do fim.
+ *
+ * Do objeto (0x012340A4), lido no x86:
+ *   +0x80 número de jobs   +0x84 cursor (modos 4-7)   +0x88 modo   +0x8C participantes (com a principal)
+ *   +0x10098 + 0x28*k: participante k (0 = principal): +8 comece, +0xC terminei, +0x14 índice, bit 0 de +0x20 ligado
+ * Modos 0-3: o job i é do participante i % participantes. Modos 4-7: cada um pega o próximo pelo cursor
+ * (InterlockedIncrement) até passar do número de jobs.
+ *
+ * O que o jogo faz continua igual (os mesmos jobs, nas mesmas threads possíveis). Muda quem é acordado:
+ *   1. o último SetEvent do lote acorda todos de uma vez, com um g_mu só;
+ *   2. quem não tem como receber job não é acordado (modos 4-7: jobs - 1 workers bastam; modos 0-3: índice
+ *      além do último job). O evento dele fica sinalizado, então nada se perde se ele for preciso;
+ *   3. na espera, worker que nem começou quando já não há job para ele é dispensado: a principal toma de
+ *      volta o sinal "comece" com a mesma troca atômica que o worker usaria. Ou ela pega, e o worker não
+ *      começa, ou o worker já pegou, e ela o espera como sempre.
+ * Se o jogo aumentar o número de jobs no meio do lote, a espera vê o cursor atrás e acorda quem ficou de fora.
+ *
+ * RE5_JOB_WAKE=0 volta ao jeito antigo; =1 só o item 1; =2 (padrão) tudo.
+ * RE5_JOB_FAN=<n>: a principal acorda só n threads e cada worker que acorda acorda até outros dois (árvore,
+ * wake_kids). Menos chamadas ao sistema na principal, mas a latência soma a cada nível: no PC (test_job_system,
+ * 24/12/2026) a árvore perdeu ou empatou em todo tamanho de lote. Padrão 8 = a principal acorda todos. */
+#define JOB_OBJ_PTR  0x012340A4u
+#define JOB_COUNT    0x80u
+#define JOB_CURSOR   0x84u
+#define JOB_MODE     0x88u
+#define JOB_NTHREADS 0x8Cu
+#define JOB_PART(o, k) ((o) + 0x10098u + 0x28u * (k))
+#define JOB_PART_GO    0x08u
+#define JOB_PART_DONE  0x0Cu
+#define JOB_PART_INDEX 0x14u
+#define JOB_PART_ON    0x20u
+#define JOB_MAX        8u
+
+static uint32_t g_job_fan = 8;
+static struct {
+    uint64_t batches, parts, woken, direct, dropped, late;
+    uint32_t tid, obj, mask;   /* quem despachou o lote corrente, de que objeto e que participantes acordou */
+} g_job;                  /* só a thread que despacha escreve (o objeto do jogo não é reentrante) */
+
+static int job_wake_mode(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("RE5_JOB_WAKE"), *f = getenv("RE5_JOB_FAN");
+        int m = e && *e ? atoi(e) : 0;   /* 0.3: desligado (sem ganho no A54) */
+        if (f && *f) g_job_fan = (uint32_t)strtoul(f, NULL, 10);
+        if (g_job_fan < 1) g_job_fan = 1;
+        if (g_job_fan > JOB_MAX) g_job_fan = JOB_MAX;
+        m = m < 0 ? 0 : m > 2 ? 2 : m;
+        RE5_INFO("kernel32", "job system: %s (RE5_JOB_WAKE=%d, RE5_JOB_FAN=%u)",
+                 m == 0 ? "um despertar por SetEvent" : m == 1 ? "acorda o lote inteiro de uma vez" : "acorda só quem tem job",
+                 m, g_job_fan);
+        mode = m;
+    }
+    return mode;
+}
+
+void re5_k32_job_stats(uint64_t out[6])
+{
+    out[0] = g_job.batches;
+    out[1] = g_job.parts;
+    out[2] = g_job.woken;
+    out[3] = g_job.direct;
+    out[4] = g_job.dropped;
+    out[5] = g_job.late;
+}
+
+/* O participante k ainda pode receber algum job? `slots`: quantos workers cabem (modos 4-7). */
+static int job_has_work(uint32_t obj, uint32_t mode, uint32_t count, uint32_t k, uint32_t *slots)
+{
+    if (mode > 7) return 1;   /* o jogo não usa: não decide nada por ele */
+    if (mode < 4) return k32_r32(JOB_PART(obj, k) + JOB_PART_INDEX) < count;
+    if (!*slots) return 0;
+    --*slots;
+    return 1;
+}
+
+/* Sob g_mu: junta em `l` quem espera o "comece" de `w`, sem repetir. */
+static uint32_t job_collect(waitable *w, k32_waiter **l, uint32_t m)
+{
+    for (k32_wnode *n = w->waiters; n && m < WAKE_MAX; n = n->next) {
+        uint32_t i = 0;
+        while (i < m && l[i] != n->who) i++;
+        if (i == m) l[m++] = n->who;
+    }
+    return m;
+}
+
+/* Acorda os participantes de `mask`: os primeiros g_job_fan daqui, os outros em árvore pelos já acordados.
+ * O sinal "comece" de cada um já está dado. Por que nenhum despertar se perde: `kid` só é gravado em quem está
+ * inscrito, sob g_mu; e quem está inscrito sempre passa de novo por g_mu antes de dormir ou de sair, e nos dois
+ * casos repassa o que tiver. Quem ainda não dormia nem entra na lista: vê o próprio evento sinalizado. */
+static void job_wake(uint32_t obj, uint32_t mask)
+{
+    k32_waiter *l[WAKE_MAX], *now[WAKE_MAX];
+    uint32_t m = 0, nn = 0, tid = cur_tid();
+    re5_mutex_lock(&g_mu);
+    for (uint32_t k = 1; k < JOB_MAX; k++) {
+        if (!(mask & (1u << k))) continue;
+        waitable *w = re5_handle_get(k32_r32(JOB_PART(obj, k) + JOB_PART_GO), RE5_H_EVENT);
+        if (!w) continue;
+        w->signal_tid = tid;
+        m = job_collect(w, l, m);
+    }
+    for (uint32_t i = 0; i < m; i++) {
+        if (i >= g_job_fan) {
+            k32_waiter **slot = &l[(i - g_job_fan) / 2u]->kid[(i - g_job_fan) & 1u];
+            if (!__atomic_load_n(slot, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(slot, l[i], __ATOMIC_RELEASE);
+                continue;
+            }
+        }
+        now[nn++] = l[i];
+    }
+    re5_mutex_unlock(&g_mu);
+    for (uint32_t i = 0; i < nn; i++) wake_one(now[i]);
+    g_job.woken += m;
+    g_job.direct += nn;
+}
+
+/* SetEvent(comece) chamado de 0x004274F8. 0 = não é o que se espera ali: segue o caminho comum. */
+static int job_signal(CPU *c)
+{
+    int opt = job_wake_mode();
+    if (!opt) return 0;
+    uint32_t obj = c->esi, k = c->ebp, n;
+    if (!obj || k32_r32(JOB_OBJ_PTR) != obj) return 0;
+    n = k32_r32(obj + JOB_NTHREADS);
+    if (n < 2 || n > JOB_MAX || !k || k >= n || c->edi != JOB_PART(obj, k) + JOB_PART_DONE ||
+        k32_r32(JOB_PART(obj, k) + JOB_PART_GO) != re5_arg(c, 0))
+        return 0;
+    waitable *w = re5_handle_get(re5_arg(c, 0), RE5_H_EVENT);
+    if (!w || w->manual) return 0;
+    __atomic_store_n(&w->signaled, 1, __ATOMIC_SEQ_CST);
+    guest_barrier();
+    g_job.tid = tid_of(c);
+    g_job.obj = obj;
+    g_job.mask = 0;   /* se o "último" que se espera abaixo não vier, a espera acorda todos (job_drop_idle) */
+    for (uint32_t j = k + 1; j < n; j++)
+        if (rd8(JOB_PART(obj, j) + JOB_PART_ON) & 1u) return 1;   /* o último do lote acorda todos */
+    uint32_t count = k32_r32(obj + JOB_COUNT), mode = k32_r32(obj + JOB_MODE), slots = count ? count - 1 : 0;
+    uint32_t mask = 0, parts = 0;
+    for (uint32_t j = 1; j < n; j++) {
+        if (!(rd8(JOB_PART(obj, j) + JOB_PART_ON) & 1u)) continue;
+        parts++;
+        if (opt == 1 || job_has_work(obj, mode, count, j, &slots)) mask |= 1u << j;
+    }
+    g_job.mask = mask;
+    g_job.batches++;
+    g_job.parts += parts;
+    if (mask) job_wake(obj, mask);
+    if (g_job.batches == 2000u || g_job.batches == 200000u)
+        RE5_INFO("kernel32", "job system em uso: %llu lotes, por lote %.2f workers do jogo, %.2f acordados "
+                 "(%.2f pela principal), %.2f dispensados sem começar; %llu despertares à toa evitados no WaitAll",
+                 (unsigned long long)g_job.batches, (double)g_job.parts / (double)g_job.batches,
+                 (double)g_job.woken / (double)g_job.batches, (double)g_job.direct / (double)g_job.batches,
+                 (double)g_job.dropped / (double)g_job.batches,
+                 (unsigned long long)__atomic_load_n(&g_all_skipped, __ATOMIC_RELAXED));
+    return 1;
+}
+
+/* WaitForMultipleObjects(terminei[], WaitAll, INFINITE) chamado de 0x00427555, com a parte da principal já
+ * feita: dispensa quem não começou e já não tem job, e tira de `h` os "terminei" deles. Devolve quantos sobram. */
+static uint32_t job_drop_idle(CPU *c, uint32_t n, uint32_t *h)
+{
+    if (!job_wake_mode() || !g_job.obj || g_job.tid != tid_of(c)) return n;
+    int drop = job_wake_mode() == 2;
+    uint32_t obj = g_job.obj, mode = k32_r32(obj + JOB_MODE), count = k32_r32(obj + JOB_COUNT);
+    guest_barrier();
+    int drained = (int32_t)k32_r32(obj + JOB_CURSOR) >= (int32_t)count;
+    uint32_t left = 0, late = 0, woken = g_job.mask;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t k = 1;
+        while (k < JOB_MAX && k32_r32(JOB_PART(obj, k) + JOB_PART_DONE) != h[i]) k++;
+        if (k < JOB_MAX) {
+            waitable *go = re5_handle_get(k32_r32(JOB_PART(obj, k) + JOB_PART_GO), RE5_H_EVENT);
+            int idle = !drop || mode > 7 ? 0 : mode < 4 ? k32_r32(JOB_PART(obj, k) + JOB_PART_INDEX) >= count : drained;
+            if (go && !go->manual && idle && event_try(go)) {
+                g_job.dropped++;
+                continue;
+            }
+            if (go && !(woken & (1u << k)) && peek_ready(go, 0)) late |= 1u << k;   /* deixado de fora, mas há (ou pode haver) job para ele */
+        }
+        h[left++] = h[i];
+    }
+    if (late) {
+        g_job.late++;
+        job_wake(obj, late);
+    }
+    g_job.obj = 0;
+    return left;
 }
 
 static void k_WaitForSingleObject(CPU *c)
@@ -887,6 +1356,10 @@ static void k_WaitForMultipleObjects(CPU *c)
     uint32_t n = re5_arg(c, 0), arr = re5_arg(c, 1), handles[MAX_WAIT];
     if (!n || n > MAX_WAIT) { re5_set_last_error(K32_ERROR_INVALID_PARAMETER); c->eax = K32_WAIT_FAILED; return; }
     for (uint32_t i = 0; i < n; i++) handles[i] = k32_r32(arr + 4 * i);
+    if (k32_r32(c->esp) == JOB_SITE_WAITALL && re5_arg(c, 2) && re5_arg(c, 3) == K32_INFINITE_MS) {
+        n = job_drop_idle(c, n, handles);
+        if (!n) { guest_barrier(); c->eax = K32_WAIT_OBJECT_0; return; }
+    }
     c->eax = wait_objects(n, handles, re5_arg(c, 2) != 0, re5_arg(c, 3));
 }
 
@@ -925,11 +1398,14 @@ static void guest_thread_main(void *p)
     re5_guest_unlock();
     RE5_DEBUG("kernel32", "thread 0x%X (início 0x%08X) terminou com %u", t->tid, w->start, code);
 
+    wake_list wl;
+    wl.n = 0;
     re5_mutex_lock(&g_mu);
     w->exit_code = code;
     w->signaled = 1;
-    wake_waiters(w);
+    wake_waiters(w, &wl);
     re5_mutex_unlock(&g_mu);
+    wake_fire(&wl);
     uint32_t h = w->handle;
     re5_thread_detach();
     re5_handle_close(h);   /* a referência da própria thread */
@@ -1065,6 +1541,7 @@ static void k_SleepEx(CPU *c)
     uint32_t ms = re5_arg(c, 0), alertable = re5_arg(c, 1);
     if (alertable && k32_apc_run()) { c->eax = K32_WAIT_IO_COMPLETION; return; }
     RE5_BLOCKING_BEGIN();
+    k32_background_park();
     if (!ms) {
         re5_host_yield();
     } else if (re5_thread_has_pump()) {   /* em fatias, tratando as mensagens da janela */
@@ -1094,13 +1571,13 @@ static const re5_import_def k_defs[] = {
     {"SetThreadPriority",                     k_SetThreadPriority,                      8, 0},
     {"SuspendThread",                         k_SuspendThread,                          4, 0},
     {"DeleteCriticalSection",                 k_DeleteCriticalSection,                  4, 0, RE5_THUNK_NOLOCK},
-    {"EnterCriticalSection",                  k_EnterCriticalSection,                   4, 0, RE5_THUNK_NOLOCK},
+    {"EnterCriticalSection",                  k_EnterCriticalSection,                   4, 0, RE5_THUNK_NOLOCK | RE5_THUNK_FAST},
     {"InitializeCriticalSection",             k_InitializeCriticalSection,              4, 0, RE5_THUNK_NOLOCK},
     {"InitializeCriticalSectionAndSpinCount", k_InitializeCriticalSectionAndSpinCount,  8, 0, RE5_THUNK_NOLOCK},
-    {"InterlockedDecrement",                  k_InterlockedDecrement,                   4, 0, RE5_THUNK_NOLOCK},
-    {"InterlockedExchangeAdd",                k_InterlockedExchangeAdd,                 8, 0, RE5_THUNK_NOLOCK},
-    {"InterlockedIncrement",                  k_InterlockedIncrement,                   4, 0, RE5_THUNK_NOLOCK},
-    {"LeaveCriticalSection",                  k_LeaveCriticalSection,                   4, 0, RE5_THUNK_NOLOCK},
+    {"InterlockedDecrement",                  k_InterlockedDecrement,                   4, 0, RE5_THUNK_NOLOCK | RE5_THUNK_FAST},
+    {"InterlockedExchangeAdd",                k_InterlockedExchangeAdd,                 8, 0, RE5_THUNK_NOLOCK | RE5_THUNK_FAST},
+    {"InterlockedIncrement",                  k_InterlockedIncrement,                   4, 0, RE5_THUNK_NOLOCK | RE5_THUNK_FAST},
+    {"LeaveCriticalSection",                  k_LeaveCriticalSection,                   4, 0, RE5_THUNK_NOLOCK | RE5_THUNK_FAST},
     {"ReleaseMutex",                          k_ReleaseMutex,                           4, 0, RE5_THUNK_NOLOCK},
     {"ReleaseSemaphore",                      k_ReleaseSemaphore,                      12, 0, RE5_THUNK_NOLOCK},
     {"ResetEvent",                            k_ResetEvent,                             4, 0, RE5_THUNK_NOLOCK},
@@ -1108,9 +1585,9 @@ static const re5_import_def k_defs[] = {
     {"SleepEx",                               k_SleepEx,                                8, 0},
     {"TlsAlloc",                              k_TlsAlloc,                               0, 0},
     {"TlsFree",                               k_TlsFree,                                4, 0},
-    {"TlsGetValue",                           k_TlsGetValue,                            4, 0, RE5_THUNK_NOLOCK},
-    {"TlsSetValue",                           k_TlsSetValue,                            8, 0, RE5_THUNK_NOLOCK},
-    {"TryEnterCriticalSection",               k_TryEnterCriticalSection,                4, 0, RE5_THUNK_NOLOCK},
+    {"TlsGetValue",                           k_TlsGetValue,                            4, 0, RE5_THUNK_NOLOCK | RE5_THUNK_FAST},
+    {"TlsSetValue",                           k_TlsSetValue,                            8, 0, RE5_THUNK_NOLOCK | RE5_THUNK_FAST},
+    {"TryEnterCriticalSection",               k_TryEnterCriticalSection,                4, 0, RE5_THUNK_NOLOCK | RE5_THUNK_FAST},
     {"WaitForMultipleObjects",                k_WaitForMultipleObjects,                16, 0, RE5_THUNK_NOLOCK},
     {"WaitForSingleObject",                   k_WaitForSingleObject,                    8, 0, RE5_THUNK_NOLOCK},
     {0},
