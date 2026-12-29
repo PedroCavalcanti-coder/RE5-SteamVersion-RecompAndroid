@@ -131,6 +131,11 @@ Detalhes, números e evidências: [docs/STATUS.md](docs/STATUS.md).
 - **vk2**: backend Vulkan 1.1 nativo do projeto (Direct3D 9 → Vulkan), o mais rápido; suporta FSR 1.0.
 - **DXVK** (padrão de compatibilidade): Direct3D 9 → Vulkan (porta 1.9.2b nativa no Android).
 
+Com **Adreno**, importe o ZIP do driver em **Configurações → Gráficos → Driver Vulkan customizado → Importar .zip…**.
+O menu **Mods** é para arquivos do jogo. Se você baixou o driver pelo [Driver Driver](https://github.com/chosen-man/driver-driver/blob/main/docs/start/pt-BR.md) e escolheu Downloads,
+procure a pasta do criador dentro de `Driver Driver`. Selecione o ZIP sem extrair e confira o nome do driver.
+A troca vale na próxima vez que abrir o jogo. Para desfazer, escolha **Sistema (padrão)**. Nunca use Turnip em uma GPU Mali.
+
 ## Créditos
 
 - **Tradução e dublagem em português do Brasil** — pacote *"Tradução e Dublagem do Resident Evil 5 Gold Edition"*,
