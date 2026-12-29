@@ -100,7 +100,7 @@ Data mods (files that replace data in `nativePC_MT`) work. Mods that patch the e
 
 1. A mod is a **`.zip` or `.rar`** containing the **`nativePC_MT`** folder (it mirrors the game folder).
    An optional `mod.json` (`{"descricao": "...", "autores": "..."}`) is shown in the app.
-2. In the app: **Settings → Mods → Adicionar mod** and pick the file.
+2. In the app: **Settings → Mods → Add mod** and pick the file.
 3. Turn the mod's **switch** on. The app copies its files into the game and keeps a **backup** of the originals; turning it off restores them.
 4. Two mods with the same file: the one **higher in the list** wins. Use **▲ and ▼** to change priority; ✕ removes a mod.
 5. Space: each mod takes its own copy plus the backup of what it replaces (the two translation + dub mods use ~2.4 GB). Toggling the same mod on and off does **not** make the size grow.
@@ -127,6 +127,11 @@ Details, numbers and evidence: [docs/STATUS.md](docs/STATUS.md) (in Portuguese).
 
 - **vk2**: the project's native Vulkan 1.1 backend (Direct3D 9 → Vulkan), the fastest; supports FSR 1.0.
 - **DXVK** (compatibility default): Direct3D 9 → Vulkan (native 1.9.2b port on Android).
+
+On **Adreno**, import the driver ZIP under **Settings → Graphics → Custom Vulkan driver → Import .zip…**.
+The **Mods** menu handles game files. If you used [Driver Driver](https://github.com/chosen-man/driver-driver/blob/main/docs/start/en.md) and chose Downloads,
+open the creator’s folder under `Driver Driver`. Select the ZIP without extracting it and check the selected driver name.
+The change takes effect the next time you start the game. To switch back, choose **System (default)**. Never use Turnip on Mali.
 
 ## Credits
 
